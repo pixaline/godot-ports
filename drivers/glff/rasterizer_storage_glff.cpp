@@ -61,6 +61,9 @@ static void _get_gl_format(Image::Format p_format, Ref<Image> &r_image, GLenum &
 			break;
 		default:
 			if (r_image.is_valid()) {
+				if (r_image->is_compressed()) {
+					r_image->decompress();
+				}
 				r_image->convert(Image::FORMAT_RGBA8);
 			}
 			r_gl_format = GL_RGBA;

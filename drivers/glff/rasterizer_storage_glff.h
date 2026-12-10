@@ -1731,6 +1731,11 @@ public:
 		if (p_feature == "skinning_fallback") {
 			return true;
 		}
+		// S3TC textures are decompressed on the CPU before upload (see
+		// _get_gl_format()), so their .s3tc.stex imports can be loaded.
+		if (p_feature == "s3tc") {
+			return Image::_image_decompress_bc != nullptr;
+		}
 		return false;
 	}
 	virtual void update_dirty_resources() {}
