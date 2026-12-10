@@ -138,7 +138,7 @@ int32_t RasterizerStorageGLES2::safe_gl_get_integer(unsigned int p_gl_param_name
 	// There is no glGetInteger64v in the base GLES2 spec as far as I can see.
 	// So we will just have a capped 32 bit version for GLES2.
 	int32_t temp;
-	glGetIntegerv(p_gl_param_name, (GLint*)&temp);
+	glGetIntegerv(p_gl_param_name, (GLint *)&temp);
 	temp = MIN(temp, p_max_accepted);
 	return temp;
 }
@@ -5208,6 +5208,81 @@ void RasterizerStorageGLES2::_render_target_allocate(RenderTarget *rt) {
 	/* BACK FBO */
 	/* For MSAA */
 
+#ifndef JAVASCRIPT_ENABLED
+	if (rt->msaa >= VS::VIEWPORT_MSAA_2X && rt->msaa <= VS::VIEWPORT_MSAA_16X && config.multisample_supported) {
+		rt->multisample_active = true;
+
+		static const int msaa_value[] = { 0, 2, 4, 8, 16 };
+		int msaa = msaa_value[rt->msaa];
+
+		int max_samples = 0;
+		glGetIntegerv(GL_MAX_SAMPLES, &max_samples);
+		if (msaa > max_samples) {
+			WARN_PRINT("MSAA must be <= GL_MAX_SAMPLES, falling-back to GL_MAX_SAMPLES = " + itos(max_samples));
+			msaa = max_samples;
+		}
+
+		//regular fbo
+		glGenFramebuffers(1, &rt->multisample_fbo);
+		glBindFramebuffer(GL_FRAMEBUFFER, rt->multisample_fbo);
+
+		glGenRenderbuffers(1, &rt->multisample_depth);
+		glBindRenderbuffer(GL_RENDERBUFFER, rt->multisample_depth);
+		glRenderbufferStorageMultisample(GL_RENDERBUFFER, msaa, config.depth_buffer_internalformat, rt->width, rt->height);
+
+		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rt->multisample_depth);
+
+#if defined(GLES_OVER_GL) || defined(IPHONE_ENABLED)
+
+		glGenRenderbuffers(1, &rt->multisample_color);
+		glBindRenderbuffer(GL_RENDERBUFFER, rt->multisample_color);
+		glRenderbufferStorageMultisample(GL_RENDERBUFFER, msaa, color_internal_format, rt->width, rt->height);
+
+		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rt->multisample_color);
+#elif defined(ANDROID_ENABLED)
+		// Render to a texture in android
+		glGenTextures(1, &rt->multisample_color);
+		glBindTexture(GL_TEXTURE_2D, rt->multisample_color);
+
+		glTexImage2D(GL_TEXTURE_2D, 0, color_internal_format, rt->width, rt->height, 0, color_format, color_type, NULL);
+
+		// multisample buffer is same size as front buffer, so just use nearest
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+
+		glFramebufferTexture2DMultisample(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, rt->multisample_color, 0, msaa);
+#endif
+
+		GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+
+		if (status != GL_FRAMEBUFFER_COMPLETE) {
+			// Delete allocated resources and default to no MSAA
+			WARN_PRINT_ONCE("Cannot allocate back framebuffer for MSAA");
+			printf("err status: %x\n", status);
+			config.multisample_supported = false;
+			rt->multisample_active = false;
+
+			glDeleteFramebuffers(1, &rt->multisample_fbo);
+			rt->multisample_fbo = 0;
+
+			glDeleteRenderbuffers(1, &rt->multisample_depth);
+			rt->multisample_depth = 0;
+#ifdef ANDROID_ENABLED
+			glDeleteTextures(1, &rt->multisample_color);
+#else
+			glDeleteRenderbuffers(1, &rt->multisample_color);
+#endif
+			rt->multisample_color = 0;
+		}
+
+		glBindRenderbuffer(GL_RENDERBUFFER, 0);
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+#ifdef ANDROID_ENABLED
+		glBindTexture(GL_TEXTURE_2D, 0);
+#endif
+
+	} else
+#endif // JAVASCRIPT_ENABLED
 	{
 		rt->multisample_active = false;
 	}
@@ -5759,7 +5834,7 @@ RID RasterizerStorageGLES2::canvas_light_shadow_buffer_create(int p_width) {
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, cls->size, cls->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 	} else {
 #ifdef GLES_OVER_GL
-		glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, cls->size, cls->height, 0, _RED_OES, GL_FLOAT, nullptr);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, cls->size, cls->height, 0, _RED_OES, GL_FLOAT, nullptr);
 #else
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_FLOAT, cls->size, cls->height, 0, _RED_OES, GL_FLOAT, NULL);
 #endif
@@ -6255,14 +6330,30 @@ void RasterizerStorageGLES2::initialize() {
 	config.max_texture_image_units = safe_gl_get_integer(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, Config::max_desired_texture_image_units);
 	gl_wrapper.initialize(config.max_texture_image_units);
 
+#if defined(GLES_OVER_GL) && !defined(GLAD_ENABLED)
+	// Legacy desktop GL through system headers (old macOS targets): this
+	// hardware predates GL 3, so query features instead of assuming them.
+	config.float_texture_supported = config.extensions.has("GL_ARB_texture_float");
+	config.s3tc_supported = config.extensions.has("GL_EXT_texture_compression_s3tc");
+	config.pvrtc_supported = false;
+	config.etc1_supported = false;
+	// NPOT is core in GL 2.0, but GL 2.0-era GPUs that don't advertise the
+	// extension fall back to software for NPOT repeat/mipmaps.
+	config.support_npot_repeat_mipmap = config.extensions.has("GL_ARB_texture_non_power_of_two");
+	config.depth_buffer_internalformat = GL_DEPTH_COMPONENT24;
+#elif defined(GLES_OVER_GL)
+	config.float_texture_supported = true;
+	config.s3tc_supported = true;
+	config.pvrtc_supported = false;
+	config.etc1_supported = false;
+	config.support_npot_repeat_mipmap = true;
+	config.depth_buffer_internalformat = GL_DEPTH_COMPONENT24;
+#else
 	config.float_texture_supported = config.extensions.has("GL_ARB_texture_float") || config.extensions.has("GL_OES_texture_float");
 	config.s3tc_supported = config.extensions.has("GL_EXT_texture_compression_s3tc") || config.extensions.has("WEBGL_compressed_texture_s3tc");
 	config.etc1_supported = config.extensions.has("GL_OES_compressed_ETC1_RGB8_texture") || config.extensions.has("WEBGL_compressed_texture_etc1");
 	config.pvrtc_supported = config.extensions.has("GL_IMG_texture_compression_pvrtc") || config.extensions.has("WEBGL_compressed_texture_pvrtc");
 	config.support_npot_repeat_mipmap = config.extensions.has("GL_OES_texture_npot");
-#ifdef GLES_OVER_GL
-	config.depth_buffer_internalformat = GL_DEPTH_COMPONENT24;
-#else
 
 	// If the desktop build is using S3TC, and you export / run from the IDE for android, if the device supports
 	// S3TC it will crash trying to load these textures, as they are not exported in the APK. This is a simple way
@@ -6308,6 +6399,14 @@ void RasterizerStorageGLES2::initialize() {
 
 	// Check for multisample support
 	config.multisample_supported = config.extensions.has("GL_EXT_framebuffer_multisample") || config.extensions.has("GL_EXT_multisampled_render_to_texture") || config.extensions.has("GL_APPLE_framebuffer_multisample");
+#if defined(GLES_OVER_GL) && !defined(GLAD_ENABLED)
+#ifdef GLFIXES_NO_MSAA
+	config.multisample_supported = false;
+#else
+	// The MSAA resolve uses glBlitFramebuffer, which isn't core in legacy GL.
+	config.multisample_supported = config.multisample_supported && config.extensions.has("GL_EXT_framebuffer_blit");
+#endif
+#endif
 
 #ifdef GLES_OVER_GL
 	//TODO: causes huge problems with desktop video drivers. Making false for now, needs to be true to render SCREEN_TEXTURE mipmaps
@@ -6318,7 +6417,12 @@ void RasterizerStorageGLES2::initialize() {
 #endif
 
 #ifdef GLES_OVER_GL
+#ifdef GLAD_ENABLED
 	config.use_rgba_2d_shadows = false;
+#else
+	// R32F needs float textures and ARB_texture_rg; otherwise pack into RGBA8.
+	config.use_rgba_2d_shadows = !(config.float_texture_supported && config.extensions.has("GL_ARB_texture_rg"));
+#endif
 	config.support_depth_texture = true;
 	config.use_rgba_3d_shadows = false;
 	config.support_depth_cubemaps = true;
@@ -6440,10 +6544,10 @@ void RasterizerStorageGLES2::initialize() {
 	frame.current_rt = nullptr;
 	frame.clear_request = false;
 
-	glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, (GLint*)&config.max_vertex_texture_image_units);
-	glGetIntegerv(GL_MAX_TEXTURE_SIZE, (GLint*)&config.max_texture_size);
-	glGetIntegerv(GL_MAX_CUBE_MAP_TEXTURE_SIZE, (GLint*)&config.max_cubemap_texture_size);
-	glGetIntegerv(GL_MAX_VIEWPORT_DIMS, (GLint*)config.max_viewport_dimensions);
+	glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, (GLint *)&config.max_vertex_texture_image_units);
+	glGetIntegerv(GL_MAX_TEXTURE_SIZE, (GLint *)&config.max_texture_size);
+	glGetIntegerv(GL_MAX_CUBE_MAP_TEXTURE_SIZE, (GLint *)&config.max_cubemap_texture_size);
+	glGetIntegerv(GL_MAX_VIEWPORT_DIMS, (GLint *)config.max_viewport_dimensions);
 
 	// the use skeleton software path should be used if either float texture is not supported,
 	// OR max_vertex_texture_image_units is zero
