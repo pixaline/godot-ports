@@ -49,8 +49,9 @@ static_assert(sizeof(GLint) == 4 && sizeof(GLuint) == 4, "GLint/GLuint must be 3
 #define GL_DRAW_FRAMEBUFFER			GL_DRAW_FRAMEBUFFER_EXT
 #define GL_FRAMEBUFFER_COMPLETE 	GL_FRAMEBUFFER_COMPLETE_EXT
 
-
+#ifndef GL_PIXEL_PACK_BUFFER
 #define GL_PIXEL_PACK_BUFFER		GL_PIXEL_PACK_BUFFER_ARB
+#endif
 
 #define glGenerateMipmap 			glGenerateMipmapEXT
 

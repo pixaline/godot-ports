@@ -74,6 +74,7 @@
 - (void)stopSpeaking;
 - (bool)isSpeaking;
 - (bool)isPaused;
+- (void)update;
 - (void)speak:(const String &)text voice:(const String &)voice volume:(int)volume pitch:(float)pitch rate:(float)rate utterance_id:(int)utterance_id interrupt:(bool)interrupt;
 - (Array)getVoices;
 @end

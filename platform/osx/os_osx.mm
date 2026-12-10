@@ -440,7 +440,7 @@ static NSCursor *cursorFromSelector(SEL selector, SEL fallback = nil) {
 	}
 
 	if (!OS_OSX::singleton->resizable)
-		[OS_OSX::singleton->window_object setStyleMask:[OS_OSX::singleton->window_object styleMask] & ~NSWindowStyleMaskResizable];
+		_set_window_style_mask(OS_OSX::singleton->window_object, [OS_OSX::singleton->window_object styleMask] & ~NSWindowStyleMaskResizable);
 
 	if (OS_OSX::singleton->on_top)
 		[OS_OSX::singleton->window_object setLevel:NSFloatingWindowLevel];
@@ -1755,7 +1755,7 @@ int OS_OSX::get_current_video_driver() const {
 bool OS_OSX::tts_is_speaking() const {
 	ERR_FAIL_COND_V_MSG(!tts, false, "Enable the \"audio/general/text_to_speech\" project setting to use text-to-speech.");
 	ERR_FAIL_COND_V(!tts, false);
-	return [tts isSpeaking];
+	return [(TTS_OSX *)tts isSpeaking];
 }
 
 bool OS_OSX::tts_is_paused() const {
@@ -1993,7 +1993,6 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 	p_video_driver = VIDEO_DRIVER_GLES2;
 #endif
 
-	bool editor = Engine::get_singleton()->is_editor_hint();
 	bool gl_initialization_error = false;
 
 	while (true) {
@@ -2004,7 +2003,7 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 				RasterizerGLES3::make_current();
 				break;
 			} else {
-				if (GLOBAL_GET("rendering/quality/driver/fallback_to_gles2") || editor) {
+				if (GLOBAL_GET("rendering/quality/driver/fallback_to_gles2") || Engine::get_singleton()->is_editor_hint()) {
 					p_video_driver = VIDEO_DRIVER_GLES2;
 					gles3 = false;
 					continue;
@@ -2659,12 +2658,11 @@ bool OS_OSX::can_draw() const {
 
 void OS_OSX::set_clipboard(const String &p_text) {
 	NSString *copiedString = [NSString stringWithUTF8String:p_text.utf8().get_data()];
-	NSArray *copiedStringArray = [NSArray arrayWithObject:copiedString];
 
 	NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
 #ifdef MAC_OS_X_10_6_FEATURES
 	[pasteboard clearContents];
-	[pasteboard writeObjects:copiedStringArray];
+	[pasteboard writeObjects:[NSArray arrayWithObject:copiedString]];
 #else
 	[pasteboard declareTypes:[NSArray arrayWithObject:NSStringPboardType] owner:nil];
 	[pasteboard setString:copiedString forType:NSStringPboardType];
@@ -2833,7 +2831,7 @@ void OS_OSX::set_current_screen(int p_screen) {
 	bool was_fullscreen = false;
 	if (zoomed) {
 		// Temporary exit fullscreen mode to move window.
-		set_window_fullscreen(true);
+		set_window_fullscreen(false);
 		was_fullscreen = true;
 	}
 
@@ -3190,7 +3188,7 @@ void OS_OSX::set_window_resizable(bool p_enabled) {
 	}
 
 	if (p_enabled)
-		[window_object setStyleMask:[window_object styleMask] | NSWindowStyleMaskResizable];
+		_set_window_style_mask(window_object, [window_object styleMask] | NSWindowStyleMaskResizable);
 	else if (!zoomed)
 		_set_window_style_mask(window_object, [window_object styleMask] & ~NSWindowStyleMaskResizable);
 
@@ -3271,7 +3269,7 @@ bool OS_OSX::is_window_always_on_top() const {
 	if (zoomed) {
 		return on_top;
 	} else {
-		return [window_object level] == NSFloatingWindowLevel;
+		return (CGWindowLevel)[window_object level] == NSFloatingWindowLevel;
 	}
 }
 

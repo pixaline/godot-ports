@@ -65,7 +65,7 @@ typedef QTCaptureDevice CaptureDevice;
 @implementation MyCaptureSession
 
 - (id)initForFeed:(Ref<CameraFeed>)p_feed andDevice:(AVCaptureDevice *)p_device {
-	if (self = [super init]) {
+	if ((self = [super init])) {
 		NSError *error;
 		feed = p_feed;
 		width[0] = 0;
@@ -230,7 +230,7 @@ typedef QTCaptureDevice CaptureDevice;
 @implementation MyCaptureSession
 
 - (id)initForFeed:(Ref<CameraFeed>)p_feed andDevice:(QTCaptureDevice *)p_device {
-	if (self = [super init]) {
+	if ((self = [super init])) {
 		NSError *error = nil;
 		feed = p_feed;
 		frame_mutex = memnew(Mutex);
@@ -488,7 +488,7 @@ void CameraFeedOSX::deactivate_feed() {
 }
 
 - (id)initForServer:(CameraOSX *)p_server {
-	if (self = [super init]) {
+	if ((self = [super init])) {
 		camera_server = p_server;
 
 #ifndef CAMERA_OSX_QTKIT
