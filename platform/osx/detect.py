@@ -28,6 +28,7 @@ def get_opts():
         ("cc", "C compiler override (empty: gcc for pre-10.7 targets, else clang natively / 'cc' with OSXCross)", ""),
         ("cxx", "C++ compiler override (empty: g++ for pre-10.7 targets, else clang++ natively / 'c++' with OSXCross)", ""),
         ("linkflags", "Extra linker flags, space separated (e.g. a libatomic path for OSXCross PPC)", ""),
+        EnumVariable("ppc_cpu", "PowerPC CPU to optimize for; g4/g5 builds don't run on older CPUs", "generic", ("generic", "g4", "g5")),
         EnumVariable("use_glad", "Load OpenGL through GLAD (auto: only for 10.7+ targets)", "auto", ("auto", "yes", "no")),
         EnumVariable("macports_clang", "Build using Clang from MacPorts", "no", ("no", "5.0", "devel")),
         BoolVariable("debug_symbols", "Add debugging symbols to release/release_debug builds", True),
@@ -59,6 +60,18 @@ def _parse_version(v):
     # Compare versions as integer tuples: float("10.13") < float("10.5").
     return tuple(int(x) for x in str(v).strip().split("."))
 
+
+def _get_static_lib_path(env, name, flags):
+    # Ask the compiler where a runtime library lives (honours multilib dirs).
+    import subprocess
+
+    try:
+        out = subprocess.check_output(env.Split(env["CXX"]) + flags + ["-print-file-name=" + name])
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    path = out.decode("utf-8", "replace").strip()
+    # GCC echoes the bare name back when it can't find the file.
+    return path if os.path.isabs(path) and os.path.isfile(path) else None
 
 def configure(env):
     arch = env["arch"] or "x86_64"
@@ -119,17 +132,27 @@ def configure(env):
     env.Append(LINKFLAGS=arch_flags)
 
     if arch in ["ppc", "ppc64"]:
+
         # PowerPC is big-endian. core/io/resource_format_binary.cpp only
         # byte-swaps bulk PoolVector<int/real> array reads when this is
         # defined; without it, packed scene/resource data (written
         # little-endian, as virtually all real-world Godot files are)
         # gets loaded raw, corrupting every int/float array value.
         env.Append(CPPDEFINES=["BIG_ENDIAN_ENABLED"])
-    if arch == "ppc":
-        # 32-bit PowerPC has no native 64-bit CAS instruction, so 8-byte
-        # std::atomic ops (used by core/os/memory.cpp) are lowered to
-        # libatomic calls instead of inline instructions.
-        env.Append(LIBS=["atomic"])
+        if arch in ["ppc", "ppc64"] and env["ppc_cpu"] != "generic":
+            if arch == "ppc64" and env["ppc_cpu"] == "g4":
+                print("ppc_cpu=g4 can't be used with arch=ppc64 (64-bit PowerPC Macs are all G5).")
+                sys.exit(255)
+            # -mcpu=7450 (G4 7447/7450/7455) / 970 (G5): instruction scheduling for
+            # that CPU, and it enables AltiVec code generation.
+            env.Append(CCFLAGS=["-mcpu=" + {"g4": "7450", "g5": "970"}[env["ppc_cpu"]]])
+
+        # __text exceeds bl's +/-16MB range. ld64 adds branch islands within
+        # __text, but not for calls into GCC's separate __text_startup and
+        # __text_cold sections (main(), libstdc++'s cold __throw_* helpers).
+        # Merge them into __text so the islands cover every call.
+        for section in ["__text_cold", "__text_cold_coal", "__text_startup"]:
+            env.Append(LINKFLAGS=["-Wl,-rename_section,__TEXT," + section + ",__TEXT,__text"])
 
     ## Compiler configuration
 
@@ -206,13 +229,33 @@ def configure(env):
 
     if legacy:
         # Clang enables this by default for Objective-C; old GCC doesn't.
-        env.Append(CCFLAGS=["-fobjc-exceptions"])
+        # Only for Objective-C(++) sources: GCC warns about it for every C/C++ file.
+        def objc_exceptions_flag(target, source, env, for_signature):
+            if source and any(str(s).endswith((".m", ".mm")) for s in source):
+                return ["-fobjc-exceptions", "-fno-optimize-sibling-calls"]
+            return ""
+
+        env["OBJC_EXCEPTIONS_FLAG"] = objc_exceptions_flag
+        env.Append(CCFLAGS=["$OBJC_EXCEPTIONS_FLAG"])
         # No usable thread_local/__thread on pre-10.7 Darwin toolchains;
         # core/os/thread.cpp and Bullet fall back to uncached/pthread keys.
         env.Append(CPPDEFINES=["THREAD_LOCAL_UNSUPPORTED"])
 
     if env["linkflags"]:
         env.Append(LINKFLAGS=env.Split(env["linkflags"]))
+
+    if arch in ["ppc"]:
+        # 32-bit PowerPC has no native 64-bit CAS instruction, so 8-byte
+        # std::atomic ops (used by core/os/memory.cpp) are lowered to
+        # libatomic calls instead of inline instructions.
+        # Link it statically: -latomic picks the toolchain's dylib, whose install
+        # name is an absolute path on the build machine.
+        libatomic = _get_static_lib_path(env, "libatomic.a", ["-arch", "ppc", "-m32"])
+        if libatomic:
+            env.Append(LIBS=[env.File(libatomic)])
+        else:
+            print("Warning: static libatomic.a not found, linking -latomic (the dylib must be bundled).")
+            env.Append(LIBS=["atomic"])
 
     ## OpenGL loader
 

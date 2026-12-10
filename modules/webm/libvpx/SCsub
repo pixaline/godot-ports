@@ -251,7 +251,7 @@ elif env["platform"] != "windows":  # Disable for Windows, yasm SIMD optimizatio
     )
     webm_cpu_arm = (
         is_x11_or_server_arm
-        or (not is_macos_x86 and env["platform"] == "osx")
+        or (env["platform"] == "osx" and env["arch"] == "arm64")
         or (not is_ios_x86 and env["platform"] == "iphone")
         or (not is_android_x86 and env["platform"] == "android")
     )

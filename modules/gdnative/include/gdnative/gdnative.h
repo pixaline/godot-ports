@@ -43,7 +43,11 @@ extern "C" {
 #if TARGET_OS_IPHONE
 #define GDCALLINGCONV __attribute__((visibility("default")))
 #elif TARGET_OS_MAC
+#if defined(__x86_64__) || defined(__aarch64__)
 #define GDCALLINGCONV __attribute__((sysv_abi))
+#else // PowerPC, i386: only one C calling convention.
+#define GDCALLINGCONV
+#endif
 #endif
 
 #else // Linux/BSD/Web

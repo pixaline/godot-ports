@@ -99,6 +99,7 @@
 #endif
 
 #include <mach/mach_time.h>
+#include <objc/message.h>
 
 #ifndef NSINTEGER_DEFINED
 // NSInteger/NSUInteger were introduced in the 10.5 SDK.
@@ -163,6 +164,19 @@ static Vector2 get_mouse_pos(NSPoint locationInWindow) {
 	mouse_x = p.x * s;
 	mouse_y = (contentRect.size.height - p.y) * s;
 	return Vector2(mouse_x, mouse_y);
+}
+
+// -setStyleMask: is 10.6+ (and only declared from the 10.6 SDK). Before that the
+// style mask is fixed at window creation, so a 10.5 build skips the change there.
+static void _set_window_style_mask(NSWindow *p_window, NSUInteger p_mask) {
+#ifdef MAC_OS_X_10_6_FEATURES
+	[p_window setStyleMask:p_mask];
+#else
+	SEL sel = @selector(setStyleMask:);
+	if ([p_window respondsToSelector:sel]) {
+		((void (*)(id, SEL, NSUInteger))objc_msgSend)(p_window, sel, p_mask);
+	}
+#endif
 }
 
 static NSCursor *cursorFromSelector(SEL selector, SEL fallback = nil) {
@@ -2234,7 +2248,7 @@ void OS_OSX::set_cursor_shape(CursorShape p_shape) {
 				[[NSCursor openHandCursor] set];
 				break;
 			case CURSOR_FORBIDDEN:
-				[[NSCursor operationNotAllowedCursor] set];
+				[cursorFromSelector(@selector(operationNotAllowedCursor)) set];
 				break;
 			case CURSOR_VSIZE:
 				[cursorFromSelector(@selector(_windowResizeNorthSouthCursor), @selector(resizeUpDownCursor)) set];
@@ -2572,6 +2586,11 @@ String OS_OSX::get_godot_dir_name() const {
 String OS_OSX::get_system_dir(SystemDir p_dir, bool p_shared_storage) const {
 	NSSearchPathDirectory spid;
 	bool found = true;
+#ifndef MAC_OS_X_10_6_FEATURES
+	// Folders without an NSSearchPathDirectory constant in older SDKs; they
+	// still exist in the home folder, so resolve them directly.
+	const char *home_subdir = nullptr;
+#endif
 
 	switch (p_dir) {
 		case SYSTEM_DIR_DESKTOP: {
@@ -2584,22 +2603,42 @@ String OS_OSX::get_system_dir(SystemDir p_dir, bool p_shared_storage) const {
 #ifdef MAC_OS_X_10_5_FEATURES
 			spid = NSDownloadsDirectory;
 #else
-			spid = NSDocumentDirectory; // NSDownloadsDirectory is 10.5+.
+			home_subdir = "Downloads"; // NSDownloadsDirectory is 10.5+.
 #endif
 		} break;
 		case SYSTEM_DIR_MOVIES: {
+#ifdef MAC_OS_X_10_6_FEATURES
 			spid = NSMoviesDirectory;
+#else
+			home_subdir = "Movies"; // NSMoviesDirectory is 10.6+.
+#endif
 		} break;
 		case SYSTEM_DIR_MUSIC: {
+#ifdef MAC_OS_X_10_6_FEATURES
 			spid = NSMusicDirectory;
+#else
+			home_subdir = "Music"; // NSMusicDirectory is 10.6+.
+#endif
 		} break;
 		case SYSTEM_DIR_PICTURES: {
+#ifdef MAC_OS_X_10_6_FEATURES
 			spid = NSPicturesDirectory;
+#else
+			home_subdir = "Pictures"; // NSPicturesDirectory is 10.6+.
+#endif
 		} break;
 		default: {
 			found = false;
 		}
 	}
+
+#ifndef MAC_OS_X_10_6_FEATURES
+	if (home_subdir) {
+		String home;
+		home.parse_utf8([NSHomeDirectory() UTF8String]);
+		return home.plus_file(home_subdir);
+	}
+#endif
 
 	String ret;
 	if (found) {
@@ -2794,7 +2833,7 @@ void OS_OSX::set_current_screen(int p_screen) {
 	bool was_fullscreen = false;
 	if (zoomed) {
 		// Temporary exit fullscreen mode to move window.
-		[window_object toggleFullScreen:nil];
+		set_window_fullscreen(true);
 		was_fullscreen = true;
 	}
 
@@ -2803,7 +2842,7 @@ void OS_OSX::set_current_screen(int p_screen) {
 
 	if (was_fullscreen) {
 		// Re-enter fullscreen mode.
-		[window_object toggleFullScreen:nil];
+		set_window_fullscreen(true);
 	}
 };
 
@@ -3099,10 +3138,7 @@ void OS_OSX::set_window_fullscreen(bool p_enabled) {
 		if (layered_window)
 			set_window_per_pixel_transparency_enabled(false);
 		if (!resizable) {
-#ifdef MAC_OS_X_10_6_FEATURES
-			// -setStyleMask: is 10.6+.
-			[window_object setStyleMask:[window_object styleMask] | NSWindowStyleMaskResizable];
-#endif
+			_set_window_style_mask(window_object, [window_object styleMask] | NSWindowStyleMaskResizable);
 		}
 		if (p_enabled) {
 			[window_object setContentMinSize:NSMakeSize(0, 0)];
@@ -3156,7 +3192,7 @@ void OS_OSX::set_window_resizable(bool p_enabled) {
 	if (p_enabled)
 		[window_object setStyleMask:[window_object styleMask] | NSWindowStyleMaskResizable];
 	else if (!zoomed)
-		[window_object setStyleMask:[window_object styleMask] & ~NSWindowStyleMaskResizable];
+		_set_window_style_mask(window_object, [window_object styleMask] & ~NSWindowStyleMaskResizable);
 
 	resizable = p_enabled;
 };
@@ -3296,9 +3332,9 @@ void OS_OSX::set_borderless_window(bool p_borderless) {
 	[window_object orderOut:nil];
 
 	if (p_borderless) {
-		[window_object setStyleMask:NSWindowStyleMaskBorderless];
+		_set_window_style_mask(window_object, NSWindowStyleMaskBorderless);
 	} else {
-		[window_object setStyleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | (resizable ? NSWindowStyleMaskResizable : 0)];
+		_set_window_style_mask(window_object, NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | (resizable ? NSWindowStyleMaskResizable : 0));
 
 		// Force update of the window styles
 		NSRect frameRect = [window_object frame];
