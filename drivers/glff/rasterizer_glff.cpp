@@ -2,6 +2,33 @@
 
 #include "core/os/os.h"
 
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#elif defined(X11_ENABLED)
+// Declared here rather than through <GL/glx.h>, which clashes with GLAD.
+extern "C" void (*glXGetProcAddressARB(const GLubyte *p_name))(void);
+#endif
+
+// ARB_fragment_program queries (not declared by GLAD).
+#define GLFF_GL_FRAGMENT_PROGRAM_ARB 0x8804
+#define GLFF_GL_MAX_PROGRAM_NATIVE_ALU_INSTRUCTIONS_ARB 0x880E
+// GPUs whose fragment programs are limited to fewer native ALU instructions
+// than this (e.g. Radeon 9500-9800/X300-X600 report 64) can't run GLES2's
+// scene shaders in hardware; the driver silently falls back to software.
+#define GLFF_MIN_GLES2_FRAGMENT_ALU_INSTRUCTIONS 128
+
+typedef void(GLAPIENTRY *GLFFGetProgramivARBProc)(GLenum p_target, GLenum p_pname, GLint *r_params);
+
+static GLFFGetProgramivARBProc _get_program_iv_arb_proc() {
+#if defined(__APPLE__)
+	return (GLFFGetProgramivARBProc)dlsym(RTLD_DEFAULT, "glGetProgramivARB");
+#elif defined(X11_ENABLED)
+	return (GLFFGetProgramivARBProc)glXGetProcAddressARB((const GLubyte *)"glGetProgramivARB");
+#else
+	return nullptr;
+#endif
+}
+
 RasterizerStorage *RasterizerGLFF::get_storage() {
 	return storage;
 }
@@ -14,7 +41,43 @@ RasterizerScene *RasterizerGLFF::get_scene() {
 	return scene;
 }
 
+bool RasterizerGLFF::is_gles2_unsuitable(String &r_reason) {
+	const char *renderer = (const char *)glGetString(GL_RENDERER);
+	if (renderer && strstr(renderer, "Apple Software Renderer")) {
+		r_reason = "the OpenGL context runs on Apple's software renderer";
+		return true;
+	}
+
+	const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
+	if (!extensions || !strstr(extensions, "GL_ARB_fragment_program")) {
+		return false;
+	}
+
+	GLFFGetProgramivARBProc get_program_iv = _get_program_iv_arb_proc();
+	if (!get_program_iv) {
+		return false;
+	}
+
+	GLint native_alu_instructions = 0;
+	get_program_iv(GLFF_GL_FRAGMENT_PROGRAM_ARB, GLFF_GL_MAX_PROGRAM_NATIVE_ALU_INSTRUCTIONS_ARB, &native_alu_instructions);
+	while (glGetError() != GL_NO_ERROR) {
+		// Clear any error from drivers that don't implement the query.
+	}
+
+	if (native_alu_instructions > 0 && native_alu_instructions < GLFF_MIN_GLES2_FRAGMENT_ALU_INSTRUCTIONS) {
+		r_reason = vformat("the GPU's fragment programs are limited to %d native ALU instructions, so GLES2 shaders would run in software", native_alu_instructions);
+		return true;
+	}
+	return false;
+}
+
 Error RasterizerGLFF::is_viable() {
+#ifdef GLAD_ENABLED
+	// glGetString is a GLAD function pointer on these platforms.
+	if (!gladLoadGL()) {
+		return ERR_UNAVAILABLE;
+	}
+#endif
 	// No GLAD/extension loader here at all (unlike GLES2) -- GLFF only
 	// ever calls core OpenGL 1.2 entry points (proposal §2's strict
 	// floor), which every GL context provides by construction. This is a

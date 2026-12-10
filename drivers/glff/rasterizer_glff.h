@@ -42,6 +42,10 @@ public:
 	virtual void finalize();
 
 	static Error is_viable();
+	// With a GL context current and GLES2 viable: returns true (and why) when
+	// GLES2 would still run its shaders in software, so GLFF is the better
+	// choice. Used for the rendering/quality/driver/fallback_to_glff setting.
+	static bool is_gles2_unsuitable(String &r_reason);
 	static void make_current();
 	static void register_config();
 

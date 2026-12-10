@@ -98,7 +98,9 @@ Error ContextGL_X11::initialize() {
 
 	GLXCREATECONTEXTATTRIBSARBPROC glXCreateContextAttribsARB = (GLXCREATECONTEXTATTRIBSARBPROC)glXGetProcAddress((const GLubyte *)"glXCreateContextAttribsARB");
 
-	ERR_FAIL_COND_V(!glXCreateContextAttribsARB, ERR_UNCONFIGURED);
+	// Only the GLES3 (core profile) context needs GLX_ARB_create_context;
+	// legacy contexts (GLES2, GLFF) also work on old GLX implementations.
+	ERR_FAIL_COND_V(context_type == GLES_3_0_COMPATIBLE && !glXCreateContextAttribsARB, ERR_UNCONFIGURED);
 
 	static int visual_attribs[] = {
 		GLX_RENDER_TYPE, GLX_RGBA_BIT,
