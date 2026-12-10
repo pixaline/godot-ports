@@ -2,11 +2,5 @@
 
 Import("env")
 
-if env["platform"] == "windows":
-    env_dsound = env.Clone()
-    
-    # Add DirectSound library
-    env_dsound.Append(LIBS=["dsound", "dxguid"])
-    
-    # DirectSound driver source
-    env_dsound.add_source_files(env.drivers_sources, "*.cpp")
+# Driver source code. dsound/dxguid are already linked by platform/windows/detect.py.
+env.add_source_files(env.drivers_sources, "*.cpp")

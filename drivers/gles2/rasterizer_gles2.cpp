@@ -81,7 +81,7 @@
 #endif
 
 #if defined(MINGW_ENABLED) || defined(_MSC_VER)
-#if (_WIN32_WINNT >= 0x0601)
+#ifndef NO_SECURE_CRT // XP-era msvcrt.dll has no *_s functions.
 #define strcpy strcpy_s
 #endif
 #endif
