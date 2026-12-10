@@ -63,3 +63,20 @@ The [`xp`](https://github.com/pixaline/godot-ports/tree/xp) branch is kept separ
 ## Issues
 
 - **Mac OS X 10.4 is not supported yet.** Its OpenGL stack is limited to OpenGL 1.5 on all video cards ([reference](http://web.archive.org/web/20090823045343/http://homepage.mac.com/arekkusu/bugs/GLInfo_10411Intel.html)), so the shaders would need rewriting for older GLSL versions.
+
+## OSXCross linker fix
+
+PowerPC `bl` instructions only reach ±16 MB. Once the code section of a build grows past that, which Godot does easily, ld64 has to insert *branch islands*: small stubs placed within range that jump on to the real target. ld64-253.9, the version shipped with OSXCross's cctools-port, gets this wrong when the branch target is a symbol plus an offset.
+
+`misc/ld64-253.9-ppc-branch-island-addend.patch` fixes both:
+
+- **Last island in a chain:** the island that jumps to the real target now includes the offset (`cctools/ld64/src/ld/passes/branch_island.cpp`).
+- **Original call:** its offset is cleared once it has been redirected to an island.
+
+**This patch is needed for Mac OS X 10.4 builds under OSXCross to succeed.** Apply it to the cctools-port source your OSXCross toolchain uses, then rebuild ld64:
+
+```
+cd <cctools-port>
+patch -p1 < ld64-253.9-ppc-branch-island-addend.patch
+make install
+```
