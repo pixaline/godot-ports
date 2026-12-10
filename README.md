@@ -1,25 +1,65 @@
-# Godot 3.6+ for unsupported PPC/Intel Mac OS X
+# Godot 3.6 for PowerPC and Intel Mac OS X 10.5+
 
-This is a tweaked Godot 3.6 branch that is intended to compile for the Mac OS X 10.4/10.5/10.6 on both PPC and Intel. The project is tested mainly using the OSXCross project and GCC. Several changes were made:
-- GLES3/OpenGL 3.0/GLAD is disabled and not compiled. GLES2 is thus using Apple's OpenGL framework directly.
-- Certain C++11 code (such as thread_local, etc) are replaced/removed to play along with older GCC (5.5.0+).
-- Certain OSX code (that Apple marks "depreceated") is wrapped in specific defines for selective compilation.
-  - Very modern OSX code (targeting 10.14) is removed.
-- Removed tests, translations, docs translations, and documentation to reduce final binary size.
-  - If needed, simply uncomment the .gen.h import.
+A custom Godot 3.6 branch that builds for Mac OS X 10.5 Leopard on PowerPC and Intel. Generate a patch and apply to your own custom engine build!
+
+## Changes
+The project now detects older OS X versions down to 10.5 (10.4 support coming in the future) and offers feature sets fitting for each version. **10.7+ targets** build like upstream: GLES3, GLAD, AVFoundation, the 10.14 permission and TTS APIs, precise scrolling, and so on.
+
+**Big-endian (PowerPC) support:** binary resources, mesh data and 16-bit audio samples are read and written correctly. Data stays little-endian on disk, so projects can be shared with Intel machines. CoreAudio output and capture use native byte order.
+
+### Changes for OS X versions older than 10.7:
+- GLES2 only, using Apple's OpenGL framework directly (no GLAD). GL features such as float textures, S3TC, NPOT and MSAA are detected through extensions instead of being assumed.
+- GCC-based toolchain defaults, built with strict `-std=c11`/`-std=c++14`.
+- A fallback where `thread_local` isn't available (Godot core and Bullet).
+- QTKit camera backend, NSSpeechSynthesizer text-to-speech, and Carbon/AppKit fallbacks for APIs added after 10.5.
+
+## Build options
+
+| Option | Default | Description |
+|---|---|---|
+| `arch` | `x86_64` | `ppc`, `ppc64`, `i386`, `x86_64` or `arm64`. |
+| `osx_version` | per arch | Minimum macOS version. Defaults: `10.5` for ppc/ppc64/i386, `10.13` for x86_64, `11.0` for arm64. |
+| `use_glad` | `auto` | Load OpenGL through GLAD. `auto` means only for 10.7+ targets. |
+| `gles3` | `yes` | Build the GLES3 renderer. Turned off automatically for targets older than 10.7. |
+| `editor_translations` | `yes` | Embed editor and class reference translations. |
+| `editor_font_fallbacks` | `yes` | Embed the CJK/Arabic/Hebrew/Thai/Devanagari fallback fonts. |
+| `cc` / `cxx` | auto | Compiler override. Defaults: `gcc`/`g++` for targets older than 10.7; otherwise `clang`/`clang++` natively, or `cc`/`c++` with OSXCross. |
+| `linkflags` | empty | Extra linker flags, separated by spaces (for example a libatomic path). |
 
 ## Building
-To compile for the PPC, type: `scons platform=osx osx_version=10.4 arch=ppc tools=no target=release_debug debug_symbols=no modules_enabled_by_default=no`. This builds a release target which is meant to be bundled with a .pck file (can be placed in Resources/ folder with same name as executable, if bundling in an .app). To compile the stand-alone editor, type: `tools=yes`. Note that this build might cause problems on the PPC, read below.
 
-To compile with all the default modules, just type `modules_enabled_by_default=yes`. Be aware that some modules still have C++11 code, such as the raycast, xatlas_unwrap, etc and camera module. You can disable/enable specific modules by typing `module_..._enabled=no` or `=yes`.
+PowerPC export template:
 
-To compile builds targeting Intel, I use the same command with `arch=i386` or `arch=x86_64`. To further learn the compilation process, read the file `platform/osx/detect.py`.
+```
+scons platform=osx arch=ppc tools=no target=release_debug debug_symbols=no
+```
+
+This builds a release target meant to be bundled with a `.pck` file. Put the `.pck` in `Contents/Resources/` with the same name as the executable when bundling an `.app`.
+
+To build the editor, use `tools=yes`. On PowerPC, also add `editor_translations=no editor_font_fallbacks=no` to keep the binary small (see Issues).
+
+`modules_enabled_by_default=no` gives a minimal build. Modules that can't build for the target (for example raycast and the CPU lightmapper on 32-bit) are skipped automatically. Enable or disable individual modules with `module_<name>_enabled=yes|no`.
+
+Intel builds work the same way, with `arch=i386` (10.5 by default) or `arch=x86_64 osx_version=10.6` (or any version you need).
+
+To see how a configuration is set up, read `platform/osx/detect.py`.
 
 ### OSXCross
-To compile using OSXCross, first install it and follow its readme, and then type: `OSXCROSS_ROOT="/opt/osxcross-ppc" scons osxcross_sdk=darwin9 [...]`. You would first need to build a newer GCC version in the OSXCross directory first, as the early Mac OS X SDK c++ compilers are outdated. This can be accomplished with the command `./build_gcc.sh` in the OSXCross repository. Note that the PPC build of GCC need a special building process, [read more here](https://github.com/tpoechtrager/osxcross?tab=readme-ov-file). Furthermore, if you install multiple Mac OS X SDKs, you can use different ones for PPC and Intel. For me, the best SDKs were: `osxcross_sdk=darwin9` (10.4 SDK) for building PPC and `osxcross_sdk=darwin14` (10.10 SDK) for building Intel.
+
+Install [OSXCross](https://github.com/tpoechtrager/osxcross) and follow its readme, then run:
+
+```
+OSXCROSS_ROOT="/opt/osxcross-ppc" scons platform=osx osxcross_sdk=darwin9 arch=ppc [...]
+```
+
+The C++ compilers in the old Mac OS X SDKs are too old for Godot, so build a newer GCC in the OSXCross directory with `./build_gcc.sh`. For targets older than 10.7, the build uses `<triple>-gcc`/`<triple>-g++` by default. The PowerPC GCC needs a special build process; see the OSXCross readme.
+
+You can install several SDKs and use different ones per architecture: for example `osxcross_sdk=darwin9` (10.5 SDK) for PowerPC and `osxcross_sdk=darwin14` (10.10 SDK) for Intel. The deployment target can't be newer than the SDK, so pass `osx_version=10.10` or lower when building x86_64 with the 10.10 SDK.
+
+## Combining with the Windows XP branch
+
+The [`xp`](https://github.com/pixaline/godot-ports/tree/xp) branch is kept separate but combines cleanly with this one. Both branches' changes apply to the same Godot 3.6 tree in either order, and their build switches don't overlap, so you can add both targets to your own engine.
 
 ## Issues
-- The tools version is too big to compile for the PowerPC:
-	`ld: bl PPC branch out of range (33006356 max is +/-16MB): from __start (0x000024B4) to _main (0x01F7CAB0) in '__start'`.
-	It might be something with my setup, but I'm not sure.
-- Building for OS X 10.4 PowerPC isn't worth it, as it only supports OpenGL 1.5 across all video cards ([reference here](http://web.archive.org/web/20090823045343/http://homepage.mac.com/arekkusu/bugs/GLInfo_10411Intel.html)). The shaders would need to be re-written for earlier GLSL versions.
+
+- **Mac OS X 10.4 is not supported yet.** Its OpenGL stack is limited to OpenGL 1.5 on all video cards ([reference](http://web.archive.org/web/20090823045343/http://homepage.mac.com/arekkusu/bugs/GLInfo_10411Intel.html)), so the shaders would need rewriting for older GLSL versions.
