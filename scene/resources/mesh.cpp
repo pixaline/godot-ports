@@ -1079,9 +1079,26 @@ bool ArrayMesh::_get(const StringName &p_name, Variant &r_ret) const {
 
 	Dictionary d;
 
+#ifdef BIG_ENDIAN_ENABLED
+	// The renderer holds native (big-endian) bytes; expose the canonical
+	// little-endian layout so saving and duplicate() (which feeds this back
+	// into _set) round-trip. The swaps are their own inverse; PoolVector's
+	// copy-on-write keeps the renderer's copy untouched.
+	{
+		const uint32_t be_format = VS::get_singleton()->mesh_surface_get_format(mesh, idx);
+		const int be_vertex_count = VS::get_singleton()->mesh_surface_get_array_len(mesh, idx);
+		PoolVector<uint8_t> be_array = VS::get_singleton()->mesh_surface_get_array(mesh, idx);
+		PoolVector<uint8_t> be_index_array = VS::get_singleton()->mesh_surface_get_index_array(mesh, idx);
+		_big_endian_swap_mesh_array(be_array, be_format, be_vertex_count);
+		_big_endian_swap_index_array(be_index_array, be_vertex_count);
+		d["array_data"] = be_array;
+		d["array_index_data"] = be_index_array;
+	}
+#else
 	d["array_data"] = VS::get_singleton()->mesh_surface_get_array(mesh, idx);
-	d["vertex_count"] = VS::get_singleton()->mesh_surface_get_array_len(mesh, idx);
 	d["array_index_data"] = VS::get_singleton()->mesh_surface_get_index_array(mesh, idx);
+#endif
+	d["vertex_count"] = VS::get_singleton()->mesh_surface_get_array_len(mesh, idx);
 	d["index_count"] = VS::get_singleton()->mesh_surface_get_array_index_len(mesh, idx);
 	d["primitive"] = VS::get_singleton()->mesh_surface_get_primitive_type(mesh, idx);
 	d["format"] = VS::get_singleton()->mesh_surface_get_format(mesh, idx);
@@ -1099,7 +1116,13 @@ bool ArrayMesh::_get(const StringName &p_name, Variant &r_ret) const {
 
 	Array md;
 	for (int i = 0; i < blend_shape_data.size(); i++) {
+#ifdef BIG_ENDIAN_ENABLED
+		PoolVector<uint8_t> shape = blend_shape_data[i];
+		_big_endian_swap_mesh_array(shape, VS::get_singleton()->mesh_surface_get_format(mesh, idx), VS::get_singleton()->mesh_surface_get_array_len(mesh, idx));
+		md.push_back(shape);
+#else
 		md.push_back(blend_shape_data[i]);
+#endif
 	}
 
 	d["blend_shape_data"] = md;

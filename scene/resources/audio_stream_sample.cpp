@@ -410,32 +410,27 @@ AudioStreamPlaybackSample::AudioStreamPlaybackSample() {
 
 /////////////////////
 
+#ifdef BIG_ENDIAN_ENABLED
+// Outside this class (resource files, the WAV importer, save_to_wav(),
+// get_data()/set_data()) "data" is little-endian, while the mixer reads
+// native int16_t. 16-bit sample data is therefore kept byte-swapped
+// internally and converted at every boundary, so loading, saving,
+// duplicate() and scripts setting "data"/"format" in any order all agree.
+static void _swap_16bit_samples(uint8_t *p_data, int p_bytes) {
+	uint16_t *samples = (uint16_t *)p_data;
+	const int count = p_bytes / 2;
+	for (int i = 0; i < count; i++) {
+		samples[i] = (uint16_t)((samples[i] >> 8) | (samples[i] << 8));
+	}
+}
+#endif
+
 void AudioStreamSample::set_format(Format p_format) {
 #ifdef BIG_ENDIAN_ENABLED
-	// "data" (PoolVector<uint8_t>, i.e. VARIANT_RAW_ARRAY) is loaded raw by
-	// core/io/resource_format_binary.cpp -- unlike its typed Variant array
-	// cases (int/real/vector/...), raw byte arrays are never byte-swapped
-	// there, since a byte array has no defined element size at that layer.
-	// For FORMAT_16_BITS, each sample is a 2-byte value, so it needs
-	// swapping once we know the format.
-	//
-	// AudioStreamSample's ADD_PROPERTY order in _bind_methods() is "data"
-	// then "format", and resource deserialization sets properties in that
-	// same order, so set_data() has already stored this sample's raw
-	// (little-endian, as authored) bytes by the time this runs -- this
-	// swaps them in place, exactly once, on the transition into
-	// FORMAT_16_BITS with data already present. This deliberately does NOT
-	// fire for e.g. `AudioStreamSample.new()` followed by manually
-	// assigning already-native-order data via script in the same order,
-	// since that's indistinguishable from the deserialization case from
-	// here; that path is far less common than loading an imported sample.
-	if (p_format == FORMAT_16_BITS && format != FORMAT_16_BITS && data && data_bytes > 0) {
-		int16_t *samples = (int16_t *)((uint8_t *)data + DATA_PAD);
-		int count = data_bytes / 2;
-		for (int i = 0; i < count; i++) {
-			uint16_t v = (uint16_t)samples[i];
-			samples[i] = (int16_t)((v >> 8) | (v << 8));
-		}
+	if (data && data_bytes > 0 && ((p_format == FORMAT_16_BITS) != (format == FORMAT_16_BITS))) {
+		AudioServer::get_singleton()->lock();
+		_swap_16bit_samples((uint8_t *)data + DATA_PAD, data_bytes);
+		AudioServer::get_singleton()->unlock();
 	}
 #endif
 	format = p_format;
@@ -518,6 +513,11 @@ void AudioStreamSample::set_data(const PoolVector<uint8_t> &p_data) {
 		uint8_t *dataptr = (uint8_t *)data;
 		memcpy(dataptr + DATA_PAD, r.ptr(), datalen);
 		data_bytes = datalen;
+#ifdef BIG_ENDIAN_ENABLED
+		if (format == FORMAT_16_BITS) {
+			_swap_16bit_samples(dataptr + DATA_PAD, datalen);
+		}
+#endif
 	}
 
 	AudioServer::get_singleton()->unlock();
@@ -531,6 +531,11 @@ PoolVector<uint8_t> AudioStreamSample::get_data() const {
 			PoolVector<uint8_t>::Write w = pv.write();
 			uint8_t *dataptr = (uint8_t *)data;
 			memcpy(w.ptr(), dataptr + DATA_PAD, data_bytes);
+#ifdef BIG_ENDIAN_ENABLED
+			if (format == FORMAT_16_BITS) {
+				_swap_16bit_samples(w.ptr(), data_bytes);
+			}
+#endif
 		}
 	}
 
