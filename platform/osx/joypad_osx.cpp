@@ -28,8 +28,9 @@
 /* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
 /**************************************************************************/
 
-#ifdef OSX_JOYPAD_ENABLED
 #include "joypad_osx.h"
+
+#ifdef OSX_JOYPAD_ENABLED
 
 #include <machine/endian.h>
 
@@ -251,18 +252,19 @@ void JoypadOSX::_device_added(IOReturn p_res, IOHIDDeviceRef p_device) {
 	joypad new_joypad;
 	if (is_joypad(p_device)) {
 		configure_joypad(p_device, &new_joypad);
-#if MAC_OS_X_VERSION_MIN_REQUIRED == 1060
-		
+		// IOHIDDeviceGetService() is 10.6+: not declared by older SDKs, and
+		// weak-linked (checked at runtime) for older deployment targets.
+#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1060
+#if MAC_OS_X_VERSION_MIN_REQUIRED < 1060
 		if (IOHIDDeviceGetService) {
 #endif
-#if MAC_OS_X_VERSION_MIN_REQUIRED >= 1060
 			const io_service_t ioservice = IOHIDDeviceGetService(p_device);
 			if ((ioservice) && (FFIsForceFeedback(ioservice) == FF_OK) && new_joypad.config_force_feedback(ioservice)) {
 				new_joypad.ffservice = ioservice;
 			}
-#endif
-#if MAC_OS_X_VERSION_MIN_REQUIRED == 1060
+#if MAC_OS_X_VERSION_MIN_REQUIRED < 1060
 		}
+#endif
 #endif
 		device_list.push_back(new_joypad);
 	}
@@ -542,7 +544,7 @@ bool JoypadOSX::have_device(IOHIDDeviceRef p_device) const {
 	}
 	return false;
 }
-/*
+
 static CFDictionaryRef create_match_dictionary(const UInt32 page, const UInt32 usage, int *okay) {
 	CFDictionaryRef retval = NULL;
 	CFNumberRef pageNumRef = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &page);
@@ -567,7 +569,6 @@ static CFDictionaryRef create_match_dictionary(const UInt32 page, const UInt32 u
 
 	return retval;
 }
-*/
 
 void JoypadOSX::config_hid_manager(CFArrayRef p_matching_array) const {
 	CFRunLoopRef runloop = CFRunLoopGetCurrent();
@@ -588,7 +589,6 @@ JoypadOSX::JoypadOSX() {
 	self = this;
 	input = (InputDefault *)Input::get_singleton();
 
-/*
 	int okay = 1;
 	const void *vals[] = {
 		(void *)create_match_dictionary(kHIDPage_GenericDesktop, kHIDUsage_GD_Joystick, &okay),
@@ -611,7 +611,6 @@ JoypadOSX::JoypadOSX() {
 		}
 		CFRelease(array);
 	}
-*/
 }
 
 JoypadOSX::~JoypadOSX() {
@@ -624,4 +623,5 @@ JoypadOSX::~JoypadOSX() {
 	CFRelease(hid_manager);
 	hid_manager = NULL;
 }
-#endif
+
+#endif // OSX_JOYPAD_ENABLED

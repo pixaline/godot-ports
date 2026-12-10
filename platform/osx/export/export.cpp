@@ -2106,11 +2106,9 @@ bool EditorExportPlatformOSX::has_valid_project_configuration(const Ref<EditorEx
 }
 
 EditorExportPlatformOSX::EditorExportPlatformOSX() {
-	/*
 	Ref<Image> img = memnew(Image(_osx_logo));
 	logo.instance();
 	logo->create_from_image(img);
-	*/
 }
 
 EditorExportPlatformOSX::~EditorExportPlatformOSX() {

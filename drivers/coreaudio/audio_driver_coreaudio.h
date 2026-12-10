@@ -40,14 +40,16 @@
 #include <CoreAudio/AudioHardware.h>
 #endif
 
-#ifndef MAC_OS_X_10_6_FEATURES
-	#define AudioComponentInstanceNew		OpenAComponent
-	#define AudioComponentInstanceDispose		CloseComponent
-	#define AudioComponentFindNext			FindNextComponent
-	#define AudioComponentInstance			ComponentInstance
-	#define AudioComponentDescription		ComponentDescription
-	#define	AudioComponent					Component
-	#define CA_DO_NOT_USE_AUDIO_COMPONENT	1
+#if defined(OSX_ENABLED) && !defined(MAC_OS_X_10_6_FEATURES)
+// The AudioComponent API is 10.6+; map it onto the Component Manager.
+// (iOS always has AudioComponent, hence OSX_ENABLED.)
+#define AudioComponentInstanceNew OpenAComponent
+#define AudioComponentInstanceDispose CloseComponent
+#define AudioComponentFindNext FindNextComponent
+#define AudioComponentInstance ComponentInstance
+#define AudioComponentDescription ComponentDescription
+#define AudioComponent Component
+#define CA_DO_NOT_USE_AUDIO_COMPONENT 1
 #endif
 
 class AudioDriverCoreAudio : public AudioDriver {

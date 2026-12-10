@@ -39,16 +39,15 @@
 #include <string.h>
 #include <unistd.h>
 
-#if defined(DEBUG_ENABLED)
-//#define CRASH_HANDLER_ENABLED 0
+// backtrace() (execinfo.h) is 10.5+.
+#if defined(DEBUG_ENABLED) && defined(MAC_OS_X_10_5_FEATURES)
+#define CRASH_HANDLER_ENABLED 1
 #endif
 
 #ifdef CRASH_HANDLER_ENABLED
 #include <cxxabi.h>
 #include <dlfcn.h>
-#ifndef __APPLE__
 #include <execinfo.h>
-#endif
 #include <signal.h>
 #include <stdlib.h>
 
@@ -56,7 +55,7 @@
 #include <mach-o/getsect.h>
 
 static uint64_t load_address() {
-#if defined(__x86_64) || defined(__x86_64__) || defined(__amd64__)
+#ifdef __LP64__
 	const struct segment_command_64 *cmd = getsegbyname("__TEXT");
 #else
 	const struct segment_command *cmd = getsegbyname("__TEXT");

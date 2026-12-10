@@ -34,31 +34,28 @@
 #include "camera_osx.h"
 #include "servers/camera/camera_feed.h"
 
-#ifdef MAC_OS_X_10_6_FEATURES
+// AVFoundation capture is 10.7+ on macOS; older targets (10.5/10.6) use QTKit.
+#ifdef MAC_OS_X_10_7_FEATURES
 #import <AVFoundation/AVFoundation.h>
+typedef AVCaptureDevice CaptureDevice;
 #else
+#define CAMERA_OSX_QTKIT
+#include "core/os/mutex.h"
 #import <QTKit/QTKit.h>
-#define AVCaptureDevice QTCaptureDevice
-#define AVCaptureDeviceInput QTCaptureDeviceInput
-#define AVCaptureVideoDataOutput QTCaptureDecompressedVideoOutput
+typedef QTCaptureDevice CaptureDevice;
 #endif
+
+#ifndef CAMERA_OSX_QTKIT
 
 //////////////////////////////////////////////////////////////////////////
 // MyCaptureSession - This is a little helper class so we can capture our frames
 
-#ifdef MAC_OS_X_10_6_FEATURES
 @interface MyCaptureSession : AVCaptureSession <AVCaptureVideoDataOutputSampleBufferDelegate> {
-#else
-@interface MyCaptureSession : NSObject {
-#endif
 	Ref<CameraFeed> feed;
 	size_t width[2];
 	size_t height[2];
 	PoolVector<uint8_t> img_data[2];
 
-#ifndef MAC_OS_X_10_6_FEATURES
-	QTCaptureSession *session;
-#endif
 	AVCaptureDeviceInput *input;
 	AVCaptureVideoDataOutput *output;
 }
@@ -69,14 +66,13 @@
 
 - (id)initForFeed:(Ref<CameraFeed>)p_feed andDevice:(AVCaptureDevice *)p_device {
 	if (self = [super init]) {
-		NSError *error = nil;
+		NSError *error;
 		feed = p_feed;
 		width[0] = 0;
 		height[0] = 0;
 		width[1] = 0;
 		height[1] = 0;
 
-#ifdef MAC_OS_X_10_6_FEATURES
 		[self beginConfiguration];
 
 		input = [AVCaptureDeviceInput deviceInputWithDevice:p_device error:&error];
@@ -108,36 +104,6 @@
 		// kick off our session..
 		[self startRunning];
 	};
-#else
-		// Create capture session
-		session = [[QTCaptureSession alloc] init];
-
-		// Create device input
-		if ([p_device open:&error]) {
-			input = [[QTCaptureDeviceInput alloc] initWithDevice:p_device];
-			if ([session addInput:input error:&error]) {
-				// Create video output
-				output = [[QTCaptureDecompressedVideoOutput alloc] init];
-				[output setDelegate:self];
-
-				NSDictionary *pixelBufferAttributes = [NSDictionary dictionaryWithObjectsAndKeys:
-					[NSNumber numberWithInt:k422YpCbCr8CodecType], kCVPixelBufferPixelFormatTypeKey,
-					nil];
-				[output setPixelBufferAttributes:pixelBufferAttributes];
-
-				if ([session addOutput:output error:&error]) {
-					[session startRunning];
-				} else {
-					print_line("Couldn't add video output");
-				}
-			} else {
-				print_line("Couldn't add device input");
-			}
-		} else {
-			print_line("Couldn't open capture device");
-		} 
-	};
-#endif
 	return self;
 }
 
@@ -146,51 +112,31 @@
 	[self stopRunning];
 
 	// cleanup
-#ifdef MAC_OS_X_10_6_FEATURES
 	[self beginConfiguration];
-#else
-	[session stopRunning];
-#endif
 
 	// remove input
 	if (input) {
-#ifdef MAC_OS_X_10_6_FEATURES
 		[self removeInput:input];
-#else
-		[session removeInput:input];
-		[[input device] close];
-		[input release];
-#endif
 		// don't release this
 		input = NULL;
 	}
 
 	// free up our output
 	if (output) {
-#ifdef MAC_OS_X_10_6_FEATURES
 		[self removeOutput:output];
 		[output setSampleBufferDelegate:nil queue:NULL];
-#else
-		[session removeOutput:output];
-#endif
 		[output release];
 		output = NULL;
 	}
 
-#ifdef MAC_OS_X_10_6_FEATURES
 	[self commitConfiguration];
-#else
-	[session release];
-	session = nil;
-#endif
 }
 
 - (void)dealloc {
-	[self cleanup];
+	// bye bye
 	[super dealloc];
 }
 
-#ifdef MAC_OS_X_10_6_FEATURES
 - (void)captureOutput:(AVCaptureOutput *)captureOutput didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer fromConnection:(AVCaptureConnection *)connection {
 	// This gets called every time our camera has a new image for us to process.
 	// May need to investigate in a way to throttle this if we get more images then we're rendering frames..
@@ -258,57 +204,196 @@
 	// and unlock
 	CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
 }
-#else
-- (void)captureOutput:(QTCaptureOutput *)captureOutput didOutputVideoFrame:(CVImageBufferRef)videoFrame withSampleBuffer:(QTSampleBuffer *)sampleBuffer fromConnection:(QTCaptureConnection *) connection {
-	CVPixelBufferLockBaseAddress(videoFrame, 0);
 
-	size_t sourceWidth = CVPixelBufferGetWidth(videoFrame);
-	size_t sourceHeight = CVPixelBufferGetHeight(videoFrame);
-	size_t bytesPerRow = CVPixelBufferGetBytesPerRow(videoFrame);
-	void *baseAddress = CVPixelBufferGetBaseAddress(videoFrame);
+@end
 
-	if (width[0] != sourceWidth || height[0] != sourceHeight) {
-		width[0] = sourceWidth;
-		height[0] = sourceHeight;
-		img_data[0].resize(sourceWidth * sourceHeight * 4);
+#else // CAMERA_OSX_QTKIT
+
+//////////////////////////////////////////////////////////////////////////
+// MyCaptureSession (QTKit) - owns a QTCaptureSession and converts frames to RGBA8.
+
+@interface MyCaptureSession : NSObject {
+	Ref<CameraFeed> feed;
+	PoolVector<uint8_t> img_data;
+	Ref<Image> pending_frame; // Guarded by frame_mutex.
+	Mutex *frame_mutex;
+
+	QTCaptureSession *session;
+	QTCaptureDeviceInput *input;
+	QTCaptureDecompressedVideoOutput *output;
+}
+
+- (id)initForFeed:(Ref<CameraFeed>)p_feed andDevice:(QTCaptureDevice *)p_device;
+- (void)cleanup;
+@end
+
+@implementation MyCaptureSession
+
+- (id)initForFeed:(Ref<CameraFeed>)p_feed andDevice:(QTCaptureDevice *)p_device {
+	if (self = [super init]) {
+		NSError *error = nil;
+		feed = p_feed;
+		frame_mutex = memnew(Mutex);
+		session = [[QTCaptureSession alloc] init];
+		input = nil;
+		output = nil;
+
+		if (![p_device open:&error]) {
+			print_line("Couldn't open capture device");
+			return self;
+		}
+
+		input = [[QTCaptureDeviceInput alloc] initWithDevice:p_device];
+		if (![session addInput:input error:&error]) {
+			print_line("Couldn't add device input");
+			return self;
+		}
+
+		output = [[QTCaptureDecompressedVideoOutput alloc] init];
+		// 32-bit ARGB in memory byte order (A, R, G, B) on every host,
+		// converted to RGBA8 per row in the frame callback.
+		NSDictionary *attributes = [NSDictionary dictionaryWithObject:[NSNumber numberWithUnsignedInt:kCVPixelFormatType_32ARGB] forKey:(NSString *)kCVPixelBufferPixelFormatTypeKey];
+		[output setPixelBufferAttributes:attributes];
+		[output setDelegate:self];
+
+		if (![session addOutput:output error:&error]) {
+			print_line("Couldn't add video output");
+			return self;
+		}
+
+		[session startRunning];
+	}
+	return self;
+}
+
+- (void)cleanup {
+	if (session) {
+		[session stopRunning];
 	}
 
-	PoolVector<uint8_t>::Write w = img_data[0].write();
-	memcpy(w.ptr(), baseAddress, sourceWidth * sourceHeight * 4);
+	if (output) {
+		[output setDelegate:nil];
+		if (session) {
+			[session removeOutput:output];
+		}
+		[output release];
+		output = nil;
+	}
 
-	Ref<Image> img;
-	img.instance();
-	img->create(sourceWidth, sourceHeight, 0, Image::FORMAT_RGBA8, img_data[0]);
+	if (input) {
+		if (session) {
+			[session removeInput:input];
+		}
+		[[input device] close];
+		[input release];
+		input = nil;
+	}
 
-	feed->set_RGB_img(img);
+	if (session) {
+		[session release];
+		session = nil;
+	}
+
+	if (frame_mutex) {
+		frame_mutex->lock();
+		pending_frame = Ref<Image>();
+		frame_mutex->unlock();
+	}
+}
+
+- (void)dealloc {
+	// CameraFeedOSX's destructor releases without calling -cleanup.
+	[self cleanup];
+	if (frame_mutex) {
+		memdelete(frame_mutex);
+		frame_mutex = NULL;
+	}
+	feed = Ref<CameraFeed>();
+	img_data = PoolVector<uint8_t>();
+	[super dealloc];
+}
+
+// Runs on the main thread: VisualServer must not be called from QTKit's capture thread.
+- (void)submitFrame {
+	frame_mutex->lock();
+	Ref<Image> img = pending_frame;
+	pending_frame = Ref<Image>();
+	frame_mutex->unlock();
+
+	if (img.is_valid() && feed.is_valid()) {
+		feed->set_RGB_img(img);
+	}
+}
+
+// QTCaptureDecompressedVideoOutput delegate, called on a capture thread.
+- (void)captureOutput:(QTCaptureOutput *)captureOutput didOutputVideoFrame:(CVImageBufferRef)videoFrame withSampleBuffer:(QTSampleBuffer *)sampleBuffer fromConnection:(QTCaptureConnection *)connection {
+	if (CVPixelBufferGetPixelFormatType(videoFrame) != kCVPixelFormatType_32ARGB) {
+		return;
+	}
+
+	CVPixelBufferLockBaseAddress(videoFrame, 0);
+
+	const size_t frame_width = CVPixelBufferGetWidth(videoFrame);
+	const size_t frame_height = CVPixelBufferGetHeight(videoFrame);
+	const size_t bytes_per_row = CVPixelBufferGetBytesPerRow(videoFrame);
+	const uint8_t *src = (const uint8_t *)CVPixelBufferGetBaseAddress(videoFrame);
+
+	if (src && frame_width > 0 && frame_height > 0) {
+		img_data.resize(frame_width * frame_height * 4);
+		{
+			PoolVector<uint8_t>::Write w = img_data.write();
+			uint8_t *dst = w.ptr();
+			for (size_t y = 0; y < frame_height; y++) {
+				const uint8_t *row = src + y * bytes_per_row;
+				for (size_t x = 0; x < frame_width; x++) {
+					dst[0] = row[x * 4 + 1];
+					dst[1] = row[x * 4 + 2];
+					dst[2] = row[x * 4 + 3];
+					dst[3] = 255;
+					dst += 4;
+				}
+			}
+		}
+
+		Ref<Image> img;
+		img.instance();
+		img->create(frame_width, frame_height, 0, Image::FORMAT_RGBA8, img_data);
+
+		frame_mutex->lock();
+		pending_frame = img;
+		frame_mutex->unlock();
+
+		[self performSelectorOnMainThread:@selector(submitFrame) withObject:nil waitUntilDone:NO];
+	}
 
 	CVPixelBufferUnlockBaseAddress(videoFrame, 0);
 }
-#endif
 
 @end
+
+#endif // CAMERA_OSX_QTKIT
 
 //////////////////////////////////////////////////////////////////////////
 // CameraFeedOSX - Subclass for camera feeds in OSX
 
 class CameraFeedOSX : public CameraFeed {
 private:
-	AVCaptureDevice *device;
+	CaptureDevice *device;
 	MyCaptureSession *capture_session;
 
 public:
-	AVCaptureDevice *get_device() const;
+	CaptureDevice *get_device() const;
 
 	CameraFeedOSX();
 	~CameraFeedOSX();
 
-	void set_device(AVCaptureDevice *p_device);
+	void set_device(CaptureDevice *p_device);
 
 	bool activate_feed();
 	void deactivate_feed();
 };
 
-AVCaptureDevice *CameraFeedOSX::get_device() const {
+CaptureDevice *CameraFeedOSX::get_device() const {
 	return device;
 };
 
@@ -317,25 +402,22 @@ CameraFeedOSX::CameraFeedOSX() {
 	capture_session = NULL;
 };
 
-void CameraFeedOSX::set_device(AVCaptureDevice *p_device) {
+void CameraFeedOSX::set_device(CaptureDevice *p_device) {
 	device = p_device;
 	[device retain];
 
 	// get some info
-#ifdef MAC_OS_X_10_6_FEATURES
+	position = CameraFeed::FEED_UNSPECIFIED;
+#ifndef CAMERA_OSX_QTKIT
 	NSString *device_name = p_device.localizedName;
 	name = String::utf8(device_name.UTF8String);
-#else
-	name = String::utf8([[device description] UTF8String]);
-#endif
-
-	position = CameraFeed::FEED_UNSPECIFIED;
-#ifdef MAC_OS_X_10_6_FEATURES
 	if ([p_device position] == AVCaptureDevicePositionBack) {
 		position = CameraFeed::FEED_BACK;
 	} else if ([p_device position] == AVCaptureDevicePositionFront) {
 		position = CameraFeed::FEED_FRONT;
 	};
+#else
+	name = String::utf8([[p_device localizedDisplayName] UTF8String]);
 #endif
 };
 
@@ -356,7 +438,25 @@ bool CameraFeedOSX::activate_feed() {
 		// Already recording!
 	} else {
 		// Start camera capture, check permission.
-		capture_session = [[MyCaptureSession alloc] initForFeed:this andDevice:device];
+#if defined(OSX_HAS_AT_AVAILABLE) && MAC_OS_X_VERSION_MAX_ALLOWED >= 101400
+		if (@available(macOS 10.14, *)) {
+			AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+			if (status == AVAuthorizationStatusAuthorized) {
+				capture_session = [[MyCaptureSession alloc] initForFeed:this andDevice:device];
+			} else if (status == AVAuthorizationStatusNotDetermined) {
+				// Request permission.
+				[AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
+										 completionHandler:^(BOOL granted) {
+											 if (granted) {
+												 capture_session = [[MyCaptureSession alloc] initForFeed:this andDevice:device];
+											 }
+										 }];
+			}
+		} else
+#endif
+		{
+			capture_session = [[MyCaptureSession alloc] initForFeed:this andDevice:device];
+		}
 	};
 
 	return true;
@@ -390,19 +490,13 @@ void CameraFeedOSX::deactivate_feed() {
 - (id)initForServer:(CameraOSX *)p_server {
 	if (self = [super init]) {
 		camera_server = p_server;
-#ifdef MAC_OS_X_10_6_FEATURES
+
+#ifndef CAMERA_OSX_QTKIT
 		[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(devices_changed:) name:AVCaptureDeviceWasConnectedNotification object:nil];
 		[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(devices_changed:) name:AVCaptureDeviceWasDisconnectedNotification object:nil];
 #else
-		[[NSNotificationCenter defaultCenter] addObserver:self
-			selector:@selector(deviceConnected:)
-			name:QTCaptureDeviceWasConnectedNotification
-			object:nil];
-		[[NSNotificationCenter defaultCenter] addObserver:self
-			selector:@selector(deviceDisconnected:)
-			name:QTCaptureDeviceWasDisconnectedNotification
-			object:nil];
-
+		[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(devices_changed:) name:QTCaptureDeviceWasConnectedNotification object:nil];
+		[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(devices_changed:) name:QTCaptureDeviceWasDisconnectedNotification object:nil];
 #endif
 	};
 	return self;
@@ -410,12 +504,7 @@ void CameraFeedOSX::deactivate_feed() {
 
 - (void)dealloc {
 	// remove notifications
-#ifdef MAC_OS_X_10_6_FEATURES
-	[[NSNotificationCenter defaultCenter] removeObserver:self name:AVCaptureDeviceWasConnectedNotification object:nil];
-	[[NSNotificationCenter defaultCenter] removeObserver:self name:AVCaptureDeviceWasDisconnectedNotification object:nil];
-#else
 	[[NSNotificationCenter defaultCenter] removeObserver:self];
-#endif
 
 	[super dealloc];
 }
@@ -428,10 +517,13 @@ MyDeviceNotifications *device_notifications = nil;
 // CameraOSX - Subclass for our camera server on OSX
 
 void CameraOSX::update_feeds() {
-#ifdef MAC_OS_X_10_6_FEATURES
-	NSArray *devices = [AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo];
-#else
+#if defined(CAMERA_OSX_QTKIT)
 	NSArray *devices = [QTCaptureDevice inputDevicesWithMediaType:QTMediaTypeVideo];
+#elif MAC_OS_X_VERSION_MIN_REQUIRED >= 101500
+	AVCaptureDeviceDiscoverySession *session = [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:[NSArray arrayWithObjects:AVCaptureDeviceTypeExternalUnknown, AVCaptureDeviceTypeBuiltInWideAngleCamera, nil] mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified];
+	NSArray *devices = session.devices;
+#else
+	NSArray *devices = [AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo];
 #endif
 
 	// remove devices that are gone..
@@ -445,9 +537,8 @@ void CameraOSX::update_feeds() {
 	};
 
 	// add new devices..
-	NSEnumerator *enumerator = [devices objectEnumerator];
-	QTCaptureDevice *device;
-	while((device = [enumerator nextObject])) {
+	for (NSUInteger d = 0; d < [devices count]; d++) {
+		CaptureDevice *device = [devices objectAtIndex:d];
 		bool found = false;
 		for (int i = 0; i < feeds.size() && !found; i++) {
 			Ref<CameraFeedOSX> feed = (Ref<CameraFeedOSX>)feeds[i];

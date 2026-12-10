@@ -55,6 +55,11 @@
 #endif
 #endif
 
+// IOHIDManager (used by JoypadOSX) is 10.5+.
+#ifdef MAC_OS_X_10_5_FEATURES
+#define OSX_JOYPAD_ENABLED
+#endif
+
 #ifdef GLAD_ENABLED
 #define GLES3_INCLUDE_H "thirdparty/glad/glad/glad.h"
 #define GLES2_INCLUDE_H "thirdparty/glad/glad/glad.h"

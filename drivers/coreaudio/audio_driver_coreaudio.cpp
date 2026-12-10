@@ -79,12 +79,10 @@ Error AudioDriverCoreAudio::init() {
 #endif
 	desc.componentManufacturer = kAudioUnitManufacturer_Apple;
 
-	OSStatus result;
-
 	AudioComponent comp = AudioComponentFindNext(NULL, &desc);
 	ERR_FAIL_COND_V(comp == NULL, FAILED);
 
-	result = AudioComponentInstanceNew(comp, &audio_unit);
+	OSStatus result = AudioComponentInstanceNew(comp, &audio_unit);
 	ERR_FAIL_COND_V(result != noErr, FAILED);
 
 #ifdef OSX_ENABLED
@@ -124,13 +122,8 @@ Error AudioDriverCoreAudio::init() {
 	strdesc.mFormatID = kAudioFormatLinearPCM;
 	strdesc.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
 #ifdef BIG_ENDIAN_ENABLED
-	// The int16_t samples output_callback() writes (ad->samples_in[j] >> 16,
-	// stored via plain native-endian assignment) are in this CPU's native
-	// byte order -- big-endian on PPC. kLinearPCMFormatFlagIsBigEndian's
-	// *absence* tells CoreAudio the stream is little-endian, which is only
-	// harmless-by-coincidence on little-endian hosts; on this big-endian
-	// port it mislabels every sample, which the HAL/driver then has no way
-	// to correct before handing it to the hardware.
+	// Samples are written/read as native int16_t, i.e. big-endian here;
+	// without this flag CoreAudio assumes little-endian.
 	strdesc.mFormatFlags |= kLinearPCMFormatFlagIsBigEndian;
 #endif
 	strdesc.mChannelsPerFrame = channels;
@@ -337,7 +330,6 @@ void AudioDriverCoreAudio::finish() {
 		}
 #endif
 
-
 		result = AudioComponentInstanceDispose(audio_unit);
 		if (result != noErr) {
 			ERR_PRINT("AudioComponentInstanceDispose failed");
@@ -359,12 +351,10 @@ Error AudioDriverCoreAudio::capture_init() {
 #endif
 	desc.componentManufacturer = kAudioUnitManufacturer_Apple;
 
-	OSStatus result;
-
 	AudioComponent comp = AudioComponentFindNext(NULL, &desc);
 	ERR_FAIL_COND_V(comp == NULL, FAILED);
 
-	result = AudioComponentInstanceNew(comp, &input_unit);
+	OSStatus result = AudioComponentInstanceNew(comp, &input_unit);
 	ERR_FAIL_COND_V(result != noErr, FAILED);
 
 #ifdef OSX_ENABLED
@@ -424,9 +414,8 @@ Error AudioDriverCoreAudio::capture_init() {
 	strdesc.mFormatID = kAudioFormatLinearPCM;
 	strdesc.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
 #ifdef BIG_ENDIAN_ENABLED
-	// Symmetric with the same fix in init() above -- input_callback() also
-	// writes/reads native int16_t samples, so this stream is native (big)
-	// endian on this port too.
+	// Samples are written/read as native int16_t, i.e. big-endian here;
+	// without this flag CoreAudio assumes little-endian.
 	strdesc.mFormatFlags |= kLinearPCMFormatFlagIsBigEndian;
 #endif
 	strdesc.mChannelsPerFrame = capture_channels;
@@ -479,10 +468,12 @@ void AudioDriverCoreAudio::capture_finish() {
 			ERR_PRINT("AudioObjectRemovePropertyListener failed");
 		}
 #endif
+
 		result = AudioComponentInstanceDispose(input_unit);
 		if (result != noErr) {
 			ERR_PRINT("AudioComponentInstanceDispose failed");
 		}
+
 		input_unit = NULL;
 		unlock();
 	}

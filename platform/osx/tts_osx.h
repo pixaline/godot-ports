@@ -39,19 +39,23 @@
 
 #import <AppKit/AppKit.h>
 
-#ifdef MAC_OS_X_VERSION_10_6_FEATURES
+// AVSpeechSynthesizer (10.14+) needs a 10.14+ SDK and a compiler that
+// understands @available; otherwise only NSSpeechSynthesizer is used.
+#if defined(OSX_HAS_AT_AVAILABLE) && MAC_OS_X_VERSION_MAX_ALLOWED >= 101400
+#define TTS_OSX_AVSPEECH
+#endif
 
+#ifdef TTS_OSX_AVSPEECH
 #if __has_include(<AVFAudio/AVSpeechSynthesis.h>)
 #import <AVFAudio/AVSpeechSynthesis.h>
 #else
 #import <AVFoundation/AVFoundation.h>
 #endif
 
-@interface TTS_OSX : NSObject <AVSpeechSynthesizerDelegate>
+@interface TTS_OSX : NSObject <AVSpeechSynthesizerDelegate> {
 #else
-@interface TTS_OSX : NSObject
+@interface TTS_OSX : NSObject {
 #endif
-{
 	// AVSpeechSynthesizer
 	bool speaking;
 	Map<id, int> ids;
