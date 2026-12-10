@@ -38,7 +38,9 @@
 #include "core/safe_refcount.h"
 #include "servers/audio_server.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <mmsystem.h>
 #include <dsound.h>
@@ -122,9 +124,10 @@ class AudioDriverDSound : public AudioDriver {
 	int latency_ms;
 
 	SafeFlag exit_thread;
+	uint64_t next_output_retry_usec; // Throttles reopening a failed output device.
 
-	static BOOL CALLBACK dsound_enum_callback(LPGUID lpGuid, LPCSTR lpcstrDescription, LPCSTR lpcstrModule, LPVOID lpContext);
-	static BOOL CALLBACK dsound_capture_enum_callback(LPGUID lpGuid, LPCSTR lpcstrDescription, LPCSTR lpcstrModule, LPVOID lpContext);
+	static BOOL CALLBACK dsound_enum_callback(LPGUID lpGuid, LPCWSTR lpcstrDescription, LPCWSTR lpcstrModule, LPVOID lpContext);
+	static BOOL CALLBACK dsound_capture_enum_callback(LPGUID lpGuid, LPCWSTR lpcstrDescription, LPCWSTR lpcstrModule, LPVOID lpContext);
 	static void thread_func(void *p_udata);
 
 	Error init_output_device(bool reinit = false);

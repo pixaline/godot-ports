@@ -41,7 +41,7 @@
 		(p) = NULL;     \
 	}
 
-BOOL CALLBACK AudioDriverDSound::dsound_enum_callback(LPGUID lpGuid, LPCSTR lpcstrDescription, LPCSTR lpcstrModule, LPVOID lpContext) {
+BOOL CALLBACK AudioDriverDSound::dsound_enum_callback(LPGUID lpGuid, LPCWSTR lpcstrDescription, LPCWSTR lpcstrModule, LPVOID lpContext) {
 	Vector<AudioDeviceDSound> *devices = (Vector<AudioDeviceDSound> *)lpContext;
 	AudioDeviceDSound device;
 
@@ -62,7 +62,7 @@ BOOL CALLBACK AudioDriverDSound::dsound_enum_callback(LPGUID lpGuid, LPCSTR lpcs
 	return TRUE;
 }
 
-BOOL CALLBACK AudioDriverDSound::dsound_capture_enum_callback(LPGUID lpGuid, LPCSTR lpcstrDescription, LPCSTR lpcstrModule, LPVOID lpContext) {
+BOOL CALLBACK AudioDriverDSound::dsound_capture_enum_callback(LPGUID lpGuid, LPCWSTR lpcstrDescription, LPCWSTR lpcstrModule, LPVOID lpContext) {
 	Vector<AudioDeviceDSound> *devices = (Vector<AudioDeviceDSound> *)lpContext;
 	AudioDeviceDSound device;
 
@@ -85,12 +85,12 @@ BOOL CALLBACK AudioDriverDSound::dsound_capture_enum_callback(LPGUID lpGuid, LPC
 
 void AudioDriverDSound::enumerate_output_devices() {
 	output_devices.clear();
-	DirectSoundEnumerate(dsound_enum_callback, &output_devices);
+	DirectSoundEnumerateW(dsound_enum_callback, &output_devices);
 }
 
 void AudioDriverDSound::enumerate_input_devices() {
 	input_devices.clear();
-	DirectSoundCaptureEnumerate(dsound_capture_enum_callback, &input_devices);
+	DirectSoundCaptureEnumerateW(dsound_capture_enum_callback, &input_devices);
 }
 
 GUID *AudioDriverDSound::find_output_device_guid(const String &name) {
@@ -127,6 +127,7 @@ Error AudioDriverDSound::init_output_device(bool reinit) {
 	hr = audio_output.ds->SetCooperativeLevel(hwnd, DSSCL_PRIORITY);
 	if (FAILED(hr)) {
 		ERR_PRINT("DirectSound: SetCooperativeLevel failed");
+		finish_output_device();
 		return ERR_CANT_OPEN;
 	}
 
@@ -150,6 +151,7 @@ Error AudioDriverDSound::init_output_device(bool reinit) {
 	hr = audio_output.ds->CreateSoundBuffer(&dsbd, &audio_output.primary_buffer, NULL);
 	if (FAILED(hr)) {
 		ERR_PRINT("DirectSound: CreateSoundBuffer (primary) failed");
+		finish_output_device();
 		return ERR_CANT_OPEN;
 	}
 
@@ -171,6 +173,7 @@ Error AudioDriverDSound::init_output_device(bool reinit) {
 	hr = audio_output.ds->CreateSoundBuffer(&dsbd, &audio_output.secondary_buffer, NULL);
 	if (FAILED(hr)) {
 		ERR_PRINT("DirectSound: CreateSoundBuffer (secondary) failed");
+		finish_output_device();
 		return ERR_CANT_OPEN;
 	}
 
@@ -230,6 +233,7 @@ Error AudioDriverDSound::init_input_device(bool reinit) {
 	hr = audio_input.dsc->CreateCaptureBuffer(&dscbd, &audio_input.capture_buffer, NULL);
 	if (FAILED(hr)) {
 		ERR_PRINT("DirectSound: CreateCaptureBuffer failed");
+		finish_input_device();
 		return ERR_CANT_OPEN;
 	}
 
@@ -290,6 +294,11 @@ int32_t AudioDriverDSound::read_sample(const WAVEFORMATEX *format, BYTE *buffer,
 	return 0;
 }
 
+// Distance from p_from forward to p_to in a ring buffer of p_size bytes.
+static inline DWORD _ring_distance(DWORD p_from, DWORD p_to, DWORD p_size) {
+	return (p_to + p_size - p_from) % p_size;
+}
+
 void AudioDriverDSound::thread_func(void *p_udata) {
 	AudioDriverDSound *ad = (AudioDriverDSound *)p_udata;
 
@@ -303,29 +312,28 @@ void AudioDriverDSound::thread_func(void *p_udata) {
 			HRESULT hr = ad->audio_output.secondary_buffer->GetCurrentPosition(&play_pos, &write_cursor);
 			
 			if (SUCCEEDED(hr)) {
-				// Calculate how much data we can safely write
-				DWORD bytes_free;
-				if (ad->audio_output.write_pos <= play_pos) {
-					bytes_free = play_pos - ad->audio_output.write_pos;
-				} else {
-					bytes_free = (ad->audio_output.buffer_size - ad->audio_output.write_pos) + play_pos;
+				const DWORD size = ad->audio_output.buffer_size;
+
+				// [play_pos, write_cursor) is being played or committed to the
+				// device and must not be written. If our write position fell
+				// into it (underrun, or at startup), resume at the write cursor.
+				if (_ring_distance(play_pos, ad->audio_output.write_pos, size) < _ring_distance(play_pos, write_cursor, size)) {
+					ad->audio_output.write_pos = write_cursor;
 				}
-				
+
+				// Everything from our write position up to the play cursor is free.
+				DWORD bytes_free = _ring_distance(ad->audio_output.write_pos, play_pos, size);
+
 				// Convert to frames
 				DWORD frames_free = bytes_free / ad->audio_output.wave_format.nBlockAlign;
-				
+
 				// Only write if we have a reasonable amount of free space
 				// and don't write more than our processing buffer size
 				if (frames_free >= (DWORD)(ad->buffer_frames / 2)) {
 					DWORD frames_to_write = MIN(frames_free - (ad->buffer_frames / 4), (DWORD)ad->buffer_frames);
 					DWORD bytes_to_write = frames_to_write * ad->audio_output.wave_format.nBlockAlign;
-					
-					// Make sure we don't exceed buffer boundaries
-					if (ad->audio_output.write_pos + bytes_to_write > ad->audio_output.buffer_size) {
-						bytes_to_write = ad->audio_output.buffer_size - ad->audio_output.write_pos;
-						frames_to_write = bytes_to_write / ad->audio_output.wave_format.nBlockAlign;
-					}
-					
+					// Lock() splits a write across the end of the ring into ptr1/ptr2.
+
 					if (frames_to_write > 0) {
 						// Process audio - make sure samples_in is large enough
 						if (ad->samples_in.size() < (int)(frames_to_write * ad->channels)) {
@@ -374,12 +382,13 @@ void AudioDriverDSound::thread_func(void *p_udata) {
 			HRESULT hr = ad->audio_input.capture_buffer->GetCurrentPosition(&capture_pos, &read_cursor);
 			
 			if (SUCCEEDED(hr)) {
-				// Calculate how much new data is available to read
+				// Data is only safe to read up to the read cursor (the capture
+				// cursor is ahead of it, still being written by the device).
 				DWORD bytes_available;
-				if (capture_pos >= ad->audio_input.read_pos) {
-					bytes_available = capture_pos - ad->audio_input.read_pos;
+				if (read_cursor >= ad->audio_input.read_pos) {
+					bytes_available = read_cursor - ad->audio_input.read_pos;
 				} else {
-					bytes_available = (ad->audio_input.buffer_size - ad->audio_input.read_pos) + capture_pos;
+					bytes_available = (ad->audio_input.buffer_size - ad->audio_input.read_pos) + read_cursor;
 				}
 
 				// Only read if we have a reasonable amount of data
@@ -438,32 +447,31 @@ void AudioDriverDSound::thread_func(void *p_udata) {
 		// Check for device changes (simple polling approach)
 		if (ad->audio_output.device_name != ad->audio_output.new_device) {
 			ad->audio_output.device_name = ad->audio_output.new_device;
-			Error err = ad->finish_output_device();
-			if (err != OK) {
-				ERR_PRINT("DirectSound: finish_output_device error");
-			}
+			ad->finish_output_device();
+			ad->next_output_retry_usec = 0; // Reopen right away below.
 		}
 
 		if (ad->audio_input.device_name != ad->audio_input.new_device) {
 			ad->audio_input.device_name = ad->audio_input.new_device;
-			Error err = ad->finish_input_device();
-			if (err != OK) {
-				ERR_PRINT("DirectSound: finish_input_device error");
-			}
-		}
-
-		// Reinitialize devices if needed
-		if (!ad->audio_output.ds) {
-			Error err = ad->init_output_device(true);
-			if (err == OK) {
-				ad->start();
-			}
-		}
-
-		if (ad->audio_input.active.is_set() && !ad->audio_input.dsc) {
-			Error err = ad->init_input_device(true);
-			if (err == OK) {
+			const bool was_capturing = ad->audio_input.active.is_set();
+			ad->finish_input_device(); // Clears active.
+			if (was_capturing) {
+				// Keep capturing, on the newly selected device.
 				ad->capture_start();
+			}
+		}
+
+		// (Re)open the output device if it isn't open, e.g. after a device
+		// change or a failure. Retry at most once per second to avoid spamming
+		// errors while no device is available.
+		if (!ad->audio_output.ds) {
+			const uint64_t now = OS::get_singleton()->get_ticks_usec();
+			if (now >= ad->next_output_retry_usec) {
+				if (ad->init_output_device(true) == OK) {
+					ad->start();
+				} else {
+					ad->next_output_retry_usec = now + 1000000;
+				}
 			}
 		}
 
@@ -477,7 +485,9 @@ void AudioDriverDSound::thread_func(void *p_udata) {
 Error AudioDriverDSound::init() {
 	mix_rate = GLOBAL_GET("audio/mix_rate");
 	channels = 2;
-	latency_ms = 100; // 100 works
+	// DirectSound (and XP's kernel mixer) needs much more buffering than
+	// WASAPI; audio/output_latency defaults far too low for it.
+	latency_ms = MAX((int)GLOBAL_GET("audio/output_latency"), 100);
 
 	exit_thread.clear();
 
@@ -549,32 +559,45 @@ void AudioDriverDSound::finish() {
 }
 
 Error AudioDriverDSound::capture_start() {
-	Error err = init_input_device();
-	if (err != OK) {
-		ERR_PRINT("DirectSound: init_input_device error");
-		return err;
-	}
+	lock(); // Recursive: also called from thread_func() with the lock held.
 
 	if (audio_input.active.is_set()) {
+		unlock();
 		return FAILED;
 	}
 
-	HRESULT hr = audio_input.capture_buffer->Start(DSCBSTART_LOOPING);
-	if (SUCCEEDED(hr)) {
-		audio_input.active.set();
-		return OK;
+	if (!audio_input.capture_buffer) {
+		Error err = init_input_device();
+		if (err != OK) {
+			ERR_PRINT("DirectSound: init_input_device error");
+			unlock();
+			return err;
+		}
 	}
 
-	return FAILED;
+	HRESULT hr = audio_input.capture_buffer->Start(DSCBSTART_LOOPING);
+	Error ret = FAILED;
+	if (SUCCEEDED(hr)) {
+		audio_input.active.set();
+		ret = OK;
+	} else {
+		ERR_PRINT("DirectSound: capture buffer Start failed");
+	}
+
+	unlock();
+	return ret;
 }
 
 Error AudioDriverDSound::capture_stop() {
+	lock();
+	Error ret = FAILED;
 	if (audio_input.active.is_set()) {
 		audio_input.capture_buffer->Stop();
 		audio_input.active.clear();
-		return OK;
+		ret = OK;
 	}
-	return FAILED;
+	unlock();
+	return ret;
 }
 
 void AudioDriverDSound::capture_set_device(const String &p_name) {
@@ -607,6 +630,7 @@ AudioDriverDSound::AudioDriverDSound() {
 	mix_rate = 0;
 	buffer_frames = 0;
 	latency_ms = 100;
+	next_output_retry_usec = 0;
 }
 
 #endif // DSOUND_ENABLED
