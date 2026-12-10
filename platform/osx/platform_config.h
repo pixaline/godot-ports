@@ -30,16 +30,42 @@
 
 #include <alloca.h>
 
-#if GLAD_ENABLED
-	#define GLES3_INCLUDE_H "thirdparty/glad/glad/glad.h"
-	#define GLES2_INCLUDE_H "thirdparty/glad/glad/glad.h"
-#else
-	#define GLES3_INCLUDE_H "platform/osx/glfixes.h"
-	#define GLES2_INCLUDE_H "platform/osx/glfixes.h"
+// Deployment-target feature levels, derived from the SDK's own availability
+// macros (set by -mmacosx-version-min) rather than from the build system, so
+// they stay correct for any arch and any way of invoking the compiler.
+// MAC_OS_X_10_N_FEATURES means: APIs introduced in 10.N are guaranteed to be
+// present at runtime. For "the SDK declares it" use MAC_OS_X_VERSION_MAX_ALLOWED.
+#include <AvailabilityMacros.h>
+
+#if MAC_OS_X_VERSION_MIN_REQUIRED >= 1050
+#define MAC_OS_X_10_5_FEATURES 1
+#endif
+#if MAC_OS_X_VERSION_MIN_REQUIRED >= 1060
+#define MAC_OS_X_10_6_FEATURES 1
+#endif
+#if MAC_OS_X_VERSION_MIN_REQUIRED >= 1070
+#define MAC_OS_X_10_7_FEATURES 1
 #endif
 
-#ifdef MAC_OS_X_VERSION_10_6_FEATURES
+// `@available` / `__builtin_available` (clang 5+). Old GCC can't even parse
+// them, so code using them must be wrapped in #ifdef OSX_HAS_AT_AVAILABLE.
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_available)
+#define OSX_HAS_AT_AVAILABLE 1
+#endif
+#endif
+
+#ifdef GLAD_ENABLED
+#define GLES3_INCLUDE_H "thirdparty/glad/glad/glad.h"
+#define GLES2_INCLUDE_H "thirdparty/glad/glad/glad.h"
+#else
+#define GLES3_INCLUDE_H "platform/osx/glfixes.h"
+#define GLES2_INCLUDE_H "platform/osx/glfixes.h"
+#endif
+
+#ifdef MAC_OS_X_10_6_FEATURES
 #define PTHREAD_RENAME_SELF
 #else
+// pthread_setname_np() is 10.6+.
 #define PTHREAD_NO_RENAME
 #endif

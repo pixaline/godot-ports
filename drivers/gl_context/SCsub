@@ -4,7 +4,7 @@ Import("env")
 
 thirdparty_obj = []
 
-if env["platform"] in ["haiku", "windows", "x11"]:
+if env["platform"] in ["haiku", "windows", "x11"] or (env["platform"] == "osx" and env["use_glad"]):
     # Thirdparty source files
     thirdparty_dir = "#thirdparty/glad/"
     thirdparty_sources = [

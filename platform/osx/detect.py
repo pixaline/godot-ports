@@ -22,12 +22,13 @@ def get_opts():
     from SCons.Variables import BoolVariable, EnumVariable
 
     return [
-        ("osx_version", "OS X minimum target version"),
+        ("osx_version", "Minimum macOS version to target, e.g. 10.5 or 10.13 (empty: default for the selected arch)", ""),
         ("osxcross_sdk", "OSXCross SDK version", "darwin14"),
         ("MACOS_SDK_PATH", "Path to the macOS SDK", ""),
-	("cc", "C Compiler", "gcc"),
-        ("cxx", "CXX Compiler", "g++"),
-        ("linkflags", "Extra link flags", ""),
+        ("cc", "C compiler override (empty: gcc for pre-10.7 targets, else clang natively / 'cc' with OSXCross)", ""),
+        ("cxx", "C++ compiler override (empty: g++ for pre-10.7 targets, else clang++ natively / 'c++' with OSXCross)", ""),
+        ("linkflags", "Extra linker flags, space separated (e.g. a libatomic path for OSXCross PPC)", ""),
+        EnumVariable("use_glad", "Load OpenGL through GLAD (auto: only for 10.7+ targets)", "auto", ("auto", "yes", "no")),
         EnumVariable("macports_clang", "Build using Clang from MacPorts", "no", ("no", "5.0", "devel")),
         BoolVariable("debug_symbols", "Add debugging symbols to release/release_debug builds", True),
         BoolVariable("separate_debug_symbols", "Create a separate file containing debugging symbols", False),
@@ -42,7 +43,45 @@ def get_flags():
     return []
 
 
+# Architectures understood by this platform. An empty `arch` means x86_64,
+# matching upstream (the binary suffix keeps using `bits` in that case).
+_ARCH_INFO = {
+    # arch: (bits, -arch value, OSXCross triple prefix, default minimum version)
+    "x86_64": ("64", "x86_64", "x86_64", "10.13"),
+    "arm64": ("64", "arm64", "arm64", "11.0"),
+    "i386": ("32", "i386", "i386", "10.5"),
+    "ppc": ("32", "ppc", "powerpc", "10.5"),
+    "ppc64": ("64", "ppc64", "powerpc64", "10.5"),
+}
+
+
+def _parse_version(v):
+    # Compare versions as integer tuples: float("10.13") < float("10.5").
+    return tuple(int(x) for x in str(v).strip().split("."))
+
+
 def configure(env):
+    arch = env["arch"] or "x86_64"
+    if arch not in _ARCH_INFO:
+        print("Unsupported macOS architecture '%s'. Supported: %s" % (arch, ", ".join(sorted(_ARCH_INFO))))
+        sys.exit(255)
+    bits, arch_flag, triple, default_version = _ARCH_INFO[arch]
+
+    osx_version = env["osx_version"] or default_version
+    version = _parse_version(osx_version)
+    if arch == "arm64" and version < (11, 0):
+        print("arm64 requires macOS 11.0 or later, raising osx_version to 11.0.")
+        osx_version, version = "11.0", (11, 0)
+
+    # Targets older than 10.7 can't use the 3.2 Core profile, modern SDK
+    # features or (usually) clang; they need the legacy toolchain paths.
+    legacy = version < (10, 7)
+
+    # Exposed for SCsubs/module configs (e.g. camera needs QTKit vs AVFoundation).
+    env["macos_min_version"] = version
+    env["macos_legacy"] = legacy
+    env["strict_std"] = legacy  # See SConstruct: legacy toolchains build with -std=c11/c++14.
+
     ## Build type
 
     if env["target"] == "release":
@@ -50,7 +89,7 @@ def configure(env):
             env.Prepend(CCFLAGS=["-O3"])
         elif env["optimize"] == "size":  # optimize for size
             env.Prepend(CCFLAGS=["-Os"])
-        if env["arch"] == "i386":
+        if arch in ["x86_64", "i386"]:
             env.Prepend(CCFLAGS=["-msse2"])
 
         if env["debug_symbols"]:
@@ -71,9 +110,26 @@ def configure(env):
 
     ## Architecture
 
-    # Mac OS X no longer runs on 32-bit since 10.7 which is unsupported since 2014
-    # As such, we only support 64-bit
-    #env["bits"] = "64"
+    env["bits"] = bits
+
+    print("Building for macOS %s+, architecture %s." % (osx_version, arch))
+    arch_flags = ["-arch", arch_flag, "-mmacosx-version-min=" + osx_version]
+    env.Append(ASFLAGS=arch_flags)
+    env.Append(CCFLAGS=arch_flags)
+    env.Append(LINKFLAGS=arch_flags)
+
+    if arch in ["ppc", "ppc64"]:
+        # PowerPC is big-endian. core/io/resource_format_binary.cpp only
+        # byte-swaps bulk PoolVector<int/real> array reads when this is
+        # defined; without it, packed scene/resource data (written
+        # little-endian, as virtually all real-world Godot files are)
+        # gets loaded raw, corrupting every int/float array value.
+        env.Append(CPPDEFINES=["BIG_ENDIAN_ENABLED"])
+    if arch == "ppc":
+        # 32-bit PowerPC has no native 64-bit CAS instruction, so 8-byte
+        # std::atomic ops (used by core/os/memory.cpp) are lowered to
+        # libatomic calls instead of inline instructions.
+        env.Append(LIBS=["atomic"])
 
     ## Compiler configuration
 
@@ -81,59 +137,7 @@ def configure(env):
     if "OSXCROSS_ROOT" in os.environ:
         env["osxcross"] = True
 
-    osxver = "10.5" if env["arch"] == "ppc" else "10.7"
-    if "osx_version" in env:
-        osxver = env["osx_version"]
-    
-    if env["arch"] == "arm64":
-        print("Building for macOS 11.0+, platform arm64.")
-        env.Append(ASFLAGS=["-arch", "arm64", "-mmacosx-version-min=11.0"])
-        env.Append(CCFLAGS=["-arch", "arm64", "-mmacosx-version-min=11.0"])
-        env.Append(LINKFLAGS=["-arch", "arm64", "-mmacosx-version-min=11.0"])
-    else:
-        print("Building for Mac OS X " + osxver + "+, platform: " + env["arch"] + ".")
-        env.Append(ASFLAGS=["-mmacosx-version-min=" + osxver])
-        env.Append(CCFLAGS=["-mmacosx-version-min=" + osxver])
-        env.Append(LINKFLAGS=["-mmacosx-version-min=" + osxver])
-		
-        if float(osxver) >= 10.5:
-            env.Append(CPPDEFINES=["MAC_OS_X_10_5_FEATURES"])
-        if float(osxver) >= 10.6:
-            env.Append(CPPDEFINES=["MAC_OS_X_10_6_FEATURES"])
-        if float(osxver) >= 10.7:
-            env.Append(CPPDEFINES=["MAC_OS_X_10_7_FEATURES"])
-
-        if env["arch"] == "x86_64":
-            env.Append(ASFLAGS=["-arch", "x86_64"])
-            env.Append(CCFLAGS=["-arch", "x86_64"])
-            env.Append(LINKFLAGS=["-arch", "x86_64"])
-        elif env["arch"] == "i386":
-            env.Append(ASFLAGS=["-arch", "i386"])
-            env.Append(CCFLAGS=["-arch", "i386"])
-            env.Append(LINKFLAGS=["-arch", "i386"])
-        elif env["arch"] == "ppc":
-            env.Append(ASFLAGS=["-arch", "ppc"])
-            env.Append(CCFLAGS=["-arch", "ppc"])
-            env.Append(LINKFLAGS=["-arch", "ppc"])
-            # 32-bit PowerPC has no native 64-bit CAS instruction, so 8-byte
-            # std::atomic ops (used by core/os/memory.cpp) are lowered to
-            # libatomic calls instead of inline instructions.
-            env.Append(LIBS=["atomic"])
-            # PowerPC is big-endian. core/io/resource_format_binary.cpp only
-            # byte-swaps bulk PoolVector<int/real> array reads when this is
-            # defined; without it, packed scene/resource data (written
-            # little-endian, as virtually all real-world Godot files are)
-            # gets loaded raw, corrupting every int/float array value.
-            env.Append(CPPDEFINES=["BIG_ENDIAN_ENABLED"])
-
-    cc_version = get_compiler_version(env) or [-1, -1]
-    vanilla = is_vanilla_clang(env)
-
-    # Workaround for Xcode 15 linker bug.
-    if not vanilla and cc_version[0] == 15 and cc_version[1] == 0:
-        env.Prepend(LINKFLAGS=["-ld_classic"])
-
-    env.Append(CCFLAGS=["-fobjc-exceptions"])
+    ccache_path = os.environ.get("CCACHE")
 
     if not "osxcross" in env:  # regular native build
         if env["macports_clang"] != "no":
@@ -146,15 +150,14 @@ def configure(env):
             env["AS"] = mpprefix + "/libexec/llvm-" + mpclangver + "/bin/llvm-as"
             env.Append(CPPDEFINES=["__MACPORTS__"])  # hack to fix libvpx MM256_BROADCASTSI128_SI256 define
         else:
-            ccache_path = os.environ.get("CCACHE")
+            cc = env["cc"] or ("gcc" if legacy else "clang")
+            cxx = env["cxx"] or ("g++" if legacy else "clang++")
             if ccache_path is None:
-                env["CC"] = str(env["cc"])
-                env["CXX"] = str(env["cxx"])
+                env["CC"] = cc
+                env["CXX"] = cxx
             else:
-                # there aren't any ccache wrappers available for OS X cross-compile,
-                # to enable caching we need to prepend the path to the ccache binary
-                env["CC"] = ccache_path + " " + str(env["cc"])
-                env["CXX"] = ccache_path + " " + str(env["cxx"])
+                env["CC"] = ccache_path + " " + cc
+                env["CXX"] = ccache_path + " " + cxx
 
         detect_darwin_sdk_path("osx", env)
         env.Append(CCFLAGS=["-isysroot", "$MACOS_SDK_PATH"])
@@ -162,56 +165,68 @@ def configure(env):
 
     else:  # osxcross build
         root = os.environ.get("OSXCROSS_ROOT", 0)
-        basecmd = ""
-        if env["arch"] == "arm64":
-            basecmd = root + "/target/bin/arm64-apple-" + env["osxcross_sdk"] + "-"
-        elif env["arch"] == "ppc":
-            basecmd = root + "/target/bin/powerpc-apple-" + env["osxcross_sdk"] + "-"
-        elif env["arch"] == "x86_64":
-            basecmd = root + "/target/bin/x86_64-apple-" + env["osxcross_sdk"] + "-"
-        elif env["arch"] == "i386":
-            basecmd = root + "/target/bin/i386-apple-" + env["osxcross_sdk"] + "-"
+        basecmd = root + "/target/bin/" + triple + "-apple-" + env["osxcross_sdk"] + "-"
 
-        ccache_path = os.environ.get("CCACHE")
+        # Legacy targets need the GCC built by OSXCross' build_gcc.sh.
+        cc = basecmd + (env["cc"] or ("gcc" if legacy else "cc"))
+        cxx = basecmd + (env["cxx"] or ("g++" if legacy else "c++"))
         if ccache_path is None:
-            env["CC"] = basecmd + str(env["cc"])
-            env["CXX"] = basecmd + str(env["cxx"])
+            env["CC"] = cc
+            env["CXX"] = cxx
         else:
             # there aren't any ccache wrappers available for OS X cross-compile,
             # to enable caching we need to prepend the path to the ccache binary
-            env["CC"] = ccache_path + " " + basecmd + "cc"
-            env["CXX"] = ccache_path + " " + basecmd + "c++"
-
+            env["CC"] = ccache_path + " " + cc
+            env["CXX"] = ccache_path + " " + cxx
         env["AR"] = basecmd + "ar"
         env["RANLIB"] = basecmd + "ranlib"
         env["AS"] = basecmd + "as"
         env.Append(CPPDEFINES=["__MACPORTS__"])  # hack to fix libvpx MM256_BROADCASTSI128_SI256 define
 
-		# Find the correct LD
-        env.Append(CCFLAGS=["-B" + basecmd])
-        env.Append(LINKFLAGS=["-B" + basecmd])
+        if legacy:
+            # GCC-based legacy toolchains otherwise pick up the host ld/as
+            # instead of the cctools ones next to the compiler.
+            env.Append(CCFLAGS=["-B" + basecmd])
+            env.Append(LINKFLAGS=["-B" + basecmd])
+            if bits == "64":
+                env.Append(CCFLAGS=["-ld64"])
+            if arch in ["i386", "x86_64"]:
+                # Newer GCC with an older SDK complains about SDK headers.
+                env.Append(CXXFLAGS=["-fpermissive"])
 
-        if env["bits"] == "64":
-            env.Append(CCFLAGS=["-ld64"])
+        # Note: tools=yes PPC builds can fail to link with
+        # 'bl PPC branch out of range' (the binary exceeds +/-16MB).
 
-        if env["arch"] == "ppc":
-            # PPC builds of tools=yes fail because 'ppc branch out of range'
-            # ld: bl PPC branch out of range (33006356 max is +/-16MB): from __start (0x000024B4) to _main (0x01F7CAB0) in '__start'
-            # Some OSXCross doens't point to the correct root location, fix it here?
-            # env.Append(LINKFLAGS=["-Wl,-syslibroot "+root+"/target/SDK/MacOSX10.5.sdk"])
-            # PowerPC is big-endian; see the matching native-build comment above.
-            env.Append(CPPDEFINES=["BIG_ENDIAN_ENABLED"])
-            env.Append(LIBS=["atomic"])
+    cc_version = get_compiler_version(env) or [-1, -1]
+    vanilla = is_vanilla_clang(env)
 
-        if (env["arch"] == "i386") or (env["arch"] == "x86_64"):
-            # Newer GCC+Older SDK might complain about SDK library stuff, just make it go away
-            env.Append(CXXFLAGS=["-fpermissive"])
-            pass
+    # Workaround for Xcode 15 linker bug.
+    if not vanilla and cc_version[0] == 15 and cc_version[1] == 0:
+        env.Prepend(LINKFLAGS=["-ld_classic"])
 
+    if legacy:
+        # Clang enables this by default for Objective-C; old GCC doesn't.
+        env.Append(CCFLAGS=["-fobjc-exceptions"])
 
-    # In the OSXCross PPC set up, libatomic isn't linked properly yet. Here you can specify extra linking libraries
     if env["linkflags"]:
-        env.Append(LINKFLAGS=[env["linkflags"]])
+        env.Append(LINKFLAGS=env.Split(env["linkflags"]))
+
+    ## OpenGL loader
+
+    if env["use_glad"] == "auto":
+        env["use_glad"] = not legacy
+    else:
+        env["use_glad"] = env["use_glad"] == "yes"
+
+    if not env["use_glad"]:
+        # drivers/gl_context/SCsub defines this alongside GLAD_ENABLED;
+        # without GLAD we still target desktop GL through the system headers.
+        env.Append(CPPDEFINES=["GLES_OVER_GL"])
+
+    if env["gles3"] and (legacy or not env["use_glad"]):
+        # GLES3 needs the 3.2 Core profile (10.7+) and GLAD's GL3 headers.
+        print("GLES3 is not available for this macOS target, building with gles3=no.")
+        env["gles3"] = False
 
     # LTO
 
@@ -250,7 +265,7 @@ def configure(env):
     ## Dependencies
 
     if env["builtin_libtheora"]:
-        if env["arch"] != "arm64":
+        if arch in ["x86_64", "i386"]:
             env["x86_libtheora_opt_gcc"] = True
 
     ## Flags
@@ -259,12 +274,11 @@ def configure(env):
     env.Append(
         CPPDEFINES=[
             "OSX_ENABLED",
-            "COREAUDIO_ENABLED",
-            "COREMIDI_ENABLED",
             "UNIX_ENABLED",
             "GLES_ENABLED",
-			"GLES_OVER_GL",
             "APPLE_STYLE_KEYS",
+            "COREAUDIO_ENABLED",
+            "COREMIDI_ENABLED",
             "GL_SILENCE_DEPRECATION",
         ]
     )
@@ -287,21 +301,19 @@ def configure(env):
             "-framework",
             "IOKit",
             "-framework",
-            "ForceFeedback"
+            "ForceFeedback",
+            "-framework",
+            "CoreVideo",
         ]
     )
 
-    if float(osxver) >= 10.7:
-        env.Append(
-            LINKFLAGS=[
-                "-framework",
-                "AVFoundation",
-                "-framework",
-                "CoreMedia",
-                "-framework",
-                "CoreVideo"
-            ]
-        )
-	
-	
+    if version >= (10, 7):
+        env.Append(LINKFLAGS=["-framework", "AVFoundation", "-framework", "CoreMedia"])
+    elif version >= (10, 5):
+        # Camera capture through QTKit (modules/camera/camera_osx.mm).
+        env.Append(LINKFLAGS=["-framework", "QTKit"])
+
+    if not env["builtin_zlib"]:
+        env.Append(LINKFLAGS=["-lz"])
+
     env.Append(LIBS=["pthread"])

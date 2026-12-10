@@ -1,3 +1,13 @@
+/**************************************************************************/
+/*  glfixes.h                                                             */
+/**************************************************************************/
+/* Maps the GL 3.x / ES names used by the GLES2 driver onto the ARB/EXT/APPLE
+ * extension entry points available in legacy macOS SDKs (10.4-10.6), for
+ * builds that don't use GLAD (use_glad=no). */
+
+#ifndef OSX_GLFIXES_H
+#define OSX_GLFIXES_H
+
 #include <OpenGL/gl.h>
 #include <OpenGL/glext.h>
 
@@ -53,3 +63,5 @@
 
 #define glClearDepthf glClearDepth
 #define glDepthRangef glDepthRange
+
+#endif // OSX_GLFIXES_H
