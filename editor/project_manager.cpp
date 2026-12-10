@@ -54,10 +54,7 @@
 #include "servers/navigation_server.h"
 
 // Used to test for GLES3 support.
-// Not available on ppc: drivers/SCsub skips building the GLES3 driver there
-// (no GLES3-capable GPU driver on this hardware), so its headers/shaders
-// are never generated.
-#if !defined(SERVER_ENABLED) && !defined(__ppc__)
+#if !defined(SERVER_ENABLED) && !defined(GLES3_DISABLED)
 #include "drivers/gles3/rasterizer_gles3.h"
 #endif
 
@@ -855,7 +852,13 @@ public:
 		rasterizer_container->add_child(rshb);
 		rasterizer_button_group.instance();
 
+		// Enable GLES3 by default as it's the default value for the project setting.
+#if !defined(SERVER_ENABLED) && !defined(GLES3_DISABLED)
+		bool gles3_viable = RasterizerGLES3::is_viable() == OK;
+#else
+		// Headless builds don't use the project manager; builds with gles3=no can't run it.
 		bool gles3_viable = false;
+#endif
 
 		Container *rvb = memnew(VBoxContainer);
 		rvb->set_h_size_flags(SIZE_EXPAND_FILL);

@@ -1555,12 +1555,10 @@ void EditorHelp::_add_text(const String &p_bbcode) {
 
 void EditorHelp::generate_doc() {
 	doc = memnew(DocData);
-#ifdef _DOC_DATA_RAW_H
 	doc->generate(true);
 	DocData compdoc;
 	compdoc.load_compressed(_doc_data_compressed, _doc_data_compressed_size, _doc_data_uncompressed_size);
 	doc->merge_from(compdoc); // Ensure all is up to date.
-#endif
 }
 
 void EditorHelp::_notification(int p_what) {

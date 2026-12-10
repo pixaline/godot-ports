@@ -131,6 +131,14 @@ opts.Add(EnumVariable("lto", "Link-time optimization (production builds)", "none
 opts.Add(BoolVariable("deprecated", "Enable deprecated features", True))
 opts.Add(BoolVariable("minizip", "Enable ZIP archive support using minizip", True))
 opts.Add(BoolVariable("xaudio2", "Enable the XAudio2 audio driver", False))
+opts.Add(BoolVariable("editor_translations", "Embed editor and class reference translations in the editor", True))
+opts.Add(
+    BoolVariable(
+        "editor_font_fallbacks",
+        "Embed the CJK/Arabic/Hebrew/Thai/Devanagari fallback fonts in the editor (large; affects PPC branch range)",
+        True,
+    )
+)
 opts.Add(BoolVariable("gles3", "Build the GLES3 renderer (platforms may force this off when unsupported)", True))
 opts.Add(BoolVariable("disable_exceptions", "Force disabling exception handling code", True))
 opts.Add("custom_modules", "A list of comma-separated directory paths containing custom modules to build.", "")
