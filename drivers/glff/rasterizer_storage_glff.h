@@ -12,6 +12,11 @@
 #include "platform_config.h"
 #include GLES2_INCLUDE_H
 
+// Not declared by GLAD (same value as core GL 1.4 GL_GENERATE_MIPMAP).
+#ifndef GL_GENERATE_MIPMAP_SGIS
+#define GL_GENERATE_MIPMAP_SGIS 0x8191
+#endif
+
 // Storage backend for the GLFF (OpenGL 1.2 fixed-function) rendering
 // driver. Only Texture and Mesh are real: everything else here exists
 // purely so RasterizerStorage's interface (pure virtual) compiles and RID

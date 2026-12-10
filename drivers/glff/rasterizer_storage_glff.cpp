@@ -832,7 +832,6 @@ String RasterizerStorageGLFF::get_video_adapter_vendor() const {
 
 void RasterizerStorageGLFF::initialize() {
 	print_verbose("Using GLFF (OpenGL 1.2 fixed-function) video driver");
-	print_line("OpenGL Renderer: " + get_video_adapter_name());
 }
 
 void RasterizerStorageGLFF::finalize() {

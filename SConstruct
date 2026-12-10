@@ -131,6 +131,7 @@ opts.Add(EnumVariable("lto", "Link-time optimization (production builds)", "none
 opts.Add(BoolVariable("deprecated", "Enable deprecated features", True))
 opts.Add(BoolVariable("minizip", "Enable ZIP archive support using minizip", True))
 opts.Add(BoolVariable("xaudio2", "Enable the XAudio2 audio driver", False))
+opts.Add(BoolVariable("glff", "Build the OpenGL 1.2 fixed-function renderer (GLFF), also used as a fallback for GPUs that can't run GLES2 in hardware", False))
 opts.Add(BoolVariable("disable_exceptions", "Force disabling exception handling code", True))
 opts.Add("custom_modules", "A list of comma-separated directory paths containing custom modules to build.", "")
 opts.Add(BoolVariable("custom_modules_recursive", "Detect custom modules recursively for each specified path.", True))
@@ -464,6 +465,9 @@ if selected_platform in platform_list:
     # Must happen after the flags' definition, as configure is when most flags
     # are actually handled to change compile options, etc.
     detect.configure(env)
+
+    if env["glff"]:
+        env.Append(CPPDEFINES=["GLFF_ENABLED"])
 
     # Needs to happen after configure to handle "auto".
     if env["lto"] != "none":

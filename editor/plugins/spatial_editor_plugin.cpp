@@ -5995,6 +5995,11 @@ void SpatialEditor::_init_indicators() {
 				int n = 128; // number of circle segments
 				int m = 3; // number of thickness segments
 
+				// The rotate shader's vertex() offsets these coincident vertices
+				// into a visible ring; GLFF can't run it, so bake the offset in
+				// (otherwise every triangle is degenerate and nothing draws).
+				const bool bake_ring_thickness = OS::get_singleton()->get_current_video_driver() == OS::VIDEO_DRIVER_GLFF;
+
 				for (int j = 0; j < n; ++j) {
 					Basis basis = Basis(ivec, (Math_PI * 2.0f * j) / n);
 					Vector3 vertex = basis.xform(ivec2 * GIZMO_CIRCLE_SIZE);
@@ -6002,7 +6007,7 @@ void SpatialEditor::_init_indicators() {
 						Vector2 ofs = Vector2(Math::cos((Math_PI * 2.0 * k) / m), Math::sin((Math_PI * 2.0 * k) / m));
 						Vector3 normal = ivec * ofs.x + ivec2 * ofs.y;
 						surftool->add_normal(basis.xform(normal));
-						surftool->add_vertex(vertex);
+						surftool->add_vertex(bake_ring_thickness ? vertex + basis.xform(normal) * 0.02 : vertex);
 					}
 				}
 

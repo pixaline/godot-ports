@@ -237,6 +237,7 @@ public:
 	enum VideoDriver {
 		VIDEO_DRIVER_GLES3,
 		VIDEO_DRIVER_GLES2,
+		VIDEO_DRIVER_GLFF, // OpenGL 1.2 fixed function, only available in builds with glff=yes.
 		VIDEO_DRIVER_MAX,
 	};
 

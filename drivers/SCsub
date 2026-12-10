@@ -26,6 +26,8 @@ SConscript("winmidi/SCsub")
 if env["platform"] != "server":
     SConscript("gles3/SCsub")
     SConscript("gles2/SCsub")
+    if env["glff"]:
+        SConscript("glff/SCsub")
     SConscript("gles_common/SCsub")
     SConscript("gl_context/SCsub")
 else:

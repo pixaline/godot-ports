@@ -148,6 +148,9 @@
 #include "scene/resources/cylinder_shape.h"
 #include "scene/resources/default_theme/default_theme.h"
 #include "scene/resources/dynamic_font.h"
+#ifdef GLFF_ENABLED
+#include "scene/resources/fixed_function_material.h"
+#endif
 #include "scene/resources/gradient.h"
 #include "scene/resources/height_map_shape.h"
 #include "scene/resources/line_shape_2d.h"
@@ -675,6 +678,10 @@ void register_scene_types() {
 	ClassDB::register_virtual_class<Material3D>();
 	ClassDB::register_class<SpatialMaterial>();
 	ClassDB::register_class<ORMSpatialMaterial>();
+#ifdef GLFF_ENABLED
+	// Authoring resource for the GLFF renderer; other renderers ignore it.
+	ClassDB::register_class<FixedFunctionMaterial>();
+#endif
 	SceneTree::add_idle_callback(Material3D::flush_changes);
 	Material3D::init_shaders();
 

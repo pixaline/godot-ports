@@ -115,6 +115,24 @@ public:
 
 		VS::ShadowCastingSetting cast_shadows;
 
+#ifdef GLFF_ENABLED
+		// GLFF stencil shadow volume settings (see VisualServer's enums).
+		// Not settable from outside the renderer; the defaults set in the
+		// constructor are the general-purpose ones.
+		VS::ShadowGeometrySource shadow_geometry_source;
+		VS::ShadowSilhouetteAlgorithm shadow_silhouette_algorithm;
+		VS::ShadowTemporalCache shadow_temporal_cache;
+		RID shadow_lod_proxy_mesh;
+		int shadow_ring_radial_segments;
+		int shadow_ring_count;
+		float shadow_billboard_disc_radius;
+		Vector3 shadow_billboard_disc_offset;
+		VS::ShadowRelightInclusion shadow_relight_inclusion;
+		bool shadow_relight_self;
+		bool shadow_relight_aabb_enabled;
+		AABB shadow_relight_aabb;
+#endif
+
 		//fit in 32 bits
 		bool mirror : 1;
 		bool receive_shadows : 1;
@@ -148,6 +166,17 @@ public:
 				dependency_item(this) {
 			base_type = VS::INSTANCE_NONE;
 			cast_shadows = VS::SHADOW_CASTING_SETTING_ON;
+#ifdef GLFF_ENABLED
+			shadow_geometry_source = VS::SHADOW_GEOMETRY_SOURCE_RENDER_MESH;
+			shadow_silhouette_algorithm = VS::SHADOW_SILHOUETTE_ALGORITHM_FULL;
+			shadow_temporal_cache = VS::SHADOW_TEMPORAL_CACHE_NONE;
+			shadow_ring_radial_segments = 0;
+			shadow_ring_count = 0;
+			shadow_billboard_disc_radius = 0.5f;
+			shadow_relight_inclusion = VS::SHADOW_RELIGHT_INCLUSION_DYNAMIC;
+			shadow_relight_self = false;
+			shadow_relight_aabb_enabled = false;
+#endif
 			receive_shadows = true;
 			visible = true;
 			depth_layer = 0;

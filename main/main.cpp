@@ -1162,12 +1162,28 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	OS::get_singleton()->set_cmdline(execpath, main_args);
 
 	GLOBAL_DEF_RST("rendering/quality/driver/driver_name", "GLES3");
+#ifdef GLFF_ENABLED
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/driver/driver_name", PropertyInfo(Variant::STRING, "rendering/quality/driver/driver_name", PROPERTY_HINT_ENUM, "GLES2,GLES3,GLFF"));
+#else
 	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/driver/driver_name", PropertyInfo(Variant::STRING, "rendering/quality/driver/driver_name", PROPERTY_HINT_ENUM, "GLES2,GLES3"));
+#endif
 	if (video_driver == "") {
 		video_driver = GLOBAL_GET("rendering/quality/driver/driver_name");
 	}
 
 	GLOBAL_DEF("rendering/quality/driver/fallback_to_gles2", false);
+
+#ifdef GLFF_ENABLED
+	// Use GLFF when GLES2 isn't supported, or when the GPU would run GLES2's
+	// shaders in software (see RasterizerGLFF::is_gles2_unsuitable()).
+	GLOBAL_DEF("rendering/quality/driver/fallback_to_glff", true);
+
+	// GLFF (OpenGL 1.2 fixed function): which GPU feature tier
+	// FixedFunctionMaterial is authored for. The renderer still caps it to
+	// what the running GPU supports.
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/target_gpu", 2);
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/target_gpu", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/target_gpu", PROPERTY_HINT_ENUM, "Rage Pro (no multitexture),Rage 128 (multitexture, no Dot3),RV250 / GeForce2 MX and newer (full)"));
+#endif
 
 	// Assigning here, to be sure that it appears in docs
 	GLOBAL_DEF("rendering/2d/options/use_nvidia_rect_flicker_workaround", false);
