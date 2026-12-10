@@ -355,6 +355,10 @@ void RasterizerGLES2::set_boot_image(const Ref<Image> &p_image, const Color &p_c
 	}
 	glClear(GL_COLOR_BUFFER_BIT);
 
+	// draw_generic_textured_rect() needs the canvas shader's texture rect
+	// mode; set it explicitly like blit_render_target_to_screen() does.
+	canvas->_set_texture_rect_mode(true);
+
 	canvas->canvas_begin();
 
 	RID texture = RID_PRIME(storage->texture_create());
@@ -384,7 +388,7 @@ void RasterizerGLES2::set_boot_image(const Ref<Image> &p_image, const Color &p_c
 	RasterizerStorageGLES2::Texture *t = storage->texture_owner.get(texture);
 	WRAPPED_GL_ACTIVE_TEXTURE(GL_TEXTURE0 + storage->config.max_texture_image_units - 1);
 	glBindTexture(GL_TEXTURE_2D, t->tex_id);
-	canvas->draw_generic_textured_rect(screenrect, Rect2(0, 0, 1, 1));
+	canvas->draw_generic_textured_rect(screenrect, Rect2(Point2(), t->get_uv_scale()));
 	glBindTexture(GL_TEXTURE_2D, 0);
 	canvas->canvas_end();
 
@@ -421,7 +425,10 @@ void RasterizerGLES2::blit_render_target_to_screen(RID p_render_target, const Re
 
 	// TODO normals
 
-	canvas->draw_generic_textured_rect(p_screen_rect, Rect2(0, 0, 1, -1));
+	// Padded render targets (no NPOT support) only fill part of the texture.
+	RasterizerStorageGLES2::Texture *rt_texture = storage->texture_owner.getornull(rt->texture);
+	const Size2 uv_scale = rt_texture ? rt_texture->get_uv_scale() : Size2(1, 1);
+	canvas->draw_generic_textured_rect(p_screen_rect, Rect2(0, 0, uv_scale.x, -uv_scale.y));
 
 	glBindTexture(GL_TEXTURE_2D, 0);
 	canvas->canvas_end();

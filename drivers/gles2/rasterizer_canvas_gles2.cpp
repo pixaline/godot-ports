@@ -451,9 +451,9 @@ void RasterizerCanvasGLES2::render_batches(Item *p_current_clip, bool &r_reclip,
 								RasterizerStorageGLES2::Texture *texture = _bind_canvas_texture(r->texture, r->normal_map);
 
 								if (texture) {
-									Size2 texpixel_size(1.0 / texture->width, 1.0 / texture->height);
+									Size2 texpixel_size = texture->get_texpixel_size();
 
-									Rect2 src_rect = (r->flags & CANVAS_RECT_REGION) ? Rect2(r->source.position * texpixel_size, r->source.size * texpixel_size) : Rect2(0, 0, 1, 1);
+									Rect2 src_rect = (r->flags & CANVAS_RECT_REGION) ? Rect2(r->source.position * texpixel_size, r->source.size * texpixel_size) : Rect2(Point2(), texture->get_uv_scale());
 
 									Vector2 uvs[4] = {
 										src_rect.position,
@@ -577,8 +577,8 @@ void RasterizerCanvasGLES2::render_batches(Item *p_current_clip, bool &r_reclip,
 										untile = true;
 									}
 
-									Size2 texpixel_size(1.0 / tex->width, 1.0 / tex->height);
-									Rect2 src_rect = (r->flags & CANVAS_RECT_REGION) ? Rect2(r->source.position * texpixel_size, r->source.size * texpixel_size) : Rect2(0, 0, 1, 1);
+									Size2 texpixel_size = tex->get_texpixel_size();
+									Rect2 src_rect = (r->flags & CANVAS_RECT_REGION) ? Rect2(r->source.position * texpixel_size, r->source.size * texpixel_size) : Rect2(Point2(), tex->get_uv_scale());
 
 									Rect2 dst_rect = Rect2(r->rect.position, r->rect.size);
 
@@ -649,7 +649,7 @@ void RasterizerCanvasGLES2::render_batches(Item *p_current_clip, bool &r_reclip,
 								continue;
 							}
 
-							Size2 texpixel_size(1.0 / tex->width, 1.0 / tex->height);
+							Size2 texpixel_size = tex->get_texpixel_size();
 
 							// state.canvas_shader.set_uniform(CanvasShaderGLES2::MODELVIEW_MATRIX, state.uniforms.modelview_matrix);
 							state.canvas_shader.set_uniform(CanvasShaderGLES2::COLOR_TEXPIXEL_SIZE, texpixel_size);
@@ -840,7 +840,7 @@ void RasterizerCanvasGLES2::render_batches(Item *p_current_clip, bool &r_reclip,
 							RasterizerStorageGLES2::Texture *texture = _bind_canvas_texture(polygon->texture, polygon->normal_map);
 
 							if (texture) {
-								Size2 texpixel_size(1.0 / texture->width, 1.0 / texture->height);
+								Size2 texpixel_size = texture->get_texpixel_size();
 								state.canvas_shader.set_uniform(CanvasShaderGLES2::COLOR_TEXPIXEL_SIZE, texpixel_size);
 							}
 
@@ -870,7 +870,7 @@ void RasterizerCanvasGLES2::render_batches(Item *p_current_clip, bool &r_reclip,
 							RasterizerStorageGLES2::Texture *texture = _bind_canvas_texture(mesh->texture, mesh->normal_map);
 
 							if (texture) {
-								Size2 texpixel_size(1.0 / texture->width, 1.0 / texture->height);
+								Size2 texpixel_size = texture->get_texpixel_size();
 								state.canvas_shader.set_uniform(CanvasShaderGLES2::COLOR_TEXPIXEL_SIZE, texpixel_size);
 							}
 
@@ -957,7 +957,7 @@ void RasterizerCanvasGLES2::render_batches(Item *p_current_clip, bool &r_reclip,
 							RasterizerStorageGLES2::Texture *texture = _bind_canvas_texture(mmesh->texture, mmesh->normal_map);
 
 							if (texture) {
-								Size2 texpixel_size(1.0 / texture->width, 1.0 / texture->height);
+								Size2 texpixel_size = texture->get_texpixel_size();
 								state.canvas_shader.set_uniform(CanvasShaderGLES2::COLOR_TEXPIXEL_SIZE, texpixel_size);
 							}
 
@@ -1119,7 +1119,7 @@ void RasterizerCanvasGLES2::render_batches(Item *p_current_clip, bool &r_reclip,
 							RasterizerStorageGLES2::Texture *texture = _bind_canvas_texture(primitive->texture, primitive->normal_map);
 
 							if (texture) {
-								Size2 texpixel_size(1.0 / texture->width, 1.0 / texture->height);
+								Size2 texpixel_size = texture->get_texpixel_size();
 								state.canvas_shader.set_uniform(CanvasShaderGLES2::COLOR_TEXPIXEL_SIZE, texpixel_size);
 							}
 

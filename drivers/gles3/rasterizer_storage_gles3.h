@@ -268,6 +268,7 @@ public:
 		uint32_t flags;
 		int width, height, depth;
 		int alloc_width, alloc_height, alloc_depth;
+		static const bool padded = false; // Only GLES2 pads textures (see RasterizerStorageGLES2::Texture::padded).
 		Image::Format format;
 		VS::TextureType type;
 

@@ -229,6 +229,9 @@ public:
 		RID RID_normal;
 		TileMode tile_mode;
 		BatchVector2 tex_pixel_size;
+		// UV extent of the content: below 1 only for textures padded to a
+		// power of two (GLES2 without NPOT support, see Texture::padded).
+		BatchVector2 uv_scale;
 		uint32_t flags;
 	};
 
@@ -975,13 +978,24 @@ PREAMBLE(int)::_batch_find_or_create_tex(const RID &p_texture, const RID &p_norm
 			h = 1;
 		}
 
-		new_batch_tex.tex_pixel_size.x = 1.0 / w;
-		new_batch_tex.tex_pixel_size.y = 1.0 / h;
+		if (texture->padded) {
+			new_batch_tex.tex_pixel_size.x = 1.0 / texture->alloc_width;
+			new_batch_tex.tex_pixel_size.y = 1.0 / texture->alloc_height;
+			new_batch_tex.uv_scale.x = (float)w / texture->alloc_width;
+			new_batch_tex.uv_scale.y = (float)h / texture->alloc_height;
+		} else {
+			new_batch_tex.tex_pixel_size.x = 1.0 / w;
+			new_batch_tex.tex_pixel_size.y = 1.0 / h;
+			new_batch_tex.uv_scale.x = 1.0f;
+			new_batch_tex.uv_scale.y = 1.0f;
+		}
 		new_batch_tex.flags = texture->flags;
 	} else {
 		// maybe doesn't need doing...
 		new_batch_tex.tex_pixel_size.x = 1.0f;
 		new_batch_tex.tex_pixel_size.y = 1.0f;
+		new_batch_tex.uv_scale.x = 1.0f;
+		new_batch_tex.uv_scale.y = 1.0f;
 		new_batch_tex.flags = 0;
 	}
 
@@ -2118,8 +2132,9 @@ bool C_PREAMBLE::_prefill_rect(RasterizerCanvas::Item::CommandRect *rect, FillSt
 			src_max.y -= uv_epsilon;
 		}
 	} else {
+		const BatchTex &whole_tex = bdata.batch_textures[r_fill_state.batch_tex_id];
 		src_min = Vector2(0, 0);
-		src_max = Vector2(1, 1);
+		src_max = Vector2(whole_tex.uv_scale.x, whole_tex.uv_scale.y);
 	}
 
 	// 10% faster calculating the max first
@@ -2525,8 +2540,9 @@ bool C_PREAMBLE::_prefill_multirect(RasterizerCanvas::Item::CommandMultiRect *mr
 					src_max.y -= uv_epsilon;
 				}
 			} else {
+				const BatchTex &whole_tex = bdata.batch_textures[r_fill_state.batch_tex_id];
 				src_min = Vector2(0, 0);
-				src_max = Vector2(1, 1);
+				src_max = Vector2(whole_tex.uv_scale.x, whole_tex.uv_scale.y);
 			}
 
 			// 10% faster calculating the max first
