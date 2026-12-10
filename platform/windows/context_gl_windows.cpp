@@ -33,6 +33,7 @@
 // Author: Juan Linietsky <reduzio@gmail.com>, (C) 2008
 
 #include "context_gl_windows.h"
+#include "windows_compat.h"
 
 #include <dwmapi.h>
 
@@ -91,15 +92,12 @@ bool ContextGL_Windows::should_vsync_via_compositor() {
 		return false;
 	}
 
-	// Note: All Windows versions supported by Godot have a compositor.
-	// It can be disabled on earlier Windows versions.
-
-#if _WIN32_WINNT >= 0x0600
+	// Note: Windows Vista and later have a compositor (it can be disabled
+	// before Windows 8). XP has none, which WindowsCompat reports as an error.
 	BOOL dwm_enabled;
-	if (SUCCEEDED(DwmIsCompositionEnabled(&dwm_enabled))) {
+	if (SUCCEEDED(WindowsCompat::dwm_is_composition_enabled(&dwm_enabled))) {
 		return dwm_enabled;
 	}
-#endif
 
 	return false;
 }
@@ -110,11 +108,9 @@ void ContextGL_Windows::swap_buffers() {
 	if (use_vsync) {
 		bool vsync_via_compositor_now = should_vsync_via_compositor();
 
-#if _WIN32_WINNT >= 0x0600
 		if (vsync_via_compositor_now && wglGetSwapIntervalEXT() == 0) {
-			DwmFlush();
+			WindowsCompat::dwm_flush();
 		}
-#endif
 
 		if (vsync_via_compositor_now != vsync_via_compositor) {
 			// The previous frame had a different operating mode than this

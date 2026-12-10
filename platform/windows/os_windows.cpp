@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "os_windows.h"
+#include "windows_compat.h"
 
 #include "core/io/marshalls.h"
 #include "core/math/geometry.h"
@@ -128,7 +129,7 @@ void RedirectStream(const char *p_file_name, const char *p_mode, FILE *p_cpp_str
 	if (h_existing != INVALID_HANDLE_VALUE) { // Redirect only if attached console have a valid handle.
 		const HANDLE h_cpp = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(p_cpp_stream)));
 		if (h_cpp == INVALID_HANDLE_VALUE) { // Redirect only if it's not already redirected to the pipe or file.
-#if (_WIN32_WINNT >= 0x0601)
+#ifndef NO_SECURE_CRT
 			FILE *fp = p_cpp_stream;
 			freopen_s(&fp, p_file_name, p_mode, p_cpp_stream); // Redirect stream.
 #else
@@ -861,9 +862,7 @@ LRESULT OS_Windows::WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 		case WM_RBUTTONDOWN:
 		case WM_RBUTTONUP:
 		case WM_MOUSEWHEEL:
-#if (_WIN32_WINNT >= 0x0601)
 		case WM_MOUSEHWHEEL:
-#endif
 		case WM_LBUTTONDBLCLK:
 		case WM_MBUTTONDBLCLK:
 		case WM_RBUTTONDBLCLK:
@@ -926,7 +925,6 @@ LRESULT OS_Windows::WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 					}
 					mb->set_factor(fabs((double)motion / (double)WHEEL_DELTA));
 				} break;
-#if (_WIN32_WINNT >= 0x0600) // Vista+
 				case WM_MOUSEHWHEEL: {
 					mb->set_pressed(true);
 					int motion = (short)HIWORD(wParam);
@@ -940,7 +938,6 @@ LRESULT OS_Windows::WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 					}
 					mb->set_factor(fabs((double)motion / (double)WHEEL_DELTA));
 				} break;
-#endif
 				case WM_XBUTTONDOWN: {
 					mb->set_pressed(true);
 					if (HIWORD(wParam) == XBUTTON1)
@@ -984,11 +981,7 @@ LRESULT OS_Windows::WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 				mb->set_position(Vector2(old_x, old_y));
 			}
 
-			if (uMsg != WM_MOUSEWHEEL
-#if (_WIN32_WINNT >= 0x0601)
-				&& uMsg != WM_MOUSEHWHEEL
-#endif
-				) {
+			if (uMsg != WM_MOUSEWHEEL && uMsg != WM_MOUSEHWHEEL) {
 				if (mb->is_pressed()) {
 					if (++pressrc > 0 && mouse_mode != MOUSE_MODE_CAPTURED)
 						SetCapture(hWnd);
@@ -1129,7 +1122,7 @@ LRESULT OS_Windows::WndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 			// FIXME: Do something?
 		} break;
 
-#if (_WIN32_WINNT >= 0x0601)
+#if (_WIN32_WINNT >= 0x0601) // Touch input is declared by Windows 7+ headers only.
 		case WM_TOUCH: {
 			BOOL bHandled = FALSE;
 			UINT cInputs = LOWORD(wParam);
@@ -1704,17 +1697,16 @@ Error OS_Windows::initialize(const VideoMode &p_desired, int p_video_driver, int
 	set_ime_active(false);
 
 	if (!Engine::get_singleton()->is_editor_hint() && !OS::get_singleton()->is_in_low_processor_usage_mode()) {
-#if _WIN32_WINNT >= 0x0600
 		// Increase priority for projects that are not in low-processor mode (typically games)
 		// to reduce the risk of frame stuttering.
 		// This is not done for the editor to prevent importers or resource bakers
 		// from making the system unresponsive.
 		SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
 		DWORD index = 0;
-		HANDLE handle = AvSetMmThreadCharacteristics("Games", &index);
+		// MMCSS is Vista+ (resolved at runtime for XP builds).
+		HANDLE handle = WindowsCompat::av_set_mm_thread_characteristics("Games", &index);
 		if (handle)
-			AvSetMmThreadPriority(handle, AVRT_PRIORITY_CRITICAL);
-#endif
+			WindowsCompat::av_set_mm_thread_priority(handle, WINDOWS_COMPAT_AVRT_PRIORITY_CRITICAL);
 
 		// This is needed to make sure that background work does not starve the main thread.
 		// This is only setting priority of this thread, not the whole process.
@@ -2380,7 +2372,7 @@ void OS_Windows::set_window_per_pixel_transparency_enabled(bool p_enabled) {
 	}
 #else
 	if (p_enabled) {
-		OS::get_singleton()->alert("Per-pixel transparency not supported on Windows XP");
+		WARN_PRINT_ONCE("Per-pixel transparency requires Windows Vista or later; this build targets Windows XP.");
 	}
 #endif
 }
@@ -3495,17 +3487,12 @@ String OS_Windows::keyboard_get_layout_language(int p_index) const {
 
 	wchar_t buf[LOCALE_NAME_MAX_LENGTH];
 	memset(buf, 0, LOCALE_NAME_MAX_LENGTH * sizeof(wchar_t));
-	
-#if (_WIN32_WINNT >= 0x0600) // Vista+
+#if (_WIN32_WINNT >= 0x0600)
 	LCIDToLocaleName(MAKELCID(LOWORD(layouts[p_index]), SORT_DEFAULT), buf, LOCALE_NAME_MAX_LENGTH, 0);
 #else
-	// XP fallback using GetLocaleInfo
-	wchar_t locale_name[LOCALE_NAME_MAX_LENGTH];
-	GetLocaleInfoW(MAKELCID(LOWORD(layouts[p_index]), SORT_DEFAULT), 
-		LOCALE_SLANGUAGE, 
-		locale_name, 
-		LOCALE_NAME_MAX_LENGTH);
-	wcscpy(buf, locale_name);
+	// LCIDToLocaleName() is Vista+. The ISO 639 name ("en") is what the
+	// caller keeps from the "en-US" style locale name anyway.
+	GetLocaleInfoW(MAKELCID(LOWORD(layouts[p_index]), SORT_DEFAULT), LOCALE_SISO639LANGNAME, buf, LOCALE_NAME_MAX_LENGTH);
 #endif
 
 	memfree(layouts);
@@ -3580,32 +3567,16 @@ String OS_Windows::keyboard_get_layout_name(int p_index) const {
 
 	String ret = _get_full_layout_name_from_registry(layouts[p_index]); // Try reading full name from Windows registry, fallback to locale name if failed (e.g. on Wine).
 	if (ret == String()) {
-		wchar_t buf[LOCALE_NAME_MAX_LENGTH];
-		memset(buf, 0, LOCALE_NAME_MAX_LENGTH * sizeof(wchar_t));
-
-#if (_WIN32_WINNT >= 0x0600) // Vista+
-	LCIDToLocaleName(MAKELCID(LOWORD(layouts[p_index]), SORT_DEFAULT), buf, LOCALE_NAME_MAX_LENGTH, 0);
-#else
-	// XP fallback using GetLocaleInfo
-	wchar_t locale_name[LOCALE_NAME_MAX_LENGTH];
-	GetLocaleInfoW(MAKELCID(LOWORD(layouts[p_index]), SORT_DEFAULT), 
-		LOCALE_SLANGUAGE, 
-		locale_name, 
-		LOCALE_NAME_MAX_LENGTH);
-	wcscpy(buf, locale_name);
-#endif
-
-
 		wchar_t name[1024];
 		memset(name, 0, 1024 * sizeof(wchar_t));
-		
-#if (_WIN32_WINNT >= 0x0600) // Vista+
+#if (_WIN32_WINNT >= 0x0600)
+		wchar_t buf[LOCALE_NAME_MAX_LENGTH];
+		memset(buf, 0, LOCALE_NAME_MAX_LENGTH * sizeof(wchar_t));
+		LCIDToLocaleName(MAKELCID(LOWORD(layouts[p_index]), SORT_DEFAULT), buf, LOCALE_NAME_MAX_LENGTH, 0);
 		GetLocaleInfoEx(buf, LOCALE_SLOCALIZEDDISPLAYNAME, (LPWSTR)&name, 1024);
 #else
-		GetLocaleInfoW(MAKELCID(LOWORD(layouts[p_index]), SORT_DEFAULT),
-			LOCALE_SLANGUAGE, 
-			(LPWSTR)&name, 
-			1024);
+		// Locale-name APIs are Vista+; LOCALE_SLANGUAGE is the localized display name.
+		GetLocaleInfoW(MAKELCID(LOWORD(layouts[p_index]), SORT_DEFAULT), LOCALE_SLANGUAGE, (LPWSTR)&name, 1024);
 #endif
 
 		ret = String(name);
@@ -3764,31 +3735,27 @@ String OS_Windows::get_system_dir(SystemDir p_dir, bool p_shared_storage) const 
 		} break;
 	}
 
-	PWSTR szPath;
-
-#if (_WIN32_WINNT >= 0x0600) // Vista+
-	HRESULT res = SHGetKnownFolderPath(id, 0, NULL, &szPath);
-#else
-	HRESULT res = E_FAIL;
-
-	int csidl = -1;
-	if (id == FOLDERID_Documents) {
-		csidl = CSIDL_PERSONAL;
-	} else if (id == FOLDERID_Pictures) {
-		csidl = CSIDL_MYPICTURES;
-	} else if (id == FOLDERID_Desktop) {
-		csidl = CSIDL_DESKTOPDIRECTORY;
-	} else if (id == FOLDERID_Videos) {
-		csidl = CSIDL_MYVIDEO;
-	} else if (id == FOLDERID_Music) {
-		csidl = CSIDL_MYMUSIC;
-	}
-	
-	if (csidl != -1) {
-		szPath = (wchar_t*)CoTaskMemAlloc(MAX_PATH * sizeof(wchar_t));
-		res = SHGetFolderPathW(NULL, csidl, NULL, 0, szPath);
-		if(!SUCCEEDED(res)){
+	PWSTR szPath = nullptr;
+	HRESULT res = WindowsCompat::sh_get_known_folder_path(id, 0, NULL, &szPath);
+#if (_WIN32_WINNT < 0x0600)
+	if (res == E_NOTIMPL) {
+		// Windows XP: no known folders yet, use the equivalent CSIDL.
+		// There is no Downloads folder on XP; Documents is the closest.
+		int csidl = CSIDL_PERSONAL;
+		if (id == FOLDERID_Desktop) {
+			csidl = CSIDL_DESKTOPDIRECTORY;
+		} else if (id == FOLDERID_Pictures) {
+			csidl = CSIDL_MYPICTURES;
+		} else if (id == FOLDERID_Videos) {
+			csidl = CSIDL_MYVIDEO;
+		} else if (id == FOLDERID_Music) {
+			csidl = CSIDL_MYMUSIC;
+		}
+		szPath = (PWSTR)CoTaskMemAlloc(MAX_PATH * sizeof(wchar_t));
+		res = SHGetFolderPathW(NULL, csidl, NULL, SHGFP_TYPE_CURRENT, szPath);
+		if (res != S_OK) {
 			CoTaskMemFree(szPath);
+			szPath = nullptr;
 		}
 	}
 #endif
@@ -3902,7 +3869,7 @@ void OS_Windows::process_and_drop_events() {
 Error OS_Windows::move_to_trash(const String &p_path) {
 	SHFILEOPSTRUCTW sf;
 	WCHAR *from = new WCHAR[p_path.length() + 2];
-#if (_WIN32_WINNT >= 0x0601)
+#ifndef NO_SECURE_CRT
 	wcscpy_s(from, p_path.length() + 1, p_path.c_str());
 #else
 	wcscpy(from, p_path.c_str());
