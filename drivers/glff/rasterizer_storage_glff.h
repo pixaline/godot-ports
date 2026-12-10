@@ -1,0 +1,1747 @@
+#ifndef RASTERIZER_STORAGE_GLFF_H
+#define RASTERIZER_STORAGE_GLFF_H
+
+#include "core/rid.h"
+#include "servers/visual/rasterizer.h"
+
+// Same platform GL header indirection GLES2 already uses successfully on
+// this hardware (drivers/gles2/shader_gles2.h) -- platform_config.h picks
+// <OpenGL/gl.h> (via platform/osx/glfixes.h) on OSX. GLFF never needs any
+// of glfixes.h's FBO/VAO APPLE/EXT renames (no FBO, no VBO/VAO under the
+// strict-GL-1.2 floor, see proposal §2), just the base GL 1.2 entry points.
+#include "platform_config.h"
+#include GLES2_INCLUDE_H
+
+// Storage backend for the GLFF (OpenGL 1.2 fixed-function) rendering
+// driver. Only Texture and Mesh are real: everything else here exists
+// purely so RasterizerStorage's interface (pure virtual) compiles and RID
+// lifecycle (create/free/get_base_type) behaves correctly for node types
+// this backend doesn't render -- see godot-ports#14's proposal doc, §8.1,
+// for which of these are meant to grow real behavior in a later phase
+// (materials in Phase 4, lights in Phase 3, etc.) versus permanently
+// stay a no-op (particles, reflection probes, GI probes -- no fixed-function
+// equivalent exists for any of those).
+
+class RasterizerCanvasGLFF;
+class RasterizerSceneGLFF;
+
+class RasterizerStorageGLFF : public RasterizerStorage {
+public:
+	RasterizerCanvasGLFF *canvas;
+	RasterizerSceneGLFF *scene;
+
+	static GLuint system_fbo;
+
+	/* TEXTURE */
+
+	struct Texture : public RID_Data {
+		uint32_t width, height, depth;
+		uint32_t flags;
+		Image::Format format;
+		VS::TextureType type;
+		GLuint tex_id;
+		GLenum gl_format_cache;
+		GLenum gl_internal_format_cache;
+		GLenum gl_type_cache;
+		int data_size;
+		bool active;
+		String path;
+		Ref<Image> cached_image;
+		// True only for the Texture render_target_create() creates to back
+		// a RenderTarget. glCopyTexSubImage2D pulls straight from the
+		// screen framebuffer (GL's bottom-left-origin convention) into
+		// texture row 0, which is the OPPOSITE of a normally-loaded image
+		// texture's row 0 (top of the image, per how Image/PNG data is
+		// uploaded) -- same as every FBO-based backend's render-target
+		// textures. Godot itself already compensates for this universally
+		// (ViewportContainer draws with a negative-height rect, which
+		// canvas_item_add_texture_rect turns into CANVAS_RECT_FLIP_V), so
+		// no GLFF-specific extra flip is applied on top of that -- see the
+		// CANVAS_RECT_FLIP_V handling in rasterizer_canvas_glff.cpp
+		// (godot-ports#28: an earlier version added a redundant extra
+		// flip here, which canceled Godot's own compensation back out and
+		// rendered SubViewport-as-texture content upside down).
+		bool is_render_target;
+		// Real GL texture storage dimensions when they differ from the
+		// logical width/height above. This driver (ATI/Mesa GL 1.2, no
+		// GL_ARB_texture_non_power_of_two) rejects glTexImage2D outright
+		// (GL_INVALID_VALUE) for non-power-of-two sizes -- originally found
+		// for render targets (a 716x822 editor viewport panel, the 1280x980
+		// main window, etc.) via a standalone GL repro (godot-ports#28),
+		// then confirmed to apply to ordinary image textures too
+		// (godot-ports#40 -- most small UI icons and imported game textures
+		// are routinely non-POT; every one of them was silently failing to
+		// upload at all, leaving the GL texture object never populated,
+		// which this driver happens to sample back as solid opaque white).
+		// Fix, universal for every Texture now (texture_allocate()/
+		// texture_set_data() in rasterizer_storage_glff.cpp): allocate the
+		// real GL texture at the next POT size (gl_alloc_width/height) and
+		// only ever populate its top-left width x height sub-rect (via
+		// glTexSubImage2D for an ordinary upload, glCopyTexSubImage2D for a
+		// render target); the logical width/height stays the real
+		// requested size so the rest of the engine (UI layout, aspect-
+		// ratio math) sees the correct value. Sampling code must scale UVs
+		// by (width/gl_alloc_width, height/gl_alloc_height) to stay within
+		// the populated sub-rect -- see rasterizer_canvas_glff.cpp's
+		// TYPE_RECT handling and rasterizer_scene_glff.cpp's texture-unit
+		// setup. Zero means "no padding" (any texture whose size already
+		// happens to be POT).
+		uint32_t gl_alloc_width, gl_alloc_height;
+
+		// ViewportTexture (scene/main/viewport.cpp) never samples the
+		// render target's own Texture directly -- it hands out a separate,
+		// otherwise-empty "proxy" Texture (its own RID, from a bare
+		// texture_create()) and calls texture_set_proxy(proxy, real_rid)
+		// to link them. Every consumer (ViewportContainer included, the
+		// direct cause of godot-ports#28's blank editor 3D viewport) reads
+		// tex_id/width/height/is_render_target/etc. from that PROXY, never
+		// the real texture, so this indirection must be resolved before
+		// any of those fields are used for real rendering -- same
+		// established pattern as drivers/gles2's Texture::get_ptr().
+		Texture *proxy;
+		Set<Texture *> proxy_owners;
+
+		Texture() {
+			width = height = depth = 0;
+			flags = VS::TEXTURE_FLAGS_DEFAULT;
+			format = Image::FORMAT_L8;
+			type = VS::TEXTURE_TYPE_2D;
+			tex_id = 0;
+			data_size = 0;
+			active = false;
+			is_render_target = false;
+			gl_alloc_width = gl_alloc_height = 0;
+			proxy = nullptr;
+		}
+
+		_ALWAYS_INLINE_ Texture *get_ptr() {
+			if (proxy) {
+				return proxy; // Only one level of indirection -- proxies never chain.
+			}
+			return this;
+		}
+
+		~Texture() {
+			for (Set<Texture *>::Element *E = proxy_owners.front(); E; E = E->next()) {
+				E->get()->proxy = nullptr;
+			}
+			if (proxy) {
+				proxy->proxy_owners.erase(this);
+			}
+		}
+	};
+
+	mutable RID_Owner<Texture> texture_owner;
+
+	virtual RID texture_create();
+	virtual void texture_allocate(RID p_texture, int p_width, int p_height, int p_depth_3d, Image::Format p_format, VS::TextureType p_type, uint32_t p_flags = VS::TEXTURE_FLAGS_DEFAULT);
+	virtual void texture_set_data(RID p_texture, const Ref<Image> &p_image, int p_level = 0);
+	virtual void texture_set_data_partial(RID p_texture, const Ref<Image> &p_image, int src_x, int src_y, int src_w, int src_h, int dst_x, int dst_y, int p_dst_mip, int p_level = 0);
+	virtual Ref<Image> texture_get_data(RID p_texture, int p_level = 0) const;
+	virtual void texture_set_flags(RID p_texture, uint32_t p_flags);
+	virtual uint32_t texture_get_flags(RID p_texture) const;
+	virtual Image::Format texture_get_format(RID p_texture) const;
+	virtual VS::TextureType texture_get_type(RID p_texture) const;
+	virtual uint32_t texture_get_texid(RID p_texture) const;
+	virtual uint32_t texture_get_width(RID p_texture) const;
+	virtual uint32_t texture_get_height(RID p_texture) const;
+	virtual uint32_t texture_get_depth(RID p_texture) const;
+	virtual void texture_set_size_override(RID p_texture, int p_width, int p_height, int p_depth_3d);
+	virtual void texture_bind(RID p_texture, uint32_t p_texture_no);
+	virtual void texture_set_path(RID p_texture, const String &p_path) {
+		Texture *t = texture_owner.getornull(p_texture);
+		ERR_FAIL_COND(!t);
+		t->path = p_path;
+	}
+	virtual String texture_get_path(RID p_texture) const {
+		Texture *t = texture_owner.getornull(p_texture);
+		ERR_FAIL_COND_V(!t, String());
+		return t->path;
+	}
+	virtual void texture_set_shrink_all_x2_on_set_data(bool p_enable) {}
+	virtual void texture_debug_usage(List<VS::TextureInfo> *r_info) {}
+	virtual RID texture_create_radiance_cubemap(RID p_source, int p_resolution = -1) const { return RID(); }
+	virtual void texture_set_detect_3d_callback(RID p_texture, VisualServer::TextureDetectCallback p_callback, void *p_userdata) {}
+	virtual void texture_set_detect_srgb_callback(RID p_texture, VisualServer::TextureDetectCallback p_callback, void *p_userdata) {}
+	virtual void texture_set_detect_normal_callback(RID p_texture, VisualServer::TextureDetectCallback p_callback, void *p_userdata) {}
+	virtual void textures_keep_original(bool p_enable) {}
+	// NOTE: despite the (p_proxy, p_base) parameter names inherited from
+	// the base VisualServer API, the real semantics (matching every other
+	// backend, see drivers/gles2/rasterizer_storage_gles2.cpp) are
+	// "p_texture->proxy = p_base" -- i.e. whichever RID is p_proxy here IS
+	// the proxy object being configured, not the thing to fetch. Callers
+	// always pass their OWN proxy RID first (see
+	// scene/main/viewport.cpp:80's texture_set_proxy(proxy, vp->texture_rid)).
+	virtual void texture_set_proxy(RID p_proxy, RID p_base) {
+		Texture *proxy_tex = texture_owner.getornull(p_proxy);
+		ERR_FAIL_COND(!proxy_tex);
+		if (proxy_tex->proxy) {
+			proxy_tex->proxy->proxy_owners.erase(proxy_tex);
+			proxy_tex->proxy = nullptr;
+		}
+		if (p_base.is_valid()) {
+			Texture *base_tex = texture_owner.getornull(p_base);
+			ERR_FAIL_COND(!base_tex);
+			ERR_FAIL_COND(base_tex == proxy_tex);
+			base_tex->proxy_owners.insert(proxy_tex);
+			proxy_tex->proxy = base_tex;
+		}
+	}
+	virtual Size2 texture_size_with_proxy(RID p_texture) const { return Size2(texture_get_width(p_texture), texture_get_height(p_texture)); }
+	virtual void texture_set_force_redraw_if_visible(RID p_texture, bool p_enable) {}
+
+	/* SKY -- godot-ports#30: a panorama sky is just an ordinary textured
+	   skybox, not a shader-only feature (the earlier "dropped" call
+	   confused the GLES2 *implementation* -- a fullscreen shader pass
+	   sampling by view-ray direction -- with the *concept*, which needs
+	   no fixed-function capability at all). PanoramaSky::_update_sky()
+	   (scene/resources/sky.cpp) always sends a plain 2D equirectangular
+	   texture RID here regardless of the "cube_map" parameter name (a
+	   legacy name from when cubemap skies also existed) -- real cubemap
+	   skies were never added to this fork's supported feature set, only
+	   PanoramaSky is handled. */
+	struct Sky : public RID_Data {
+		RID panorama;
+	};
+	mutable RID_Owner<Sky> sky_owner;
+
+	virtual RID sky_create() { return sky_owner.make_rid(memnew(Sky)); }
+	virtual void sky_set_texture(RID p_sky, RID p_cube_map, int p_radiance_size) {
+		Sky *s = sky_owner.getornull(p_sky);
+		ERR_FAIL_COND(!s);
+		s->panorama = p_cube_map;
+	}
+
+	/* SHADER -- real for Phase 4 (godot-ports#24), but only as a tiny
+	   render_mode-flag parser plus a handful of exact-literal body-marker
+	   checks, never a real shader compiler. SpatialMaterial communicates
+	   cull_mode/blend_mode/unshaded/ambient_light_disabled/specular_mode/
+	   etc. exclusively by generating a real GLSL source string with a
+	   leading "render_mode a,b,c;" line and calling shader_set_code() with
+	   it (scene/resources/material.cpp's Material3D::_update_shader()) --
+	   there is no other path (these are NOT sent via material_set_param()).
+	   A few flags (FLAG_ALBEDO_FROM_VERTEX_COLOR, FLAG_USE_ALPHA_SCISSOR,
+	   FEATURE_EMISSION) aren't render_mode tokens at all -- they're baked
+	   directly into the generated fragment body/uniform declarations, so
+	   detecting them means searching the code string for the exact,
+	   deterministic literal substrings this fork's OWN generator emits
+	   ("albedo_tex *= COLOR;" etc, see the Shader struct's own comment)
+	   -- still not a general GLSL parse or shader compiler, and safe for
+	   the same reason the render_mode scan is: this is recognizing fixed,
+	   known output from code we control on both ends, not interpreting
+	   arbitrary developer-authored GLSL (which #35's design explicitly
+	   ruled out for ShaderMaterial, a genuinely different problem). GLFF
+	   never compiles or executes any of this as real GLSL either way. */
+	enum GLFFCullMode {
+		GLFF_CULL_BACK,
+		GLFF_CULL_FRONT,
+		GLFF_CULL_DISABLED,
+	};
+	enum GLFFBlendMode {
+		GLFF_BLEND_MIX,
+		GLFF_BLEND_ADD,
+		GLFF_BLEND_SUB,
+		GLFF_BLEND_MUL,
+	};
+
+	struct Shader : public RID_Data {
+		GLFFCullMode cull_mode;
+		GLFFBlendMode blend_mode;
+		bool unshaded;
+		bool depth_test_disabled;
+		// godot-ports#24 (Phase 4 remainder): ambient_light_disabled and
+		// specular_disabled are, like unshaded/depth_test_disable above,
+		// plain render_mode tokens (Material3D::_update_shader() emits
+		// ",ambient_light_disabled"/one of ",specular_*"). Reused the
+		// same token-scan mechanism, no new plumbing needed.
+		bool ambient_light_disabled;
+		bool specular_disabled;
+		// albedo_from_vertex_color/use_alpha_scissor are NOT render_mode
+		// tokens -- SpatialMaterial bakes them straight into the
+		// generated fragment shader BODY ("albedo_tex *= COLOR;" /
+		// "ALPHA_SCISSOR=alpha_scissor_threshold;"). This is still safe
+		// to detect via a plain substring search: unlike a hand-authored
+		// ShaderMaterial's arbitrary GLSL (which #35's design explicitly
+		// refuses to parse, no semantic anchor), this is OUR OWN
+		// deterministic first-party generator's fixed, known output on
+		// this exact fork -- there's nothing "arbitrary" being
+		// interpreted, just recognizing two exact literal strings this
+		// codebase's own code generator can produce.
+		bool albedo_from_vertex_color;
+		bool use_alpha_scissor;
+		bool emission_enabled;
+		// godot-ports#45: billboard_mode is the SAME "baked into the
+		// generated vertex-shader BODY" category as
+		// albedo_from_vertex_color/use_alpha_scissor above, not a
+		// render_mode token -- Material3D::_update_shader() emits a real
+		// MODELVIEW_MATRIX-overwrite statement per mode (see
+		// scene/resources/material.cpp's own billboard_mode switch), a
+		// genuine per-frame camera-relative vertex-shader computation
+		// GLFF (no vertex shader stage at all) can never execute. Detected
+		// via the same exact-literal-substring technique, each mode's own
+		// distinguishing fragment of that fork's deterministic generated
+		// code. GLFF's own real substitute (a CPU-computed equivalent
+		// MODELVIEW_MATRIX, applied per-instance at draw time) lives in
+		// RasterizerSceneGLFF::render_scene()'s MULTIMESH block.
+		enum BillboardMode {
+			BILLBOARD_DISABLED,
+			BILLBOARD_ENABLED,
+			BILLBOARD_FIXED_Y,
+			BILLBOARD_PARTICLES,
+		};
+		BillboardMode billboard_mode;
+		String code;
+
+		Shader() {
+			cull_mode = GLFF_CULL_BACK;
+			blend_mode = GLFF_BLEND_MIX;
+			unshaded = false;
+			depth_test_disabled = false;
+			ambient_light_disabled = false;
+			specular_disabled = false;
+			albedo_from_vertex_color = false;
+			use_alpha_scissor = false;
+			emission_enabled = false;
+			billboard_mode = BILLBOARD_DISABLED;
+		}
+	};
+	mutable RID_Owner<Shader> shader_owner;
+
+	virtual RID shader_create() {
+		Shader *s = memnew(Shader);
+		return shader_owner.make_rid(s);
+	}
+	virtual void shader_set_code(RID p_shader, const String &p_code) {
+		Shader *s = shader_owner.getornull(p_shader);
+		ERR_FAIL_COND(!s);
+		s->code = p_code;
+
+		// Pull out just the "render_mode a,b,c;" line's token list --
+		// everything else in p_code (uniform decls, vertex()/fragment()
+		// function bodies) is real GLSL this backend never compiles.
+		int rm_pos = p_code.find("render_mode");
+		if (rm_pos == -1) {
+			return;
+		}
+		int semi_pos = p_code.find(";", rm_pos);
+		String tokens = semi_pos == -1 ? p_code.substr(rm_pos + 11) : p_code.substr(rm_pos + 11, semi_pos - (rm_pos + 11));
+
+		if (tokens.find("cull_front") != -1) {
+			s->cull_mode = GLFF_CULL_FRONT;
+		} else if (tokens.find("cull_disabled") != -1) {
+			s->cull_mode = GLFF_CULL_DISABLED;
+		} else {
+			s->cull_mode = GLFF_CULL_BACK;
+		}
+
+		if (tokens.find("blend_add") != -1) {
+			s->blend_mode = GLFF_BLEND_ADD;
+		} else if (tokens.find("blend_sub") != -1) {
+			s->blend_mode = GLFF_BLEND_SUB;
+		} else if (tokens.find("blend_mul") != -1) {
+			s->blend_mode = GLFF_BLEND_MUL;
+		} else {
+			s->blend_mode = GLFF_BLEND_MIX;
+		}
+
+		s->unshaded = tokens.find("unshaded") != -1;
+		s->depth_test_disabled = tokens.find("depth_test_disable") != -1;
+		s->ambient_light_disabled = tokens.find("ambient_light_disabled") != -1;
+		s->specular_disabled = tokens.find("specular_disabled") != -1;
+
+		// Body-marker detection (see the Shader struct comment above) --
+		// deliberately exact, whole-fragment substrings from this fork's
+		// own Material3D::_update_shader(), not a general GLSL parse.
+		s->albedo_from_vertex_color = p_code.find("albedo_tex *= COLOR;") != -1;
+		s->use_alpha_scissor = p_code.find("ALPHA_SCISSOR=alpha_scissor_threshold;") != -1;
+		s->emission_enabled = p_code.find("uniform vec4 emission : hint_color;") != -1;
+
+		// godot-ports#45: billboard_mode, same body-marker technique --
+		// each mode's own real, distinguishing generated-code fragment
+		// (see Shader::BillboardMode's own comment above).
+		if (p_code.find("mat_world = mat4(normalize(CAMERA_MATRIX[0])*length(WORLD_MATRIX[0])") != -1) {
+			s->billboard_mode = Shader::BILLBOARD_PARTICLES;
+		} else if (p_code.find("normalize(cross(vec3(0.0, 1.0, 0.0), CAMERA_MATRIX[2].xyz))") != -1) {
+			s->billboard_mode = Shader::BILLBOARD_FIXED_Y;
+		} else if (p_code.find("MODELVIEW_MATRIX = INV_CAMERA_MATRIX * mat4(CAMERA_MATRIX[0],CAMERA_MATRIX[1],CAMERA_MATRIX[2],WORLD_MATRIX[3]);") != -1) {
+			s->billboard_mode = Shader::BILLBOARD_ENABLED;
+		} else {
+			s->billboard_mode = Shader::BILLBOARD_DISABLED;
+		}
+	}
+	virtual String shader_get_code(RID p_shader) const {
+		Shader *s = shader_owner.getornull(p_shader);
+		ERR_FAIL_COND_V(!s, String());
+		return s->code;
+	}
+	virtual void shader_get_param_list(RID p_shader, List<PropertyInfo> *p_param_list) const {}
+	virtual void shader_set_default_texture_param(RID p_shader, const StringName &p_name, RID p_texture) {}
+	virtual RID shader_get_default_texture_param(RID p_shader, const StringName &p_name) const { return RID(); }
+	virtual void shader_add_custom_define(RID p_shader, const String &p_define) {}
+	virtual void shader_get_custom_defines(RID p_shader, Vector<String> *p_defines) const {}
+	virtual void shader_remove_custom_define(RID p_shader, const String &p_define) {}
+	virtual void set_shader_async_hidden_forbidden(bool p_forbidden) {}
+	virtual bool is_shader_async_hidden_forbidden() { return false; }
+
+	/* MATERIAL -- Phase 4 (godot-ports#24) real for albedo color/texture
+	   (Phase 3), cull_mode/blend_mode/unshaded/depth_test_disabled/
+	   ambient_light_disabled/specular_disabled (parsed off the linked
+	   Shader's render_mode line, see above), emission/emission_energy/
+	   specular/roughness/alpha_scissor_threshold (real material_set_param()
+	   values, gated by the Shader's emission_enabled/use_alpha_scissor
+	   body-marker bools), and FLAG_ALBEDO_FROM_VERTEX_COLOR (also a
+	   Shader body-marker bool, applied in render_scene() via
+	   GL_COLOR_MATERIAL). Godot-ports#17's remaining mapping-table rows
+	   (PBR textures beyond flat albedo, non-Lambert diffuse modes,
+	   non-Blinn/Phong specular modes, point-size billboarding, dithering)
+	   are confirmed-drop rows per #17/#24's own scoping, not gaps --
+	   they degrade to this same flat-albedo/no-special-state behavior,
+	   which is the documented fallback for all of those. */
+	// Real fixed-function texture-unit combiner state for a
+	// FixedFunctionMaterial (godot-ports#35) -- driven entirely by
+	// material_set_param()'s "ff_*" well-known names below, since this
+	// material type never has a Shader at all (no GLSL, nothing to parse
+	// a render_mode line out of). env_mode/combine_func/texgen_mode mirror
+	// FixedFunctionMaterial::EnvMode/CombineFunc/TexgenMode numerically
+	// (both start at 0 with the same ordering) so the raw int can be used
+	// directly without a translation table. FF_TEXTURE_UNIT_MAX (4) is a
+	// fixed authoring-surface ceiling, not a live GL_MAX_TEXTURE_UNITS
+	// query -- how many of these units are actually usable/exposed in the
+	// Inspector for a given asset is instead driven by the project's
+	// target-GPU tier setting (rendering/quality/gl_fixed_function/target_gpu),
+	// consistent with this project's decision to gate capability off a
+	// declared target rather than the editing machine's own GPU (see
+	// FixedFunctionMaterial::_validate_property()). render_scene() still
+	// double-checks against real detected hardware capability
+	// (has_multitexture/has_texture_env_combine/has_texture_env_dot3/
+	// has_texgen_reflection_map) before ever issuing a GL call for a unit
+	// beyond what's actually present, regardless of the declared tier.
+	static const int FF_TEXTURE_UNIT_MAX = 4;
+	struct Material : public RID_Data {
+		Color albedo;
+		RID albedo_texture;
+		RID shader;
+
+		// godot-ports#24 (Phase 4 remainder): real SpatialMaterial params
+		// beyond albedo/albedo_texture, sent via material_set_param()
+		// under the exact string keys Material3D itself uses (confirmed
+		// by reading scene/resources/material.cpp's ShaderNames setup --
+		// "emission"/"emission_energy"/"specular"/"roughness"/
+		// "alpha_scissor_threshold"). Whether each is actually USED for a
+		// given surface is gated by the linked Shader's render_mode-
+		// derived bools below (emission_enabled/specular_disabled/
+		// use_alpha_scissor) -- e.g. emission is always stored but only
+		// applied when FEATURE_EMISSION was on. Defaults mirror
+		// SpatialMaterial's own real defaults.
+		Color emission;
+		float emission_energy;
+		float specular;
+		float roughness;
+		float alpha_scissor_threshold;
+
+		// True only for a FixedFunctionMaterial (set via the "ff_active"
+		// param, always sent once by its constructor) -- when true,
+		// render_scene() drives real per-unit glTexEnvi/GL_COMBINE/
+		// GL_DOT3_RGB/glTexGeni state from ff_tex/ff_env_mode/
+		// ff_combine_func/ff_texgen_mode instead of the single-albedo-
+		// texture SpatialMaterial path, and reads cull/blend/unshaded/
+		// depth-test from ff_cull_mode/ff_blend_mode/ff_unshaded/
+		// ff_depth_test_disabled directly (there's no Shader/render_mode
+		// string to parse those from here).
+		bool ff_active;
+		RID ff_tex[FF_TEXTURE_UNIT_MAX];
+		int ff_env_mode[FF_TEXTURE_UNIT_MAX];
+		int ff_combine_func[FF_TEXTURE_UNIT_MAX];
+		int ff_texgen_mode[FF_TEXTURE_UNIT_MAX];
+		GLFFCullMode ff_cull_mode;
+		GLFFBlendMode ff_blend_mode;
+		bool ff_unshaded;
+		bool ff_depth_test_disabled;
+
+		// godot-ports#25: the one baked/static light direction a
+		// COMBINE_DOT3 unit dots its normal-map texel against, in the
+		// mesh's own object space (an authoring-time constant, not a real
+		// Light node's runtime-changeable direction -- see the issue's
+		// "Option B" scoping and render_scene()'s _ff_setup_texture_unit()
+		// call for how this becomes a GL_CONSTANT texture-env color).
+		Vector3 ff_dot3_light_direction;
+		// godot-ports#38: when true, render_scene() substitutes the
+		// scene's real primary DirectionalLight direction (converted to
+		// this instance's object space, recomputed every frame) for
+		// ff_dot3_light_direction above -- the dynamic upgrade to #25's
+		// static-only spike. Falls back to the static value when the
+		// scene has no directional light.
+		bool ff_dot3_dynamic_light;
+
+		// godot-ports#45 (gizmo-handle point-size follow-up): real
+		// SpatialMaterial "point_size" param (Material3D::set_point_size(),
+		// sent via material_set_param() under the exact key
+		// scene/resources/material.cpp's ShaderNames uses -- confirmed by
+		// reading it directly). Editor gizmo handle markers
+		// (editor/plugins/spatial_editor_plugin.cpp's own
+		// FLAG_USE_POINT_SIZE handle_material) are real
+		// VS::PRIMITIVE_POINTS geometry -- already correctly mapped to
+		// GL_POINTS by this backend's own _primitive_to_gl(), a real core
+		// GL 1.0 primitive type needing no billboard trick at all (a
+		// point sprite is inherently always screen-facing) -- but nothing
+		// in this backend ever called glPointSize(), so every point
+		// primitive rendered at OpenGL's own default (1px) regardless of
+		// this value. Applied in render_scene()'s main draw loop,
+		// immediately before any PRIMITIVE_POINTS draw call.
+		float point_size;
+
+		Material() {
+			albedo = Color(1, 1, 1, 1);
+			emission = Color(0, 0, 0, 1);
+			emission_energy = 1.0;
+			specular = 0.5;
+			roughness = 1.0;
+			alpha_scissor_threshold = 0.5;
+			point_size = 1.0;
+			ff_active = false;
+			for (int i = 0; i < FF_TEXTURE_UNIT_MAX; i++) {
+				ff_env_mode[i] = 0;
+				ff_combine_func[i] = 0;
+				ff_texgen_mode[i] = 0;
+			}
+			ff_cull_mode = GLFF_CULL_BACK;
+			ff_blend_mode = GLFF_BLEND_MIX;
+			ff_unshaded = false;
+			ff_depth_test_disabled = false;
+			ff_dot3_light_direction = Vector3(0, 0, 1);
+			ff_dot3_dynamic_light = false;
+		}
+	};
+	mutable RID_Owner<Material> material_owner;
+
+	virtual RID material_create() {
+		Material *m = memnew(Material);
+		return material_owner.make_rid(m);
+	}
+	virtual void material_set_render_priority(RID p_material, int priority) {}
+	virtual void material_set_shader(RID p_shader_material, RID p_shader) {
+		Material *m = material_owner.getornull(p_shader_material);
+		ERR_FAIL_COND(!m);
+		m->shader = p_shader;
+	}
+	virtual RID material_get_shader(RID p_shader_material) const {
+		Material *m = material_owner.getornull(p_shader_material);
+		ERR_FAIL_COND_V(!m, RID());
+		return m->shader;
+	}
+	virtual void material_set_param(RID p_material, const StringName &p_param, const Variant &p_value) {
+		Material *m = material_owner.getornull(p_material);
+		ERR_FAIL_COND(!m);
+		if (p_param == StringName("albedo")) {
+			m->albedo = p_value;
+		} else if (p_param == StringName("texture_albedo")) {
+			m->albedo_texture = p_value;
+		} else if (p_param == StringName("emission")) {
+			m->emission = p_value;
+		} else if (p_param == StringName("emission_energy")) {
+			m->emission_energy = p_value;
+		} else if (p_param == StringName("specular")) {
+			m->specular = p_value;
+		} else if (p_param == StringName("roughness")) {
+			m->roughness = p_value;
+		} else if (p_param == StringName("alpha_scissor_threshold")) {
+			m->alpha_scissor_threshold = p_value;
+		} else if (p_param == StringName("point_size")) {
+			m->point_size = p_value;
+		} else if (p_param == StringName("ff_active")) {
+			m->ff_active = p_value;
+		} else if (p_param == StringName("ff_cull_mode")) {
+			m->ff_cull_mode = (GLFFCullMode)(int)p_value;
+		} else if (p_param == StringName("ff_blend_mode")) {
+			m->ff_blend_mode = (GLFFBlendMode)(int)p_value;
+		} else if (p_param == StringName("ff_unshaded")) {
+			m->ff_unshaded = p_value;
+		} else if (p_param == StringName("ff_depth_test_disabled")) {
+			m->ff_depth_test_disabled = p_value;
+		} else if (p_param == StringName("ff_dot3_light_direction")) {
+			m->ff_dot3_light_direction = p_value;
+		} else if (p_param == StringName("ff_dot3_dynamic_light")) {
+			m->ff_dot3_dynamic_light = p_value;
+		} else {
+			// Per-texture-unit params ("ff_tex0".."ff_tex3", etc.) --
+			// parsed by prefix + trailing unit index instead of one
+			// explicit branch per unit per property, since
+			// FF_TEXTURE_UNIT_MAX properties would otherwise mean 4
+			// near-identical branches per property.
+			String param_str = String(p_param);
+			auto parse_unit_suffix = [&](const char *p_prefix) -> int {
+				String prefix(p_prefix);
+				if (!param_str.begins_with(prefix)) {
+					return -1;
+				}
+				String suffix = param_str.substr(prefix.length(), param_str.length() - prefix.length());
+				if (!suffix.is_valid_integer()) {
+					return -1;
+				}
+				int idx = suffix.to_int();
+				if (idx < 0 || idx >= FF_TEXTURE_UNIT_MAX) {
+					return -1;
+				}
+				return idx;
+			};
+			int idx;
+			if ((idx = parse_unit_suffix("ff_tex")) >= 0) {
+				m->ff_tex[idx] = p_value;
+			} else if ((idx = parse_unit_suffix("ff_env_mode")) >= 0) {
+				m->ff_env_mode[idx] = p_value;
+			} else if ((idx = parse_unit_suffix("ff_combine_func")) >= 0) {
+				m->ff_combine_func[idx] = p_value;
+			} else if ((idx = parse_unit_suffix("ff_texgen_mode")) >= 0) {
+				m->ff_texgen_mode[idx] = p_value;
+			}
+		}
+	}
+	virtual Variant material_get_param(RID p_material, const StringName &p_param) const { return Variant(); }
+	virtual Variant material_get_param_default(RID p_material, const StringName &p_param) const { return Variant(); }
+	virtual void material_set_line_width(RID p_material, float p_width) {}
+	virtual void material_set_next_pass(RID p_material, RID p_next_material) {}
+	virtual bool material_is_animated(RID p_material) { return false; }
+	virtual bool material_casts_shadows(RID p_material) { return false; }
+	virtual void material_add_instance_owner(RID p_material, RasterizerScene::InstanceBase *p_instance) {}
+	virtual void material_remove_instance_owner(RID p_material, RasterizerScene::InstanceBase *p_instance) {}
+
+	/* MESH -- real for Phase 1: client-side arrays only (no VBOs, see
+	   proposal §2 -- strict GL 1.2, no ARB_vertex_buffer_object assumed) */
+
+	struct Surface {
+		uint32_t format;
+		VS::PrimitiveType primitive;
+		PoolVector<uint8_t> array;
+		int vertex_count;
+		PoolVector<uint8_t> index_array;
+		int index_count;
+		AABB aabb;
+		Vector<PoolVector<uint8_t>> blend_shapes;
+		Vector<AABB> bone_aabbs;
+		RID material;
+
+		// Phase 3: decoded once at mesh_add_surface() time (and re-decoded
+		// on mesh_surface_update_region(), see _decode_surface_arrays() and
+		// godot-ports#22's decode-on-update fix) into plain, uncompressed
+		// CPU-side arrays -- fixed-function glVertexPointer/glNormalPointer/
+		// glColorPointer/glTexCoordPointer can't consume the packed/
+		// compressed formats a shader-based glVertexAttribPointer pipeline
+		// can (half-float, octahedral-compressed normals, byte colors --
+		// see VisualServer::mesh_surface_make_offsets_from_format for the
+		// authoritative wire layout this decode mirrors). UV2 is decoded
+		// too, for godot-ports#23's baked-lightmap modulation pass; tangent,
+		// bones, and weights are still deliberately not decoded (no
+		// normal-mapping in this backend, and skinning bypasses this path
+		// entirely via CPU pre-skinning -- see godot-ports#22).
+		PoolVector<Vector3> vertices;
+		PoolVector<Vector3> normals;
+		PoolVector<Color> colors;
+		PoolVector<Vector2> uvs;
+		PoolVector<Vector2> uv2;
+		bool has_normals = false;
+		bool has_colors = false;
+		bool has_uvs = false;
+		bool has_uv2 = false;
+
+		// godot-ports#26 perf fix: mesh-topology-only (light-independent)
+		// silhouette-edge adjacency, built once per surface and reused by
+		// every instance/every frame that casts a shadow with this surface,
+		// instead of being rebuilt from scratch (a fresh Map<uint64_t,
+		// Vector<int>> plus heap-allocated owner lists) every single frame
+		// for every shadow-casting instance -- see
+		// _build_shadow_volume_triangles() in rasterizer_scene_glff.cpp.
+		// Only the per-triangle light-facing test still has to happen every
+		// frame (it genuinely depends on the light direction); the edge
+		// adjacency itself never changes unless the underlying vertex/index
+		// data does (invalidated in _decode_surface_arrays()).
+		struct ShadowEdge {
+			int va, vb;
+			Vector<int> owner_tris;
+		};
+		Vector<int> shadow_tri_indices; // flattened, tri_count * 3
+		Vector<ShadowEdge> shadow_edges;
+		Vector<int> shadow_tri_edges; // flattened, tri_count * 3 -- shadow_tri_edges[t*3+e] indexes shadow_edges for triangle t's e'th edge, so the per-frame pass never has to re-key/re-search
+		bool shadow_topology_built = false;
+
+		// godot-ports#48: each triangle's raw (unnormalized) object-space
+		// geometric normal, cached ONCE here instead of being recomputed
+		// (a cross product) every single frame in
+		// _build_shadow_volume_triangles() for every triangle. Only the
+		// DOT against the current light direction is genuinely per-frame
+		// (the light direction changes frame to frame as a rotating
+		// caster's object-space transform changes) -- the normal itself
+		// is pure geometry, invariant across every frame this topology
+		// stays valid. Cuts the per-frame light-facing test from "3
+		// indexed vertex reads + 2 subtracts + 6 multiplies + 3 subtracts
+		// (cross) + 3 multiplies + 2 adds (dot)" down to just "1 cached-
+		// normal read + 3 multiplies + 2 adds (dot)" -- measured ~35%
+		// faster on real hardware. Built alongside the rest of the
+		// topology cache above and invalidated at the exact same point
+		// (shadow_topology_built = false in _decode_surface_arrays()), so
+		// it can never go stale relative to the mesh data -- including
+		// for a CPU-skinned/animated caster, whose vertex data (and
+		// therefore this whole cache, topology included) gets rebuilt
+		// from scratch every frame the skeleton pose changes; see
+		// godot-ports#48's own notes for the follow-up this surfaced
+		// (that per-frame full-topology-rebuild cost for real skeletal
+		// casters is a separate and likely much larger cost this pass
+		// didn't chase).
+		Vector<float> shadow_tri_normal_x;
+		Vector<float> shadow_tri_normal_y;
+		Vector<float> shadow_tri_normal_z;
+		// godot-ports#53: |shadow_tri_normal_{x,y,z}| per triangle, cached
+		// once here so the temporal-coherence per-frame check never needs
+		// to compute a sqrt of its own -- see rasterizer_scene_glff.cpp's
+		// build-site comment.
+		Vector<float> shadow_tri_normal_len;
+
+		// godot-ports#48 phase 2: flattened, O(1)-indexable copy of each
+		// edge's owner triangles, parallel arrays sized edge_count.
+		// shadow_edges[ei].owner_tris is a SEPARATE heap-allocated
+		// Vector<int> per edge -- for the overwhelmingly common case (an
+		// edge shared by exactly 2 triangles, or a boundary edge with 1),
+		// that's an extra pointer hop into a scattered, individually-
+		// allocated buffer for every single edge visited, every frame.
+		// These arrays put the same information directly at
+		// shadow_edge_owner0/1[ei] instead. Values: owner0 is always
+		// valid; owner1 is the second owner, -1 for a boundary edge (only
+		// 1 owner -- owner0 alone is the whole answer), or -2 for the
+		// rare non-manifold case (3+ owners) where the fast path can't
+		// represent it and the caller falls back to the full
+		// shadow_edges[ei].owner_tris scan (kept around for exactly this
+		// fallback, not removed).
+		Vector<int> shadow_edge_owner0;
+		Vector<int> shadow_edge_owner1;
+
+		// godot-ports#49: flat 6-bucket normal-cone bounding hierarchy, used
+		// only when an instance selects
+		// VS::SHADOW_SILHOUETTE_ALGORITHM_NORMAL_CONE. Built lazily (only if
+		// actually requested -- most content stays on the default FULL
+		// algorithm and never pays this) alongside the rest of the topology
+		// cache, invalidated the same way (shadow_topology_built = false in
+		// _decode_surface_arrays() also resets shadow_cluster_built).
+		//
+		// Triangles are bucket-sorted by which of 6 cube-face directions
+		// their cached normal (shadow_tri_normal_x/y/z) is closest to, so
+		// all of one cluster's triangle ids sit in one contiguous range of
+		// shadow_cluster_tri_order -- shadow_cluster_tri_start[c]/
+		// shadow_cluster_tri_count[c] index directly into it, no per-cluster
+		// heap allocation. shadow_cluster_dir[c] is that cluster's
+		// representative unit direction; shadow_cluster_sin_alpha[c] is
+		// sin(alpha) where alpha is the widest angle between shadow_cluster_dir[c]
+		// and any triangle normal actually assigned to it -- the margin that
+		// makes a whole-cluster "definitely lit"/"definitely dark" verdict
+		// provably correct (not just a plausible average), see
+		// _build_shadow_volume_triangles()'s use of it for the exact test.
+		bool shadow_cluster_built = false;
+		Vector<int> shadow_cluster_tri_order; // permutation of triangle ids, grouped contiguously by cluster
+		int shadow_cluster_tri_start[6] = { 0, 0, 0, 0, 0, 0 };
+		int shadow_cluster_tri_count[6] = { 0, 0, 0, 0, 0, 0 };
+		Vector3 shadow_cluster_dir[6];
+		float shadow_cluster_sin_alpha[6] = { 0, 0, 0, 0, 0, 0 };
+
+		// godot-ports#50: ring-level coarse cull for SphereMesh/CylinderMesh
+		// content, built lazily and only when an instance both selects
+		// RING_SEGMENT and has real ring/radial-segment counts pushed down
+		// from scene/3d/mesh_instance.cpp (see rasterizer.h's InstanceBase
+		// field comment) -- keyed on that (radial_segments, rings) pair so a
+		// mismatched re-request (misconfigured content) rebuilds instead of
+		// silently reusing a stale/wrong ring layout.
+		//
+		// Godot's own SphereMesh/CylinderMesh generator (scene/resources/
+		// primitive_meshes.cpp, create_mesh_array()) emits ALL side
+		// triangles first, ring-major (ring 0's radial_segments*2
+		// triangles, then ring 1's, ...), always around the mesh's local
+		// +Y axis with each ring's vertex normals sharing one fixed
+		// angle-from-Y (only their azimuth around Y varies within a ring)
+		// -- read directly from that source, not guessed. shadow_ring_count
+		// == rings+1 side rings; CylinderMesh's optional top/bottom cap fan
+		// triangles (appended after the side triangles when top/bottom
+		// radius > 0) fall into one synthetic trailing "ring" that always
+		// takes the per-triangle fallback path -- small (radial_segments
+		// triangles each) and not worth special-casing.
+		bool shadow_ring_built = false;
+		int shadow_ring_built_for_radial_segments = 0;
+		int shadow_ring_built_for_rings = 0;
+		int shadow_ring_actual_count = 0; // side rings + 1 trailing catch-all for any leftover (cap) triangles
+		Vector<int> shadow_ring_tri_start;
+		Vector<int> shadow_ring_tri_count;
+		// Per ring: min/max of (unnormalized-normal).y / |unnormalized-normal|
+		// among that ring's real triangle face normals -- i.e. the actual
+		// (not assumed-exact) angular spread from +Y this ring's geometry
+		// exhibits, used for the closed-form per-frame bound below instead
+		// of trusting an idealized analytic ring shape.
+		Vector<float> shadow_ring_min_cos_from_y;
+		Vector<float> shadow_ring_max_cos_from_y;
+		// True for a ring containing at least one degenerate (zero-area,
+		// zero-length-normal) triangle -- always the two pole rings only,
+		// where consecutive latitude rows collapse to a single point (see
+		// create_mesh_array()'s own row-0/row-(rings+1) generation). A
+		// degenerate triangle's dot with ANY light is exactly 0, so FULL's
+		// exact test (`dot > 0`) always resolves it to "not lit" --
+		// blanket-assigning a coarsely-resolved ring's verdict to every
+		// triangle in it would incorrectly mark these as lit whenever the
+		// ring resolves "definitely lit". Rather than track which specific
+		// triangles are degenerate (rare, at most 2 rings, not worth the
+		// bookkeeping), a ring flagged here just always takes the
+		// per-triangle fallback path -- negligible cost given how few
+		// rings this ever applies to.
+		Vector<bool> shadow_ring_has_degenerate;
+		// godot-ports#53-followup perf fix: acos(min/max_cos_from_y) is a
+		// pure function of this ring'''s own (frame-invariant) topology --
+		// it does NOT depend on the per-frame light direction at all, yet
+		// was being recomputed via 2 acos() calls per ring EVERY FRAME in
+		// the original #50 implementation. Cached once here at ring-build
+		// time instead; the per-frame path only calls the light-direction-
+		// dependent _ring_dot_bounds() now, removing 2 of that function'''s
+		// several per-ring-per-frame transcendental calls entirely.
+		Vector<float> shadow_ring_beta_lo;
+		Vector<float> shadow_ring_beta_hi;
+		// godot-ports#50 followup (algebraic): sin(beta_lo)/sin(beta_hi),
+		// cached alongside beta_lo/beta_hi. Note cos(beta_lo)/cos(beta_hi)
+		// need no separate storage at all -- they're EXACTLY
+		// shadow_ring_max_cos_from_y/min_cos_from_y (clamped), since
+		// beta_lo/beta_hi ARE acos() of those values by construction.
+		// Together these let _ring_dot_bounds() compute cos(beta +- delta)
+		// via the angle-sum identity from cached per-ring constants and
+		// the raw per-frame light vector, with no per-frame cos() call at
+		// all -- an EXACT identity, not an approximation (see
+		// _ring_dot_bounds()'s own comment). beta in [0, PI] guarantees
+		// sin(beta) >= 0, so the positive sqrt root is always correct.
+		Vector<float> shadow_ring_sin_beta_lo;
+		Vector<float> shadow_ring_sin_beta_hi;
+	};
+
+	struct Mesh : public RID_Data {
+		Vector<Surface *> surfaces;
+		int blend_shape_count;
+		VS::BlendShapeMode blend_shape_mode;
+		PoolVector<float> blend_shape_values;
+		AABB custom_aabb;
+		bool custom_aabb_valid;
+
+		Mesh() {
+			blend_shape_count = 0;
+			blend_shape_mode = VS::BLEND_SHAPE_MODE_NORMALIZED;
+			custom_aabb_valid = false;
+		}
+	};
+
+	mutable RID_Owner<Mesh> mesh_owner;
+
+	// godot-ports#22: decodes a Surface's raw surface->array bytes (per
+	// surface->format) into the plain CPU-side vertices/normals/colors/uvs
+	// PoolVectors render_scene() actually reads. Originally only ran once,
+	// inline in mesh_add_surface() -- factored out so
+	// mesh_surface_update_region() (called every frame by the engine's
+	// software_skinning_fallback mechanism, see has_os_feature() below) can
+	// re-run it after patching surface->array, instead of leaving the
+	// decoded arrays permanently frozen at their initial bind-pose values
+	// regardless of any later per-vertex update. Real bug found live: a
+	// software-skinned mesh rendered its correct REST pose but never
+	// visibly deformed for any bone pose, confirmed via a straight-vs-bent
+	// screenshot comparison showing zero difference before this fix.
+	static void _decode_surface_arrays(Surface *surface);
+
+	virtual RID mesh_create();
+	virtual void mesh_add_surface(RID p_mesh, uint32_t p_format, VS::PrimitiveType p_primitive, const PoolVector<uint8_t> &p_array, int p_vertex_count, const PoolVector<uint8_t> &p_index_array, int p_index_count, const AABB &p_aabb, const Vector<PoolVector<uint8_t>> &p_blend_shapes = Vector<PoolVector<uint8_t>>(), const Vector<AABB> &p_bone_aabbs = Vector<AABB>());
+	virtual void mesh_set_blend_shape_count(RID p_mesh, int p_amount);
+	virtual int mesh_get_blend_shape_count(RID p_mesh) const;
+	virtual void mesh_set_blend_shape_mode(RID p_mesh, VS::BlendShapeMode p_mode);
+	virtual VS::BlendShapeMode mesh_get_blend_shape_mode(RID p_mesh) const;
+	virtual void mesh_set_blend_shape_values(RID p_mesh, PoolVector<float> p_values);
+	virtual PoolVector<float> mesh_get_blend_shape_values(RID p_mesh) const;
+	virtual void mesh_surface_update_region(RID p_mesh, int p_surface, int p_offset, const PoolVector<uint8_t> &p_data);
+	virtual void mesh_surface_set_material(RID p_mesh, int p_surface, RID p_material);
+	virtual RID mesh_surface_get_material(RID p_mesh, int p_surface) const;
+	virtual int mesh_surface_get_array_len(RID p_mesh, int p_surface) const;
+	virtual int mesh_surface_get_array_index_len(RID p_mesh, int p_surface) const;
+	virtual PoolVector<uint8_t> mesh_surface_get_array(RID p_mesh, int p_surface) const;
+	virtual PoolVector<uint8_t> mesh_surface_get_index_array(RID p_mesh, int p_surface) const;
+	virtual uint32_t mesh_surface_get_format(RID p_mesh, int p_surface) const;
+	virtual VS::PrimitiveType mesh_surface_get_primitive_type(RID p_mesh, int p_surface) const;
+	virtual AABB mesh_surface_get_aabb(RID p_mesh, int p_surface) const;
+	virtual Vector<PoolVector<uint8_t>> mesh_surface_get_blend_shapes(RID p_mesh, int p_surface) const;
+	virtual Vector<AABB> mesh_surface_get_skeleton_aabb(RID p_mesh, int p_surface) const;
+	virtual void mesh_remove_surface(RID p_mesh, int p_index);
+	virtual int mesh_get_surface_count(RID p_mesh) const;
+	virtual void mesh_set_custom_aabb(RID p_mesh, const AABB &p_aabb);
+	virtual AABB mesh_get_custom_aabb(RID p_mesh) const;
+	virtual AABB mesh_get_aabb(RID p_mesh, RID p_skeleton) const;
+	virtual void mesh_clear(RID p_mesh);
+
+	/* MULTIMESH -- RESOLVED (godot-ports#45). Real per-instance data storage,
+	   matching GLES2's own real bulk-array layout exactly (confirmed by
+	   reading drivers/gles2/rasterizer_storage_gles2.cpp's own
+	   _multimesh_allocate()/_multimesh_set_as_bulk_array() and
+	   scene/3d/cpu_particles.h's own _fill_particle_data(), the real
+	   producer CPUParticles uses -- this is a shared, backend-agnostic
+	   core format, not something GLES2-specific being copied by
+	   coincidence): per instance, `xform_floats` (12 for 3D: three rows of
+	   [basisRow.x, basisRow.y, basisRow.z, originComponent], real
+	   row-major affine, matching this project's own established
+	   [[feedback_godot_transform_serialization_convention]]) then
+	   `color_floats` (1 float holding 4 packed bytes for COLOR_8BIT, or 4
+	   real floats for COLOR_FLOAT) then `custom_data_floats` (same 1-or-4
+	   shape). No real GPU instancing exists on GL 1.2 -- rendering is a
+	   real per-instance CPU loop (`RasterizerSceneGLFF::render_scene()`,
+	   see its own MULTIMESH block), matching this project's own
+	   already-established "GLES2 already does CPU-side per-instance
+	   draws" precedent (#16's original design audit). */
+
+	struct MultiMesh : public RID_Data {
+		RID mesh;
+		int instance_count;
+		VS::MultimeshTransformFormat transform_format;
+		VS::MultimeshColorFormat color_format;
+		VS::MultimeshCustomDataFormat custom_data_format;
+		Vector<float> data;
+		int xform_floats;
+		int color_floats;
+		int custom_data_floats;
+		AABB aabb;
+		int visible_instances;
+
+		int stride() const { return xform_floats + color_floats + custom_data_floats; }
+
+		MultiMesh() {
+			instance_count = 0;
+			transform_format = VS::MULTIMESH_TRANSFORM_2D;
+			color_format = VS::MULTIMESH_COLOR_NONE;
+			custom_data_format = VS::MULTIMESH_CUSTOM_DATA_NONE;
+			xform_floats = 0;
+			color_floats = 0;
+			custom_data_floats = 0;
+			visible_instances = -1;
+		}
+	};
+	mutable RID_Owner<MultiMesh> multimesh_owner;
+
+	virtual void multimesh_attach_canvas_item(RID p_multimesh, RID p_canvas_item, bool p_attach) {}
+	virtual RID _multimesh_create() {
+		MultiMesh *mm = memnew(MultiMesh);
+		return multimesh_owner.make_rid(mm);
+	}
+	virtual void _multimesh_allocate(RID p_multimesh, int p_instances, VS::MultimeshTransformFormat p_transform_format, VS::MultimeshColorFormat p_color_format, VS::MultimeshCustomDataFormat p_data = VS::MULTIMESH_CUSTOM_DATA_NONE) {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND(!mm);
+		mm->instance_count = p_instances;
+		mm->transform_format = p_transform_format;
+		mm->color_format = p_color_format;
+		mm->custom_data_format = p_data;
+		mm->xform_floats = (p_transform_format == VS::MULTIMESH_TRANSFORM_2D) ? 8 : 12;
+		mm->color_floats = (p_color_format == VS::MULTIMESH_COLOR_8BIT) ? 1 : (p_color_format == VS::MULTIMESH_COLOR_FLOAT ? 4 : 0);
+		mm->custom_data_floats = (p_data == VS::MULTIMESH_CUSTOM_DATA_8BIT) ? 1 : (p_data == VS::MULTIMESH_CUSTOM_DATA_FLOAT ? 4 : 0);
+		mm->data.resize(mm->stride() * p_instances);
+		for (int i = 0; i < mm->data.size(); i++) {
+			mm->data.write[i] = 0.0f;
+		}
+		mm->aabb = AABB();
+	}
+	virtual int _multimesh_get_instance_count(RID p_multimesh) const {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND_V(!mm, 0);
+		return mm->instance_count;
+	}
+	virtual void _multimesh_set_mesh(RID p_multimesh, RID p_mesh) {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND(!mm);
+		mm->mesh = p_mesh;
+	}
+	virtual void _multimesh_instance_set_transform(RID p_multimesh, int p_index, const Transform &p_transform) {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND(!mm);
+		ERR_FAIL_INDEX(p_index, mm->instance_count);
+		if (mm->transform_format != VS::MULTIMESH_TRANSFORM_3D) {
+			return;
+		}
+		float *d = mm->data.ptrw() + p_index * mm->stride();
+		d[0] = p_transform.basis.elements[0][0];
+		d[1] = p_transform.basis.elements[0][1];
+		d[2] = p_transform.basis.elements[0][2];
+		d[3] = p_transform.origin.x;
+		d[4] = p_transform.basis.elements[1][0];
+		d[5] = p_transform.basis.elements[1][1];
+		d[6] = p_transform.basis.elements[1][2];
+		d[7] = p_transform.origin.y;
+		d[8] = p_transform.basis.elements[2][0];
+		d[9] = p_transform.basis.elements[2][1];
+		d[10] = p_transform.basis.elements[2][2];
+		d[11] = p_transform.origin.z;
+	}
+	// CPUParticles2D's own 2D transform/render path is out of scope for
+	// this pass (godot-ports#45 scoped to 3D CPUParticles + the shared
+	// billboard-mode gap) -- real, explicit no-op, not silently missing.
+	virtual void _multimesh_instance_set_transform_2d(RID p_multimesh, int p_index, const Transform2D &p_transform) {}
+	virtual void _multimesh_instance_set_color(RID p_multimesh, int p_index, const Color &p_color) {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND(!mm);
+		ERR_FAIL_INDEX(p_index, mm->instance_count);
+		if (mm->color_floats == 0) {
+			return;
+		}
+		float *d = mm->data.ptrw() + p_index * mm->stride() + mm->xform_floats;
+		if (mm->color_format == VS::MULTIMESH_COLOR_8BIT) {
+			uint8_t *d8 = (uint8_t *)d;
+			d8[0] = CLAMP(p_color.r * 255.0, 0, 255);
+			d8[1] = CLAMP(p_color.g * 255.0, 0, 255);
+			d8[2] = CLAMP(p_color.b * 255.0, 0, 255);
+			d8[3] = CLAMP(p_color.a * 255.0, 0, 255);
+		} else {
+			d[0] = p_color.r;
+			d[1] = p_color.g;
+			d[2] = p_color.b;
+			d[3] = p_color.a;
+		}
+	}
+	virtual void _multimesh_instance_set_custom_data(RID p_multimesh, int p_index, const Color &p_color) {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND(!mm);
+		ERR_FAIL_INDEX(p_index, mm->instance_count);
+		if (mm->custom_data_floats == 0) {
+			return;
+		}
+		float *d = mm->data.ptrw() + p_index * mm->stride() + mm->xform_floats + mm->color_floats;
+		if (mm->custom_data_format == VS::MULTIMESH_CUSTOM_DATA_8BIT) {
+			uint8_t *d8 = (uint8_t *)d;
+			d8[0] = CLAMP(p_color.r * 255.0, 0, 255);
+			d8[1] = CLAMP(p_color.g * 255.0, 0, 255);
+			d8[2] = CLAMP(p_color.b * 255.0, 0, 255);
+			d8[3] = CLAMP(p_color.a * 255.0, 0, 255);
+		} else {
+			d[0] = p_color.r;
+			d[1] = p_color.g;
+			d[2] = p_color.b;
+			d[3] = p_color.a;
+		}
+	}
+	virtual RID _multimesh_get_mesh(RID p_multimesh) const {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND_V(!mm, RID());
+		return mm->mesh;
+	}
+	virtual Transform _multimesh_instance_get_transform(RID p_multimesh, int p_index) const {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND_V(!mm, Transform());
+		ERR_FAIL_INDEX_V(p_index, mm->instance_count, Transform());
+		Transform t;
+		if (mm->transform_format == VS::MULTIMESH_TRANSFORM_3D) {
+			const float *d = mm->data.ptr() + p_index * mm->stride();
+			t.basis.elements[0] = Vector3(d[0], d[1], d[2]);
+			t.basis.elements[1] = Vector3(d[4], d[5], d[6]);
+			t.basis.elements[2] = Vector3(d[8], d[9], d[10]);
+			t.origin = Vector3(d[3], d[7], d[11]);
+		}
+		return t;
+	}
+	virtual Transform2D _multimesh_instance_get_transform_2d(RID p_multimesh, int p_index) const { return Transform2D(); }
+	virtual Color _multimesh_instance_get_color(RID p_multimesh, int p_index) const {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND_V(!mm, Color());
+		ERR_FAIL_INDEX_V(p_index, mm->instance_count, Color());
+		if (mm->color_floats == 0) {
+			return Color(1, 1, 1, 1);
+		}
+		const float *d = mm->data.ptr() + p_index * mm->stride() + mm->xform_floats;
+		if (mm->color_format == VS::MULTIMESH_COLOR_8BIT) {
+			const uint8_t *d8 = (const uint8_t *)d;
+			return Color(d8[0] / 255.0f, d8[1] / 255.0f, d8[2] / 255.0f, d8[3] / 255.0f);
+		}
+		return Color(d[0], d[1], d[2], d[3]);
+	}
+	virtual Color _multimesh_instance_get_custom_data(RID p_multimesh, int p_index) const {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND_V(!mm, Color());
+		ERR_FAIL_INDEX_V(p_index, mm->instance_count, Color());
+		if (mm->custom_data_floats == 0) {
+			return Color(0, 0, 0, 0);
+		}
+		const float *d = mm->data.ptr() + p_index * mm->stride() + mm->xform_floats + mm->color_floats;
+		if (mm->custom_data_format == VS::MULTIMESH_CUSTOM_DATA_8BIT) {
+			const uint8_t *d8 = (const uint8_t *)d;
+			return Color(d8[0] / 255.0f, d8[1] / 255.0f, d8[2] / 255.0f, d8[3] / 255.0f);
+		}
+		return Color(d[0], d[1], d[2], d[3]);
+	}
+	virtual void _multimesh_set_as_bulk_array(RID p_multimesh, const PoolVector<float> &p_array) {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND(!mm);
+		ERR_FAIL_COND(mm->data.size() != p_array.size());
+		PoolVector<float>::Read r = p_array.read();
+		for (int i = 0; i < mm->data.size(); i++) {
+			mm->data.write[i] = r[i];
+		}
+		// Real AABB: merge the mesh's own real AABB, transformed by every
+		// real active instance (real == non-zero transform basis -- an
+		// inactive CPUParticles slot is written as an all-zero transform,
+		// see cpu_particles.h's own _fill_particle_data()). Errs toward
+		// inclusive (an empty/degenerate result is safe -- worse case is
+		// "not culled early", never "wrongly culled and invisible").
+		mm->aabb = AABB();
+		bool first = true;
+		if (mm->transform_format == VS::MULTIMESH_TRANSFORM_3D && mesh_owner.owns(mm->mesh)) {
+			AABB mesh_aabb = mesh_get_aabb(mm->mesh, RID());
+			int stride = mm->stride();
+			for (int i = 0; i < mm->instance_count; i++) {
+				const float *d = mm->data.ptr() + i * stride;
+				if (d[0] == 0 && d[1] == 0 && d[2] == 0 && d[4] == 0 && d[5] == 0 && d[6] == 0 && d[8] == 0 && d[9] == 0 && d[10] == 0) {
+					continue; // zeroed/inactive slot
+				}
+				Transform t;
+				t.basis.elements[0] = Vector3(d[0], d[1], d[2]);
+				t.basis.elements[1] = Vector3(d[4], d[5], d[6]);
+				t.basis.elements[2] = Vector3(d[8], d[9], d[10]);
+				t.origin = Vector3(d[3], d[7], d[11]);
+				AABB xformed = t.xform(mesh_aabb);
+				if (first) {
+					mm->aabb = xformed;
+					first = false;
+				} else {
+					mm->aabb.merge_with(xformed);
+				}
+			}
+		}
+	}
+	virtual void _multimesh_set_visible_instances(RID p_multimesh, int p_visible) {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND(!mm);
+		mm->visible_instances = p_visible;
+	}
+	virtual int _multimesh_get_visible_instances(RID p_multimesh) const {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND_V(!mm, -1);
+		return mm->visible_instances;
+	}
+	virtual AABB _multimesh_get_aabb(RID p_multimesh) const {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND_V(!mm, AABB());
+		return mm->aabb;
+	}
+	virtual MMInterpolator *_multimesh_get_interpolator(RID p_multimesh) const { return nullptr; }
+
+	/* IMMEDIATE (stub -- editor/debug immediate-mode draw calls; low
+	   priority for Phase 1, revisit if editor gizmo work needs it) */
+
+	struct Immediate : public RID_Data {};
+	mutable RID_Owner<Immediate> immediate_owner;
+
+	virtual RID immediate_create() { return immediate_owner.make_rid(memnew(Immediate)); }
+	virtual void immediate_begin(RID p_immediate, VS::PrimitiveType p_rimitive, RID p_texture = RID()) {}
+	virtual void immediate_vertex(RID p_immediate, const Vector3 &p_vertex) {}
+	virtual void immediate_normal(RID p_immediate, const Vector3 &p_normal) {}
+	virtual void immediate_tangent(RID p_immediate, const Plane &p_tangent) {}
+	virtual void immediate_color(RID p_immediate, const Color &p_color) {}
+	virtual void immediate_uv(RID p_immediate, const Vector2 &tex_uv) {}
+	virtual void immediate_uv2(RID p_immediate, const Vector2 &tex_uv) {}
+	virtual void immediate_end(RID p_immediate) {}
+	virtual void immediate_clear(RID p_immediate) {}
+	virtual void immediate_set_material(RID p_immediate, RID p_material) {}
+	virtual RID immediate_get_material(RID p_immediate) const { return RID(); }
+	virtual AABB immediate_get_aabb(RID p_immediate) const { return AABB(); }
+
+	/* SKELETON. The 3D bone slots (bones/skeleton_bone_set_transform) are
+	   a stub never actually consulted for 3D skinning -- godot-ports#22
+	   wires that up entirely via has_os_feature("skinning_fallback")
+	   below, reusing the engine's existing software_skinning_fallback
+	   mechanism (scene/3d/mesh_instance.cpp), which detaches its skeleton
+	   from the VisualServer instance once active. The 2D bone slots
+	   (bones_2d/skeleton_bone_set_transform_2d) are real (godot-ports#33)
+	   -- RasterizerCanvasGLFF's TYPE_POLYGON path (rasterizer_canvas_glff.cpp)
+	   reads them directly to CPU-skin a bone-weighted Polygon2D, the 2D
+	   equivalent of #22's software_skinning_fallback technique (no GPU
+	   capability difference between 2D/3D skinning once it's done on the
+	   CPU before submission -- see #33's own research). */
+
+	struct Skeleton : public RID_Data {
+		int bone_count;
+		Vector<Transform> bones;
+		Vector<Transform2D> bones_2d;
+		Transform2D base_transform_2d;
+		bool use_2d;
+		uint32_t revision;
+	};
+	mutable RID_Owner<Skeleton> skeleton_owner;
+
+	virtual RID skeleton_create() { return skeleton_owner.make_rid(memnew(Skeleton)); }
+	virtual void skeleton_allocate(RID p_skeleton, int p_bones, bool p_2d_skeleton = false) {
+		Skeleton *s = skeleton_owner.getornull(p_skeleton);
+		ERR_FAIL_COND(!s);
+		s->bone_count = p_bones;
+		s->bones.resize(p_bones);
+		s->bones_2d.resize(p_bones);
+		s->use_2d = p_2d_skeleton;
+		s->revision = 0;
+	}
+	virtual int skeleton_get_bone_count(RID p_skeleton) const {
+		Skeleton *s = skeleton_owner.getornull(p_skeleton);
+		ERR_FAIL_COND_V(!s, 0);
+		return s->bone_count;
+	}
+	virtual void skeleton_bone_set_transform(RID p_skeleton, int p_bone, const Transform &p_transform) {
+		Skeleton *s = skeleton_owner.getornull(p_skeleton);
+		ERR_FAIL_COND(!s);
+		ERR_FAIL_INDEX(p_bone, s->bones.size());
+		s->bones.write[p_bone] = p_transform;
+	}
+	virtual Transform skeleton_bone_get_transform(RID p_skeleton, int p_bone) const {
+		Skeleton *s = skeleton_owner.getornull(p_skeleton);
+		ERR_FAIL_COND_V(!s, Transform());
+		ERR_FAIL_INDEX_V(p_bone, s->bones.size(), Transform());
+		return s->bones[p_bone];
+	}
+	virtual void skeleton_bone_set_transform_2d(RID p_skeleton, int p_bone, const Transform2D &p_transform) {
+		Skeleton *s = skeleton_owner.getornull(p_skeleton);
+		ERR_FAIL_COND(!s);
+		ERR_FAIL_INDEX(p_bone, s->bones_2d.size());
+		s->bones_2d.write[p_bone] = p_transform;
+		s->revision++;
+	}
+	virtual Transform2D skeleton_bone_get_transform_2d(RID p_skeleton, int p_bone) const {
+		Skeleton *s = skeleton_owner.getornull(p_skeleton);
+		ERR_FAIL_COND_V(!s, Transform2D());
+		ERR_FAIL_INDEX_V(p_bone, s->bones_2d.size(), Transform2D());
+		return s->bones_2d[p_bone];
+	}
+	virtual void skeleton_set_base_transform_2d(RID p_skeleton, const Transform2D &p_base_transform) {
+		Skeleton *s = skeleton_owner.getornull(p_skeleton);
+		ERR_FAIL_COND(!s);
+		s->base_transform_2d = p_base_transform;
+	}
+	virtual uint32_t skeleton_get_revision(RID p_skeleton) const {
+		Skeleton *s = skeleton_owner.getornull(p_skeleton);
+		ERR_FAIL_COND_V(!s, 0);
+		return s->revision;
+	}
+	virtual void skeleton_attach_canvas_item(RID p_skeleton, RID p_canvas_item, bool p_attach) {
+		// No-op: unlike GLES2/3 (which use this to invalidate a cached
+		// per-item bounding rect only when ITS OWN attached skeleton
+		// changes), GLFF's CPU-skinning path (godot-ports#33) always reads
+		// live bone transforms straight from this Skeleton at draw time,
+		// every frame, regardless of any dirty/attachment tracking -- so
+		// there's nothing to invalidate here.
+	}
+
+	/* LIGHT -- minimal real storage for Phase 1/3: enough state that a
+	   later phase can map it onto glLight()/glMaterial(); no shadow
+	   support (dropped, see proposal §5/§8.1) */
+
+	struct Light : public RID_Data {
+		VS::LightType type;
+		Color color;
+		float param[VS::LIGHT_PARAM_MAX];
+		bool negative;
+		uint32_t cull_mask;
+		bool reverse_cull;
+		bool use_gi;
+		// godot-ports#26: real stencil-shadow-volume casting flag -- was
+		// previously discarded (light_set_shadow() below was a no-op).
+		// RasterizerSceneGLFF::render_scene() reads this directly off the
+		// first VS::LIGHT_DIRECTIONAL light it finds to decide whether to
+		// run the shadow-volume pass at all this frame.
+		bool shadow_enabled;
+		// godot-ports#56: additive (default) vs subtractive stencil relight
+		// -- see VisualServer::ShadowRelightMode's own comment for the
+		// full rationale. RasterizerSceneGLFF::render_scene() reads this
+		// off the same primary directional light shadow_enabled comes
+		// from, right above.
+		VS::ShadowRelightMode shadow_relight_mode;
+
+		// godot-ports#47: per-light override of the previously hardcoded
+		// MAX_DISTANCE_CASTERS/MAX_PRIORITY_CASTERS shadow-caster budget
+		// constants in RasterizerSceneGLFF (drivers/glff/rasterizer_scene_glff.cpp).
+		// Defaults match those constants''' original values exactly.
+		int shadow_max_distance_casters;
+		int shadow_max_priority_casters;
+
+		Light() {
+			type = VS::LIGHT_DIRECTIONAL;
+			color = Color(1, 1, 1);
+			for (int i = 0; i < VS::LIGHT_PARAM_MAX; i++) {
+				param[i] = 0;
+			}
+			negative = false;
+			cull_mask = 0xFFFFFFFF;
+			reverse_cull = false;
+			use_gi = false;
+			shadow_enabled = false;
+			shadow_relight_mode = VS::SHADOW_RELIGHT_MODE_ADDITIVE;
+			shadow_max_distance_casters = 3;
+			shadow_max_priority_casters = 8;
+		}
+	};
+	mutable RID_Owner<Light> light_owner;
+
+	virtual RID light_create(VS::LightType p_type) {
+		Light *l = memnew(Light);
+		l->type = p_type;
+		return light_owner.make_rid(l);
+	}
+	virtual void light_set_color(RID p_light, const Color &p_color) {
+		Light *l = light_owner.getornull(p_light);
+		ERR_FAIL_COND(!l);
+		l->color = p_color;
+	}
+	virtual void light_set_param(RID p_light, VS::LightParam p_param, float p_value) {
+		Light *l = light_owner.getornull(p_light);
+		ERR_FAIL_COND(!l);
+		ERR_FAIL_INDEX(p_param, VS::LIGHT_PARAM_MAX);
+		l->param[p_param] = p_value;
+	}
+	virtual void light_set_shadow(RID p_light, bool p_enabled) {
+		Light *l = light_owner.getornull(p_light);
+		ERR_FAIL_COND(!l);
+		l->shadow_enabled = p_enabled;
+	}
+	virtual void light_set_shadow_relight_mode(RID p_light, VS::ShadowRelightMode p_mode) {
+		Light *l = light_owner.getornull(p_light);
+		ERR_FAIL_COND(!l);
+		l->shadow_relight_mode = p_mode;
+	}
+	virtual void light_set_shadow_max_distance_casters(RID p_light, int p_max) {
+		Light *l = light_owner.getornull(p_light);
+		ERR_FAIL_COND(!l);
+		l->shadow_max_distance_casters = p_max;
+	}
+	virtual void light_set_shadow_max_priority_casters(RID p_light, int p_max) {
+		Light *l = light_owner.getornull(p_light);
+		ERR_FAIL_COND(!l);
+		l->shadow_max_priority_casters = p_max;
+	}
+	virtual void light_set_shadow_color(RID p_light, const Color &p_color) {}
+	virtual void light_set_projector(RID p_light, RID p_texture) {}
+	virtual void light_set_negative(RID p_light, bool p_enable) {
+		Light *l = light_owner.getornull(p_light);
+		ERR_FAIL_COND(!l);
+		l->negative = p_enable;
+	}
+	virtual void light_set_cull_mask(RID p_light, uint32_t p_mask) {
+		Light *l = light_owner.getornull(p_light);
+		ERR_FAIL_COND(!l);
+		l->cull_mask = p_mask;
+	}
+	virtual void light_set_reverse_cull_face_mode(RID p_light, bool p_enabled) {
+		Light *l = light_owner.getornull(p_light);
+		ERR_FAIL_COND(!l);
+		l->reverse_cull = p_enabled;
+	}
+	virtual void light_set_use_gi(RID p_light, bool p_enable) {
+		Light *l = light_owner.getornull(p_light);
+		ERR_FAIL_COND(!l);
+		l->use_gi = p_enable;
+	}
+	virtual void light_set_bake_mode(RID p_light, VS::LightBakeMode p_bake_mode) {}
+	virtual void light_omni_set_shadow_mode(RID p_light, VS::LightOmniShadowMode p_mode) {}
+	virtual void light_omni_set_shadow_detail(RID p_light, VS::LightOmniShadowDetail p_detail) {}
+	virtual void light_directional_set_shadow_mode(RID p_light, VS::LightDirectionalShadowMode p_mode) {}
+	virtual void light_directional_set_blend_splits(RID p_light, bool p_enable) {}
+	virtual bool light_directional_get_blend_splits(RID p_light) const { return false; }
+	virtual void light_directional_set_shadow_depth_range_mode(RID p_light, VS::LightDirectionalShadowDepthRangeMode p_range_mode) {}
+	virtual VS::LightDirectionalShadowDepthRangeMode light_directional_get_shadow_depth_range_mode(RID p_light) const { return VS::LIGHT_DIRECTIONAL_SHADOW_DEPTH_RANGE_STABLE; }
+	virtual VS::LightDirectionalShadowMode light_directional_get_shadow_mode(RID p_light) { return VS::LIGHT_DIRECTIONAL_SHADOW_ORTHOGONAL; }
+	virtual VS::LightOmniShadowMode light_omni_get_shadow_mode(RID p_light) { return VS::LIGHT_OMNI_SHADOW_DUAL_PARABOLOID; }
+	virtual bool light_has_shadow(RID p_light) const { return false; }
+	virtual VS::LightType light_get_type(RID p_light) const {
+		Light *l = light_owner.getornull(p_light);
+		ERR_FAIL_COND_V(!l, VS::LIGHT_DIRECTIONAL);
+		return l->type;
+	}
+	virtual AABB light_get_aabb(RID p_light) const { return AABB(); }
+	virtual float light_get_param(RID p_light, VS::LightParam p_param) {
+		Light *l = light_owner.getornull(p_light);
+		ERR_FAIL_COND_V(!l, 0);
+		ERR_FAIL_INDEX_V(p_param, VS::LIGHT_PARAM_MAX, 0);
+		return l->param[p_param];
+	}
+	virtual Color light_get_color(RID p_light) {
+		Light *l = light_owner.getornull(p_light);
+		ERR_FAIL_COND_V(!l, Color());
+		return l->color;
+	}
+	virtual bool light_get_use_gi(RID p_light) {
+		Light *l = light_owner.getornull(p_light);
+		ERR_FAIL_COND_V(!l, false);
+		return l->use_gi;
+	}
+	virtual VS::LightBakeMode light_get_bake_mode(RID p_light) { return VS::LIGHT_BAKE_DISABLED; }
+	virtual uint64_t light_get_version(RID p_light) const { return 0; }
+
+	/* REFLECTION PROBE (stub -- dropped, see proposal §8.1) */
+
+	struct ReflectionProbe : public RID_Data {};
+	mutable RID_Owner<ReflectionProbe> reflection_probe_owner;
+
+	virtual RID reflection_probe_create() { return reflection_probe_owner.make_rid(memnew(ReflectionProbe)); }
+	virtual void reflection_probe_set_update_mode(RID p_probe, VS::ReflectionProbeUpdateMode p_mode) {}
+	virtual void reflection_probe_set_resolution(RID p_probe, int p_resolution) {}
+	virtual void reflection_probe_set_intensity(RID p_probe, float p_intensity) {}
+	virtual void reflection_probe_set_interior_ambient(RID p_probe, const Color &p_ambient) {}
+	virtual void reflection_probe_set_interior_ambient_energy(RID p_probe, float p_energy) {}
+	virtual void reflection_probe_set_interior_ambient_probe_contribution(RID p_probe, float p_contrib) {}
+	virtual void reflection_probe_set_max_distance(RID p_probe, float p_distance) {}
+	virtual void reflection_probe_set_extents(RID p_probe, const Vector3 &p_extents) {}
+	virtual void reflection_probe_set_origin_offset(RID p_probe, const Vector3 &p_offset) {}
+	virtual void reflection_probe_set_as_interior(RID p_probe, bool p_enable) {}
+	virtual void reflection_probe_set_enable_box_projection(RID p_probe, bool p_enable) {}
+	virtual void reflection_probe_set_enable_shadows(RID p_probe, bool p_enable) {}
+	virtual void reflection_probe_set_cull_mask(RID p_probe, uint32_t p_layers) {}
+	virtual AABB reflection_probe_get_aabb(RID p_probe) const { return AABB(); }
+	virtual VS::ReflectionProbeUpdateMode reflection_probe_get_update_mode(RID p_probe) const { return VS::REFLECTION_PROBE_UPDATE_ONCE; }
+	virtual uint32_t reflection_probe_get_cull_mask(RID p_probe) const { return 0; }
+	virtual Vector3 reflection_probe_get_extents(RID p_probe) const { return Vector3(); }
+	virtual Vector3 reflection_probe_get_origin_offset(RID p_probe) const { return Vector3(); }
+	virtual float reflection_probe_get_origin_max_distance(RID p_probe) const { return 0; }
+	virtual bool reflection_probe_renders_shadows(RID p_probe) const { return false; }
+
+	virtual void instance_add_skeleton(RID p_skeleton, RasterizerScene::InstanceBase *p_instance) {}
+	virtual void instance_remove_skeleton(RID p_skeleton, RasterizerScene::InstanceBase *p_instance) {}
+	virtual void instance_add_dependency(RID p_base, RasterizerScene::InstanceBase *p_instance) {}
+	virtual void instance_remove_dependency(RID p_base, RasterizerScene::InstanceBase *p_instance) {}
+
+	/* GI PROBE (stub -- dropped, see proposal §8.1) */
+
+	struct GIProbe : public RID_Data {};
+	mutable RID_Owner<GIProbe> gi_probe_owner;
+
+	virtual RID gi_probe_create() { return gi_probe_owner.make_rid(memnew(GIProbe)); }
+	virtual void gi_probe_set_bounds(RID p_probe, const AABB &p_bounds) {}
+	virtual AABB gi_probe_get_bounds(RID p_probe) const { return AABB(); }
+	virtual void gi_probe_set_cell_size(RID p_probe, float p_range) {}
+	virtual float gi_probe_get_cell_size(RID p_probe) const { return 0; }
+	virtual void gi_probe_set_to_cell_xform(RID p_probe, const Transform &p_xform) {}
+	virtual Transform gi_probe_get_to_cell_xform(RID p_probe) const { return Transform(); }
+	virtual void gi_probe_set_dynamic_data(RID p_probe, const PoolVector<int> &p_data) {}
+	virtual PoolVector<int> gi_probe_get_dynamic_data(RID p_probe) const { return PoolVector<int>(); }
+	virtual void gi_probe_set_dynamic_range(RID p_probe, int p_range) {}
+	virtual int gi_probe_get_dynamic_range(RID p_probe) const { return 0; }
+	virtual void gi_probe_set_energy(RID p_probe, float p_range) {}
+	virtual float gi_probe_get_energy(RID p_probe) const { return 0; }
+	virtual void gi_probe_set_bias(RID p_probe, float p_range) {}
+	virtual float gi_probe_get_bias(RID p_probe) const { return 0; }
+	virtual void gi_probe_set_normal_bias(RID p_probe, float p_range) {}
+	virtual float gi_probe_get_normal_bias(RID p_probe) const { return 0; }
+	virtual void gi_probe_set_propagation(RID p_probe, float p_range) {}
+	virtual float gi_probe_get_propagation(RID p_probe) const { return 0; }
+	virtual void gi_probe_set_interior(RID p_probe, bool p_enable) {}
+	virtual bool gi_probe_is_interior(RID p_probe) const { return false; }
+	virtual void gi_probe_set_compress(RID p_probe, bool p_enable) {}
+	virtual bool gi_probe_is_compressed(RID p_probe) const { return false; }
+	virtual uint32_t gi_probe_get_version(RID p_probe) { return 0; }
+	virtual RID gi_probe_dynamic_data_create(int p_width, int p_height, int p_depth, GIProbeCompression p_compression) { return RID(); }
+	virtual void gi_probe_dynamic_data_update(RID p_gi_probe_data, int p_depth_slice, int p_slice_count, int p_mipmap, const void *p_data) {}
+
+	/* LIGHTMAP CAPTURE. Real storage now (godot-ports#34) -- dynamic-object
+	   indirect lighting itself (per-pixel SH-style reconstruction) still
+	   has no FF equivalent, but the underlying data is just 12 real
+	   captured colors the engine already bakes for us (see
+	   servers/visual/visual_server_scene.cpp's
+	   _update_instance_lightmap_captures / _light_capture_voxel_cone_trace,
+	   both real, backend-independent engine code that CALLS these storage
+	   accessors directly -- lightmap_capture_get_octree_ptr() returning
+	   nullptr here, as it did before #34, is a real null-deref waiting to
+	   happen the moment any BakedLightmapData/GeometryInstance pairing
+	   occurs, not merely an inert stub). RasterizerSceneGLFF's render_scene()
+	   is what actually turns the resulting 12-color instance-side average
+	   into a real GL_LIGHT_MODEL_AMBIENT override -- this struct only
+	   needs to store what real engine code reads back through the
+	   accessors below, static surface lightmapping (kept, a RasterizerScene
+	   concern, not this) aside. */
+
+	struct LightmapCapture : public RID_Data {
+		AABB bounds;
+		PoolVector<uint8_t> octree_data;
+		PoolVector<LightmapCaptureOctree> octree_typed;
+		Transform cell_space_transform;
+		int cell_subdiv;
+		float energy;
+		bool interior;
+
+		LightmapCapture() {
+			cell_subdiv = 1;
+			energy = 1.0;
+			interior = false;
+		}
+	};
+	mutable RID_Owner<LightmapCapture> lightmap_capture_data_owner;
+
+	virtual RID lightmap_capture_create() { return lightmap_capture_data_owner.make_rid(memnew(LightmapCapture)); }
+	virtual void lightmap_capture_set_bounds(RID p_capture, const AABB &p_bounds) {
+		LightmapCapture *lc = lightmap_capture_data_owner.getornull(p_capture);
+		ERR_FAIL_COND(!lc);
+		lc->bounds = p_bounds;
+	}
+	virtual AABB lightmap_capture_get_bounds(RID p_capture) const {
+		LightmapCapture *lc = lightmap_capture_data_owner.getornull(p_capture);
+		ERR_FAIL_COND_V(!lc, AABB());
+		return lc->bounds;
+	}
+	virtual void lightmap_capture_set_octree(RID p_capture, const PoolVector<uint8_t> &p_octree) {
+		LightmapCapture *lc = lightmap_capture_data_owner.getornull(p_capture);
+		ERR_FAIL_COND(!lc);
+		lc->octree_data = p_octree;
+		// Real engine code (_update_instance_lightmap_captures) reads
+		// lightmap_capture_get_octree_ptr() as a typed
+		// PoolVector<LightmapCaptureOctree>*, not the raw bytes -- convert
+		// once here (not per-frame) via a plain memcpy reinterpretation,
+		// exactly how BakedLightmapData's own save/load round-trip already
+		// treats this same buffer (a flat array of the POD
+		// LightmapCaptureOctree struct, no versioning/endian-swizzle layer
+		// of its own).
+		int count = p_octree.size() / sizeof(LightmapCaptureOctree);
+		lc->octree_typed.resize(count);
+		if (count > 0) {
+			PoolVector<uint8_t>::Read r = p_octree.read();
+			PoolVector<LightmapCaptureOctree>::Write w = lc->octree_typed.write();
+			memcpy(w.ptr(), r.ptr(), count * sizeof(LightmapCaptureOctree));
+		}
+	}
+	virtual PoolVector<uint8_t> lightmap_capture_get_octree(RID p_capture) const {
+		LightmapCapture *lc = lightmap_capture_data_owner.getornull(p_capture);
+		ERR_FAIL_COND_V(!lc, PoolVector<uint8_t>());
+		return lc->octree_data;
+	}
+	virtual void lightmap_capture_set_octree_cell_transform(RID p_capture, const Transform &p_xform) {
+		LightmapCapture *lc = lightmap_capture_data_owner.getornull(p_capture);
+		ERR_FAIL_COND(!lc);
+		lc->cell_space_transform = p_xform;
+	}
+	virtual Transform lightmap_capture_get_octree_cell_transform(RID p_capture) const {
+		LightmapCapture *lc = lightmap_capture_data_owner.getornull(p_capture);
+		ERR_FAIL_COND_V(!lc, Transform());
+		return lc->cell_space_transform;
+	}
+	virtual void lightmap_capture_set_octree_cell_subdiv(RID p_capture, int p_subdiv) {
+		LightmapCapture *lc = lightmap_capture_data_owner.getornull(p_capture);
+		ERR_FAIL_COND(!lc);
+		lc->cell_subdiv = p_subdiv;
+	}
+	virtual int lightmap_capture_get_octree_cell_subdiv(RID p_capture) const {
+		LightmapCapture *lc = lightmap_capture_data_owner.getornull(p_capture);
+		ERR_FAIL_COND_V(!lc, 0);
+		return lc->cell_subdiv;
+	}
+	virtual void lightmap_capture_set_energy(RID p_capture, float p_energy) {
+		LightmapCapture *lc = lightmap_capture_data_owner.getornull(p_capture);
+		ERR_FAIL_COND(!lc);
+		lc->energy = p_energy;
+	}
+	virtual float lightmap_capture_get_energy(RID p_capture) const {
+		LightmapCapture *lc = lightmap_capture_data_owner.getornull(p_capture);
+		ERR_FAIL_COND_V(!lc, 0);
+		return lc->energy;
+	}
+	virtual void lightmap_capture_set_interior(RID p_capture, bool p_interior) {
+		LightmapCapture *lc = lightmap_capture_data_owner.getornull(p_capture);
+		ERR_FAIL_COND(!lc);
+		lc->interior = p_interior;
+	}
+	virtual bool lightmap_capture_is_interior(RID p_capture) const {
+		LightmapCapture *lc = lightmap_capture_data_owner.getornull(p_capture);
+		ERR_FAIL_COND_V(!lc, false);
+		return lc->interior;
+	}
+	virtual const PoolVector<LightmapCaptureOctree> *lightmap_capture_get_octree_ptr(RID p_capture) const {
+		LightmapCapture *lc = lightmap_capture_data_owner.getornull(p_capture);
+		ERR_FAIL_COND_V(!lc, nullptr);
+		return &lc->octree_typed;
+	}
+
+	/* PARTICLES (stub -- GPUParticles has no fixed-function path; this is
+	   a content-authoring constraint (use CPUParticles instead), not
+	   something this backend can bypass, see proposal §8.1) */
+
+	struct Particles : public RID_Data {};
+	mutable RID_Owner<Particles> particles_owner;
+
+	virtual RID particles_create() { return particles_owner.make_rid(memnew(Particles)); }
+	virtual void particles_set_emitting(RID p_particles, bool p_emitting) {}
+	virtual bool particles_get_emitting(RID p_particles) { return false; }
+	virtual void particles_set_amount(RID p_particles, int p_amount) {}
+	virtual void particles_set_lifetime(RID p_particles, float p_lifetime) {}
+	virtual void particles_set_one_shot(RID p_particles, bool p_one_shot) {}
+	virtual void particles_set_pre_process_time(RID p_particles, float p_time) {}
+	virtual void particles_set_explosiveness_ratio(RID p_particles, float p_ratio) {}
+	virtual void particles_set_randomness_ratio(RID p_particles, float p_ratio) {}
+	virtual void particles_set_custom_aabb(RID p_particles, const AABB &p_aabb) {}
+	virtual void particles_set_speed_scale(RID p_particles, float p_scale) {}
+	virtual void particles_set_use_local_coordinates(RID p_particles, bool p_enable) {}
+	virtual void particles_set_process_material(RID p_particles, RID p_material) {}
+	virtual void particles_set_fixed_fps(RID p_particles, int p_fps) {}
+	virtual void particles_set_fractional_delta(RID p_particles, bool p_enable) {}
+	virtual void particles_restart(RID p_particles) {}
+	virtual bool particles_is_inactive(RID p_particles) const { return true; }
+	virtual void particles_set_draw_order(RID p_particles, VS::ParticlesDrawOrder p_order) {}
+	virtual void particles_set_draw_passes(RID p_particles, int p_count) {}
+	virtual void particles_set_draw_pass_mesh(RID p_particles, int p_pass, RID p_mesh) {}
+	virtual void particles_request_process(RID p_particles) {}
+	virtual AABB particles_get_current_aabb(RID p_particles) { return AABB(); }
+	virtual AABB particles_get_aabb(RID p_particles) const { return AABB(); }
+	virtual void particles_set_emission_transform(RID p_particles, const Transform &p_transform) {}
+	virtual int particles_get_draw_passes(RID p_particles) const { return 0; }
+	virtual RID particles_get_draw_pass_mesh(RID p_particles, int p_pass) const { return RID(); }
+
+	/* RENDER TARGET. GLFF has no FBO (see proposal §2), so there is no
+	   real off-screen surface to render into -- the main viewport is
+	   forced render-direct-to-screen (§4.3/§4.4a) and draws straight to
+	   the window backbuffer, never touching any of this. But a
+	   SubViewport used purely *as a texture* (ViewportContainer, camera
+	   previews, minimaps, and the editor's own 3D panel -- confirmed via
+	   SpatialEditorViewport wrapping a real Viewport in a
+	   ViewportContainer) still needs SOMETHING real behind
+	   render_target_get_texture(), or every consumer draws an untextured
+	   (blank/white) quad -- this was the actual cause of godot-ports#28's
+	   blank editor 3D viewport.
+	   Fix: every "render target" here IS a real Texture (reusing
+	   texture_create()/texture_allocate()'s existing GL_RGBA8 storage
+	   allocation, not new code); RasterizerGLFF::set_current_render_target()
+	   captures whatever was just drawn into the shared window backbuffer's
+	   (0,0)-origin region via glCopyTexSubImage2D into that texture right
+	   before the NEXT render target (or the final on-screen pass)
+	   overwrites the same physical pixels -- see render_target_copy_to_texture()
+	   below and the call site in rasterizer_glff.cpp. This works because
+	   every render target already draws at glViewport(0,0,width,height)
+	   (unchanged behavior), so capturing "whatever's currently at the
+	   window's origin, sized to this target" is always exactly this
+	   target's own just-rendered content, never another target's. */
+
+	struct RenderTarget : public RID_Data {
+		int width, height;
+		RID texture;
+	};
+	mutable RID_Owner<RenderTarget> render_target_owner;
+
+	virtual RID render_target_create() {
+		RenderTarget *rt = memnew(RenderTarget);
+		rt->width = rt->height = 0;
+		rt->texture = texture_create();
+		Texture *tex = texture_owner.getornull(rt->texture);
+		if (tex) {
+			tex->active = true;
+			tex->is_render_target = true;
+		}
+		return render_target_owner.make_rid(rt);
+	}
+	virtual void render_target_set_position(RID p_render_target, int p_x, int p_y) {}
+	virtual void render_target_set_size(RID p_render_target, int p_width, int p_height) {
+		RenderTarget *rt = render_target_owner.getornull(p_render_target);
+		ERR_FAIL_COND(!rt);
+		if (rt->width == p_width && rt->height == p_height) {
+			return;
+		}
+		rt->width = p_width;
+		rt->height = p_height;
+		if (p_width > 0 && p_height > 0) {
+			int pot_w = 1;
+			while (pot_w < p_width) {
+				pot_w <<= 1;
+			}
+			int pot_h = 1;
+			while (pot_h < p_height) {
+				pot_h <<= 1;
+			}
+			texture_allocate(rt->texture, pot_w, pot_h, 0, Image::FORMAT_RGBA8, VS::TEXTURE_TYPE_2D, VS::TEXTURE_FLAG_FILTER);
+			Texture *tex = texture_owner.getornull(rt->texture);
+			if (tex) {
+				tex->width = p_width;
+				tex->height = p_height;
+				tex->gl_alloc_width = pot_w;
+				tex->gl_alloc_height = pot_h;
+			}
+		}
+	}
+	// Called by RasterizerGLFF::set_current_render_target() right before
+	// this target's shared backbuffer region gets overwritten by whatever
+	// renders next -- see the RenderTarget comment above for why this is
+	// the only correct place to do this capture under strict-GL-1.2's
+	// no-FBO floor.
+	void render_target_copy_to_texture(RID p_render_target) {
+		RenderTarget *rt = render_target_owner.getornull(p_render_target);
+		if (!rt || rt->width <= 0 || rt->height <= 0) {
+			return;
+		}
+		Texture *tex = texture_owner.getornull(rt->texture);
+		if (!tex) {
+			return;
+		}
+		// Drain any backlogged, unrelated GL errors first -- glGetError()
+		// only ever returns the OLDEST unretrieved error, so without this
+		// an error from some earlier, unrelated engine GL call would be
+		// misattributed to this copy (a real gotcha already hit once
+		// earlier this project, see feedback_opengl_graphics_debugging).
+		while (glGetError() != GL_NO_ERROR) {
+		}
+		glBindTexture(GL_TEXTURE_2D, tex->tex_id);
+		// Only the real (logical, possibly non-POT) width/height is ever
+		// populated -- see the gl_alloc_width/height comment on Texture
+		// above for why the underlying storage may be larger.
+		glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, rt->width, rt->height);
+	}
+	virtual RID render_target_get_texture(RID p_render_target) const {
+		RenderTarget *rt = render_target_owner.getornull(p_render_target);
+		ERR_FAIL_COND_V(!rt, RID());
+		return rt->texture;
+	}
+	virtual uint32_t render_target_get_depth_texture_id(RID p_render_target) const { return 0; }
+	virtual void render_target_set_external_texture(RID p_render_target, unsigned int p_texture_id, unsigned int p_depth_id) {}
+	virtual void render_target_set_flag(RID p_render_target, RenderTargetFlags p_flag, bool p_value) {}
+	virtual bool render_target_was_used(RID p_render_target) { return false; }
+	virtual void render_target_clear_used(RID p_render_target) {}
+	virtual void render_target_set_msaa(RID p_render_target, VS::ViewportMSAA p_msaa) {}
+	virtual void render_target_set_use_fxaa(RID p_render_target, bool p_fxaa) {}
+	virtual void render_target_set_use_debanding(RID p_render_target, bool p_debanding) {}
+	virtual void render_target_set_sharpen_intensity(RID p_render_target, float p_intensity) {}
+
+	/* CANVAS SHADOW / OCCLUDER (stub -- 2D dynamic light shadows dropped,
+	   see proposal §5.1) */
+
+	struct CanvasLightShadow : public RID_Data {};
+	mutable RID_Owner<CanvasLightShadow> canvas_light_shadow_owner;
+	virtual RID canvas_light_shadow_buffer_create(int p_width) { return canvas_light_shadow_owner.make_rid(memnew(CanvasLightShadow)); }
+
+	struct CanvasOccluder : public RID_Data {};
+	mutable RID_Owner<CanvasOccluder> canvas_occluder_owner;
+	virtual RID canvas_light_occluder_create() { return canvas_occluder_owner.make_rid(memnew(CanvasOccluder)); }
+	virtual void canvas_light_occluder_set_polylines(RID p_occluder, const PoolVector<Vector2> &p_lines) {}
+
+	/* GENERIC */
+
+	virtual VS::InstanceType get_base_type(RID p_rid) const;
+	virtual bool free(RID p_rid);
+
+	// godot-ports#22: this backend has zero GPU skinning capability at
+	// all (no vertex shaders, period -- not a conditionally-constrained
+	// case like GLES2's config.use_skeleton_software, which only needs
+	// this on hardware with too few vertex uniform slots for bone
+	// matrices). Flagging "skinning_fallback" here is the entire fix --
+	// MeshInstance::_is_global_software_skinning_enabled()
+	// (scene/3d/mesh_instance.cpp) checks exactly this via
+	// VSG::storage->has_os_feature("skinning_fallback") and, once true,
+	// its whole SoftwareSkinning mechanism re-skins vertices on the CPU
+	// into a plain, ordinary ArrayMesh (bone/weight arrays stripped, no
+	// skeleton ever attached to the VisualServer instance --
+	// scene/3d/mesh_instance.cpp:358's render_mesh swap) that this
+	// backend's existing mesh_add_surface()/render_scene() path already
+	// renders correctly with zero further GLFF-side code -- confirmed by
+	// reading the mechanism, not guessed.
+	virtual bool has_os_feature(const String &p_feature) const {
+		if (p_feature == "skinning_fallback") {
+			return true;
+		}
+		return false;
+	}
+	virtual void update_dirty_resources() {}
+	virtual void set_debug_generate_wireframes(bool p_generate) {}
+	virtual void render_info_begin_capture() {}
+	virtual void render_info_end_capture() {}
+	virtual int get_captured_render_info(VS::RenderInfo p_info) { return 0; }
+	virtual uint64_t get_render_info(VS::RenderInfo p_info) { return 0; }
+	virtual String get_video_adapter_name() const;
+	virtual String get_video_adapter_vendor() const;
+
+	void initialize();
+	void finalize();
+
+	RasterizerStorageGLFF();
+	~RasterizerStorageGLFF();
+};
+
+#endif // RASTERIZER_STORAGE_GLFF_H
