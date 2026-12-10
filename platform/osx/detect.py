@@ -207,6 +207,9 @@ def configure(env):
     if legacy:
         # Clang enables this by default for Objective-C; old GCC doesn't.
         env.Append(CCFLAGS=["-fobjc-exceptions"])
+        # No usable thread_local/__thread on pre-10.7 Darwin toolchains;
+        # core/os/thread.cpp and Bullet fall back to uncached/pthread keys.
+        env.Append(CPPDEFINES=["THREAD_LOCAL_UNSUPPORTED"])
 
     if env["linkflags"]:
         env.Append(LINKFLAGS=env.Split(env["linkflags"]))

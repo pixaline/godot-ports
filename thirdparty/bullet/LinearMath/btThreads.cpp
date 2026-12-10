@@ -286,16 +286,46 @@ static ThreadId_t getDebugThreadId()
 
 #endif  // #if BT_DETECT_BAD_THREAD_INDEX
 
+#if defined(THREAD_LOCAL_UNSUPPORTED) && !defined(_WIN32)
+// -- GODOT start --
+// Toolchains without thread_local/__thread (old Darwin targets): keep the
+// per-thread index in a pthread key. It is stored as index + 1 so that NULL
+// (never set for this thread) means "unassigned".
+#include <pthread.h>
+#include <stdint.h>
+static pthread_key_t sThreadIndexKey;
+static pthread_once_t sThreadIndexKeyOnce = PTHREAD_ONCE_INIT;
+static void btCreateThreadIndexKey()
+{
+	pthread_key_create(&sThreadIndexKey, NULL);
+}
+// -- GODOT end --
+#endif
+
 // return a unique index per thread, main thread is 0, worker threads are in [1, BT_MAX_THREAD_COUNT)
 unsigned int btGetCurrentThreadIndex()
 {
+#if defined(THREAD_LOCAL_UNSUPPORTED) && !defined(_WIN32)
+	// -- GODOT start --
+	pthread_once(&sThreadIndexKeyOnce, btCreateThreadIndexKey);
+	uintptr_t sStoredIndex = (uintptr_t)pthread_getspecific(sThreadIndexKey);
+	if (sStoredIndex == 0)
+	{
+		sStoredIndex = (uintptr_t)gThreadCounter.getNext() + 1;
+		btAssert(sStoredIndex - 1 < BT_MAX_THREAD_COUNT);
+		pthread_setspecific(sThreadIndexKey, (void *)sStoredIndex);
+	}
+	unsigned int sThreadIndex = (unsigned int)(sStoredIndex - 1);
+	// -- GODOT end --
+#else
 	const unsigned int kNullIndex = ~0U;
-	unsigned int sThreadIndex = kNullIndex;
+	THREAD_LOCAL_STATIC unsigned int sThreadIndex = kNullIndex;
 	if (sThreadIndex == kNullIndex)
 	{
 		sThreadIndex = gThreadCounter.getNext();
 		btAssert(sThreadIndex < BT_MAX_THREAD_COUNT);
 	}
+#endif
 #if BT_DETECT_BAD_THREAD_INDEX
 	if (gBtTaskScheduler && sThreadIndex > 0)
 	{

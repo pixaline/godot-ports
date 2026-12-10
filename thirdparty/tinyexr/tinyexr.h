@@ -1060,10 +1060,22 @@ static const char *ReadString(std::string *s, const char *ptr, size_t len) {
   return q + 1;  // skip '\0'
 }
 
+// -- GODOT start --
+// strnlen() is only available from macOS 10.7; keep the bounded scan
+// (the input is untrusted file data) on older targets too.
+static size_t tinyexr_strnlen(const char *s, size_t maxlen) {
+  size_t i = 0;
+  while (i < maxlen && s[i] != '\0') {
+    i++;
+  }
+  return i;
+}
+// -- GODOT end --
+
 static bool ReadAttribute(std::string *name, std::string *type,
                           std::vector<unsigned char> *data, size_t *marker_size,
                           const char *marker, size_t size) {
-  size_t name_len = strlen(marker);
+  size_t name_len = tinyexr_strnlen(marker, size);
   if (name_len == size) {
     // String does not have a terminating character.
     return false;
@@ -1073,7 +1085,7 @@ static bool ReadAttribute(std::string *name, std::string *type,
   marker += name_len + 1;
   size -= name_len + 1;
 
-  size_t type_len = strlen(marker);
+  size_t type_len = tinyexr_strnlen(marker, size);
   if (type_len == size) {
     return false;
   }
