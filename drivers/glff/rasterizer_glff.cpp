@@ -128,6 +128,7 @@ void RasterizerGLFF::set_current_render_target(RID p_render_target) {
 		storage->render_target_copy_to_texture(current_render_target);
 	}
 	current_render_target = p_render_target;
+	storage->current_render_target = p_render_target;
 
 	if (p_render_target.is_valid()) {
 		RasterizerStorageGLFF::RenderTarget *rt = storage->render_target_owner.getornull(p_render_target);
@@ -141,8 +142,10 @@ void RasterizerGLFF::set_current_render_target(RID p_render_target) {
 }
 
 void RasterizerGLFF::restore_render_target(bool p_3d_was_drawn) {
-	Size2 window_size = OS::get_singleton()->get_window_size();
-	glViewport(0, 0, window_size.width, window_size.height);
+	// Called mid-viewport (after canvas light shadow updates); must restore
+	// the CURRENT target's viewport, not the whole window.
+	Size2 target_size = storage->get_current_target_size();
+	glViewport(0, 0, target_size.width, target_size.height);
 }
 
 void RasterizerGLFF::clear_render_target(const Color &p_color) {

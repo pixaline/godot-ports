@@ -9,10 +9,12 @@ void RasterizerCanvasGLFF::canvas_begin() {
 	// a 16x16 icon at (625,5)), so it was being clipped away entirely, not
 	// just misplaced. This maps window pixel space to NDC directly, with Y
 	// flipped since screen space grows downward and GL NDC grows upward.
-	Size2 window_size = OS::get_singleton()->get_window_size();
+	// Current render target's size, not the window's -- see
+	// RasterizerStorageGLFF::get_current_target_size().
+	Size2 target_size = storage->get_current_target_size();
 	glMatrixMode(GL_PROJECTION);
 	glLoadIdentity();
-	glOrtho(0, window_size.width, window_size.height, 0, -1, 1);
+	glOrtho(0, target_size.width, target_size.height, 0, -1, 1);
 	glMatrixMode(GL_MODELVIEW);
 	glLoadIdentity();
 
@@ -199,8 +201,8 @@ void RasterizerCanvasGLFF::canvas_render_items_implementation(Item *p_item_list,
 				current_clip = ci->final_clip_owner;
 
 				if (current_clip) {
-					Size2 window_size = OS::get_singleton()->get_window_size();
-					int y = window_size.height - (current_clip->final_clip_rect.position.y + current_clip->final_clip_rect.size.y);
+					Size2 target_size = storage->get_current_target_size();
+					int y = target_size.height - (current_clip->final_clip_rect.position.y + current_clip->final_clip_rect.size.y);
 					gl_enable_scissor(current_clip->final_clip_rect.position.x, y, current_clip->final_clip_rect.size.width, current_clip->final_clip_rect.size.height);
 				} else {
 					gl_disable_scissor();
@@ -319,8 +321,8 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 					if (want_active != clip_active) {
 						clip_active = want_active;
 						if (clip_active && p_current_clip) {
-							Size2 window_size = OS::get_singleton()->get_window_size();
-							int y = window_size.height - (p_current_clip->final_clip_rect.position.y + p_current_clip->final_clip_rect.size.y);
+							Size2 target_size = storage->get_current_target_size();
+							int y = target_size.height - (p_current_clip->final_clip_rect.position.y + p_current_clip->final_clip_rect.size.y);
 							gl_enable_scissor(p_current_clip->final_clip_rect.position.x, y, p_current_clip->final_clip_rect.size.width, p_current_clip->final_clip_rect.size.height);
 						} else {
 							gl_disable_scissor();

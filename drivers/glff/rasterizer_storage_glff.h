@@ -1,6 +1,7 @@
 #ifndef RASTERIZER_STORAGE_GLFF_H
 #define RASTERIZER_STORAGE_GLFF_H
 
+#include "core/os/os.h"
 #include "core/rid.h"
 #include "servers/visual/rasterizer.h"
 
@@ -1618,8 +1619,29 @@ public:
 	struct RenderTarget : public RID_Data {
 		int width, height;
 		RID texture;
+		// The root viewport renders straight to the window; nothing samples
+		// its texture, so skip capturing it.
+		bool direct_to_screen;
+		RenderTarget() {
+			width = height = 0;
+			direct_to_screen = false;
+		}
 	};
 	mutable RID_Owner<RenderTarget> render_target_owner;
+
+	// Set by RasterizerGLFF::set_current_render_target(). Everything that
+	// maps 2D/viewport coordinates to the window (canvas projection,
+	// scissor, restore_render_target) must use this target's size, not
+	// the window's: a Viewport renders into the window's (0,0) corner at
+	// its own size.
+	RID current_render_target;
+	Size2 get_current_target_size() const {
+		RenderTarget *rt = render_target_owner.getornull(current_render_target);
+		if (rt && rt->width > 0 && rt->height > 0) {
+			return Size2(rt->width, rt->height);
+		}
+		return OS::get_singleton()->get_window_size();
+	}
 
 	virtual RID render_target_create() {
 		RenderTarget *rt = memnew(RenderTarget);
@@ -1667,7 +1689,7 @@ public:
 	// no-FBO floor.
 	void render_target_copy_to_texture(RID p_render_target) {
 		RenderTarget *rt = render_target_owner.getornull(p_render_target);
-		if (!rt || rt->width <= 0 || rt->height <= 0) {
+		if (!rt || rt->width <= 0 || rt->height <= 0 || rt->direct_to_screen) {
 			return;
 		}
 		Texture *tex = texture_owner.getornull(rt->texture);
@@ -1694,7 +1716,13 @@ public:
 	}
 	virtual uint32_t render_target_get_depth_texture_id(RID p_render_target) const { return 0; }
 	virtual void render_target_set_external_texture(RID p_render_target, unsigned int p_texture_id, unsigned int p_depth_id) {}
-	virtual void render_target_set_flag(RID p_render_target, RenderTargetFlags p_flag, bool p_value) {}
+	virtual void render_target_set_flag(RID p_render_target, RenderTargetFlags p_flag, bool p_value) {
+		RenderTarget *rt = render_target_owner.getornull(p_render_target);
+		ERR_FAIL_COND(!rt);
+		if (p_flag == RENDER_TARGET_DIRECT_TO_SCREEN) {
+			rt->direct_to_screen = p_value;
+		}
+	}
 	virtual bool render_target_was_used(RID p_render_target) { return false; }
 	virtual void render_target_clear_used(RID p_render_target) {}
 	virtual void render_target_set_msaa(RID p_render_target, VS::ViewportMSAA p_msaa) {}
