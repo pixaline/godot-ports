@@ -416,8 +416,36 @@ static int _next_pot(int p_value) {
 	return p;
 }
 
-void RasterizerSceneGLFF::_draw_glow(float p_intensity) {
-	if (!has_generate_mipmap) {
+// How strongly the blurred frame is blended back. GLES2's first glow pass
+// weights each pixel by max(smoothstep(hdr_threshold, hdr_threshold +
+// hdr_scale, luminance), bloom), then the result is scaled by strength per
+// level and by intensity, summed over the enabled levels. GLFF renders LDR,
+// so luminance never exceeds 1.0; without per-pixel math the weight at
+// luminance 1.0 is used for the whole frame. That's exact for bloom, and an
+// overestimate for darker pixels when hdr_threshold is below 1. With the
+// default threshold (1.0) and bloom 0 the result is 0, the same as GLES2,
+// which is also LDR.
+float RasterizerSceneGLFF::_get_glow_amount(const Environment *p_env) {
+	int levels = 0;
+	for (int i = 0; i < 7; i++) {
+		if (p_env->glow_level_flags & (1 << i)) {
+			levels++;
+		}
+	}
+	if (levels == 0) {
+		return 0.0f;
+	}
+
+	float scale = MAX(p_env->glow_hdr_scale, 0.0001f);
+	float x = CLAMP((1.0f - p_env->glow_hdr_threshold) / scale, 0.0f, 1.0f);
+	float hdr_weight = x * x * (3.0f - 2.0f * x); // smoothstep
+	float feedback = MAX(hdr_weight, p_env->glow_bloom);
+
+	return feedback * p_env->glow_strength * p_env->glow_intensity * levels;
+}
+
+void RasterizerSceneGLFF::_draw_glow(float p_amount, VS::EnvironmentGlowBlendMode p_blend_mode) {
+	if (!has_generate_mipmap || p_amount <= 0.001f) {
 		return;
 	}
 
@@ -502,12 +530,36 @@ void RasterizerSceneGLFF::_draw_glow(float p_intensity) {
 
 	glEnable(GL_TEXTURE_2D);
 	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-	float intensity = CLAMP(p_intensity, 0.0f, 4.0f);
-	glColor4f(intensity, intensity, intensity, 1.0f);
 
+	// Blend-mode approximations (dst = scene, src = glow):
+	//   additive:  dst + src                 (GL_ONE, GL_ONE)
+	//   screen:    dst + src * (1 - dst)     (exact)
+	//   softlight: dst + 0.5 * src * dst     (brightens mids, not blacks,
+	//              roughly like Godot's softlight for small glow values)
+	//   replace:   src
+	float amount = CLAMP(p_amount, 0.0f, 4.0f);
 	glEnable(GL_BLEND);
 	glBlendEquation(GL_FUNC_ADD);
-	glBlendFunc(GL_ONE, GL_ONE);
+	switch (p_blend_mode) {
+		case VS::GLOW_BLEND_MODE_SCREEN: {
+			glBlendFunc(GL_ONE_MINUS_DST_COLOR, GL_ONE);
+		} break;
+		case VS::GLOW_BLEND_MODE_SOFTLIGHT: {
+			glBlendFunc(GL_DST_COLOR, GL_ONE);
+			amount *= 0.5f;
+		} break;
+		case VS::GLOW_BLEND_MODE_REPLACE: {
+			glBlendFunc(GL_ONE, GL_ZERO);
+			amount = MIN(amount, 1.0f);
+		} break;
+		default: {
+			glBlendFunc(GL_ONE, GL_ONE);
+		} break;
+	}
+	// Vertex colours clamp to 1.0, so amounts above 1 take extra passes.
+	int passes = MAX(1, (int)Math::ceil(amount));
+	float per_pass = amount / passes;
+	glColor4f(per_pass, per_pass, per_pass, 1.0f);
 	// The capture is RGB (alpha reads as 1), so an additive pass would make
 	// a transparent Viewport fully opaque. Glow only adds colour.
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
@@ -523,7 +575,9 @@ void RasterizerSceneGLFF::_draw_glow(float p_intensity) {
 	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 	glVertexPointer(2, GL_FLOAT, 0, quad_pos);
 	glTexCoordPointer(2, GL_FLOAT, 0, quad_uv);
-	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+	for (int i = 0; i < passes; i++) {
+		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+	}
 
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 	glDisable(GL_BLEND);
@@ -3284,7 +3338,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// correctly placed after every real 3D draw call for this frame and
 	// before the 2D canvas pass that runs after render_scene() returns.
 	if (env && env->glow_enabled) {
-		_draw_glow(env->glow_intensity);
+		_draw_glow(_get_glow_amount(env), env->glow_blend_mode);
 	}
 
 	glDisableClientState(GL_VERTEX_ARRAY);

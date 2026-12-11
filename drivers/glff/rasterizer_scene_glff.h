@@ -66,6 +66,14 @@ public:
 		// HDR pipeline at all).
 		bool glow_enabled;
 		float glow_intensity;
+		// Used to derive one overall glow amount and blend mode (see
+		// _get_glow_amount()); still no per-pixel threshold.
+		int glow_level_flags;
+		float glow_strength;
+		float glow_bloom;
+		VS::EnvironmentGlowBlendMode glow_blend_mode;
+		float glow_hdr_threshold;
+		float glow_hdr_scale;
 
 		Environment() {
 			bg_mode = VS::ENV_BG_CLEAR_COLOR;
@@ -74,6 +82,13 @@ public:
 			canvas_max_layer = 0;
 			glow_enabled = false;
 			glow_intensity = 1.0;
+			// Godot's Environment defaults: levels 3 and 5.
+			glow_level_flags = (1 << 2) | (1 << 4);
+			glow_strength = 1.0;
+			glow_bloom = 0.0;
+			glow_blend_mode = VS::GLOW_BLEND_MODE_SOFTLIGHT;
+			glow_hdr_threshold = 1.0;
+			glow_hdr_scale = 2.0;
 		}
 	};
 	mutable RID_Owner<Environment> environment_owner;
@@ -121,6 +136,12 @@ public:
 		ERR_FAIL_COND(!e);
 		e->glow_enabled = p_enable;
 		e->glow_intensity = p_intensity;
+		e->glow_level_flags = p_level_flags;
+		e->glow_strength = p_strength;
+		e->glow_bloom = p_bloom_threshold;
+		e->glow_blend_mode = p_blend_mode;
+		e->glow_hdr_threshold = p_hdr_bleed_threshold;
+		e->glow_hdr_scale = p_hdr_bleed_scale;
 	}
 	virtual void environment_set_fog(RID p_env, bool p_enable, float p_begin, float p_end, RID p_gradient_texture) {}
 	virtual void environment_set_ssr(RID p_env, bool p_enable, int p_max_steps, float p_fade_int, float p_fade_out, float p_depth_tolerance, bool p_roughness) {}
@@ -266,7 +287,8 @@ public:
 	// client-state cleanup, so it captures the fully-composited opaque+
 	// blended scene (but not the 2D canvas pass, which runs after
 	// render_scene() returns).
-	void _draw_glow(float p_intensity);
+	static float _get_glow_amount(const Environment *p_env);
+	void _draw_glow(float p_amount, VS::EnvironmentGlowBlendMode p_blend_mode);
 
 	void initialize();
 
