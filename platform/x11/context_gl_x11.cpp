@@ -168,9 +168,37 @@ Error ContextGL_X11::initialize() {
 		GLXFBConfig *fbc = glXChooseFBConfig(x11_display, DefaultScreen(x11_display), visual_attribs, &fbcount);
 		ERR_FAIL_COND_V(!fbc, ERR_UNCONFIGURED);
 
-		vi = glXGetVisualFromFBConfig(x11_display, fbc[0]);
+		int chosen = 0;
+#ifdef GLFF_ENABLED
+		// GLFF has no FBOs: transparent Viewports are cleared and captured
+		// in the window's own backbuffer, so it needs destination alpha.
+		// Prefer a config with alpha bits on a plain depth-24 visual, so
+		// compositors still treat the window as opaque. Done for every
+		// legacy context, since the GLFF fallback reuses the GLES2 context.
+		if (context_type != GLES_3_0_COMPATIBLE) {
+			for (int i = 0; i < fbcount; i++) {
+				int alpha_size = 0;
+				glXGetFBConfigAttrib(x11_display, fbc[i], GLX_ALPHA_SIZE, &alpha_size);
+				if (alpha_size <= 0) {
+					continue;
+				}
+				XVisualInfo *candidate = glXGetVisualFromFBConfig(x11_display, fbc[i]);
+				if (!candidate) {
+					continue;
+				}
+				bool opaque_visual = candidate->depth <= 24;
+				XFree(candidate);
+				if (opaque_visual) {
+					chosen = i;
+					break;
+				}
+			}
+		}
+#endif
 
-		fbconfig = fbc[0];
+		vi = glXGetVisualFromFBConfig(x11_display, fbc[chosen]);
+
+		fbconfig = fbc[chosen];
 		XFree(fbc);
 	}
 

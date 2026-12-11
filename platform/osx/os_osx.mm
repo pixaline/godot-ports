@@ -1726,6 +1726,14 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 	}
 
 	ADD_ATTR2(NSOpenGLPFAColorSize, colorBits);
+#ifdef GLFF_ENABLED
+	// GLFF captures transparent Viewports from the window backbuffer and
+	// needs destination alpha (the GLES2 fallback reuses this context).
+	// The surface stays opaque, so the window itself is unaffected.
+	if (p_video_driver != VIDEO_DRIVER_GLES3) {
+		ADD_ATTR2(NSOpenGLPFAAlphaSize, 8);
+	}
+#endif
 
 	/*
 	if (fbconfig->alphaBits > 0)
