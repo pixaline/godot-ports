@@ -170,6 +170,19 @@ void RasterizerGLFF::set_boot_image(const Ref<Image> &p_image, const Color &p_co
 }
 
 void RasterizerGLFF::end_frame(bool p_swap_buffers) {
+	// GLFF draws straight into the window backbuffer and GL 1.2 has no
+	// glBlendFuncSeparate, so every alpha-blended draw also lowers the
+	// destination alpha. On an alpha-capable visual (per-pixel transparency
+	// allowed) the compositor shows that as a see-through window. Force
+	// alpha back to opaque unless the window is meant to be transparent.
+	if (!OS::get_singleton()->get_window_per_pixel_transparency_enabled()) {
+		glDisable(GL_SCISSOR_TEST);
+		glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+		glClearColor(0, 0, 0, 1);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	}
+
 	if (p_swap_buffers) {
 		OS::get_singleton()->swap_buffers();
 	} else {
