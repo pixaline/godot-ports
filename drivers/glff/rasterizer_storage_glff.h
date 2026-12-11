@@ -4,6 +4,7 @@
 #include "core/os/os.h"
 #include "core/rid.h"
 #include "servers/visual/rasterizer.h"
+#include "servers/visual/shader_language.h"
 
 // Same platform GL header indirection GLES2 already uses successfully on
 // this hardware (drivers/gles2/shader_gles2.h) -- platform_config.h picks
@@ -300,6 +301,10 @@ public:
 		};
 		BillboardMode billboard_mode;
 		String code;
+		// Uniform declarations, parsed with the engine's ShaderLanguage
+		// only so ShaderMaterial can list/get/set its params. Never used
+		// for rendering.
+		Map<StringName, ShaderLanguage::ShaderNode::Uniform> uniforms;
 
 		Shader() {
 			cull_mode = GLFF_CULL_BACK;
@@ -325,6 +330,7 @@ public:
 		Shader *s = shader_owner.getornull(p_shader);
 		ERR_FAIL_COND(!s);
 		s->code = p_code;
+		_shader_parse_uniforms(s);
 
 		// Pull out just the "render_mode a,b,c;" line's token list --
 		// everything else in p_code (uniform decls, vertex()/fragment()
@@ -387,7 +393,8 @@ public:
 		ERR_FAIL_COND_V(!s, String());
 		return s->code;
 	}
-	virtual void shader_get_param_list(RID p_shader, List<PropertyInfo> *p_param_list) const {}
+	void _shader_parse_uniforms(Shader *p_shader);
+	virtual void shader_get_param_list(RID p_shader, List<PropertyInfo> *p_param_list) const;
 	virtual void shader_set_default_texture_param(RID p_shader, const StringName &p_name, RID p_texture) {}
 	virtual RID shader_get_default_texture_param(RID p_shader, const StringName &p_name) const { return RID(); }
 	virtual void shader_add_custom_define(RID p_shader, const String &p_define) {}
@@ -503,6 +510,10 @@ public:
 		// immediately before any PRIMITIVE_POINTS draw call.
 		float point_size;
 
+		// Every param as set, so material_get_param() round-trips like
+		// GLES2 (ShaderMaterial get/set_shader_param, shader_param/*).
+		Map<StringName, Variant> params;
+
 		Material() {
 			albedo = Color(1, 1, 1, 1);
 			emission = Color(0, 0, 0, 1);
@@ -545,6 +556,11 @@ public:
 	virtual void material_set_param(RID p_material, const StringName &p_param, const Variant &p_value) {
 		Material *m = material_owner.getornull(p_material);
 		ERR_FAIL_COND(!m);
+		if (p_value.get_type() == Variant::NIL) {
+			m->params.erase(p_param);
+		} else {
+			m->params[p_param] = p_value;
+		}
 		if (p_param == StringName("albedo")) {
 			m->albedo = p_value;
 		} else if (p_param == StringName("texture_albedo")) {
@@ -609,8 +625,27 @@ public:
 			}
 		}
 	}
-	virtual Variant material_get_param(RID p_material, const StringName &p_param) const { return Variant(); }
-	virtual Variant material_get_param_default(RID p_material, const StringName &p_param) const { return Variant(); }
+	virtual Variant material_get_param(RID p_material, const StringName &p_param) const {
+		const Material *m = material_owner.getornull(p_material);
+		ERR_FAIL_COND_V(!m, Variant());
+		const Map<StringName, Variant>::Element *E = m->params.find(p_param);
+		if (E) {
+			return E->get();
+		}
+		return material_get_param_default(p_material, p_param);
+	}
+	virtual Variant material_get_param_default(RID p_material, const StringName &p_param) const {
+		const Material *m = material_owner.getornull(p_material);
+		ERR_FAIL_COND_V(!m, Variant());
+		const Shader *s = shader_owner.getornull(m->shader);
+		if (s) {
+			const Map<StringName, ShaderLanguage::ShaderNode::Uniform>::Element *E = s->uniforms.find(p_param);
+			if (E) {
+				return ShaderLanguage::constant_value_to_variant(E->get().default_value, E->get().type, E->get().hint);
+			}
+		}
+		return Variant();
+	}
 	virtual void material_set_line_width(RID p_material, float p_width) {}
 	virtual void material_set_next_pass(RID p_material, RID p_next_material) {}
 	virtual bool material_is_animated(RID p_material) { return false; }

@@ -4,6 +4,7 @@
 #include "core/os/os.h"
 #include "core/project_settings.h"
 #include "servers/visual_server.h"
+#include "servers/visual/shader_types.h"
 
 GLuint RasterizerStorageGLFF::system_fbo = 0;
 
@@ -846,4 +847,176 @@ RasterizerStorageGLFF::RasterizerStorageGLFF() {
 }
 
 RasterizerStorageGLFF::~RasterizerStorageGLFF() {
+}
+
+// GLFF never compiles shader bodies, but ShaderMaterial still needs the
+// uniform list (Shader::get_param_list -> remap_param), or every
+// get/set("shader_param/...") silently fails. Parse with the engine's own
+// ShaderLanguage, same entry point as ShaderCompilerGLES2::compile(); a
+// shader that fails to parse simply exposes no params.
+void RasterizerStorageGLFF::_shader_parse_uniforms(Shader *p_shader) {
+	p_shader->uniforms.clear();
+	if (p_shader->code.empty() || !ShaderTypes::get_singleton()) {
+		return;
+	}
+
+	String mode_string = ShaderLanguage::get_shader_type(p_shader->code);
+	VS::ShaderMode mode;
+	if (mode_string == "canvas_item") {
+		mode = VS::SHADER_CANVAS_ITEM;
+	} else if (mode_string == "particles") {
+		mode = VS::SHADER_PARTICLES;
+	} else if (mode_string == "spatial") {
+		mode = VS::SHADER_SPATIAL;
+	} else {
+		return;
+	}
+
+	ShaderLanguage parser;
+	Error err = parser.compile(p_shader->code, ShaderTypes::get_singleton()->get_functions(mode), ShaderTypes::get_singleton()->get_modes(mode), ShaderTypes::get_singleton()->get_types());
+	if (err != OK) {
+		return;
+	}
+
+	ShaderLanguage::ShaderNode *node = parser.get_shader();
+	for (OrderedHashMap<StringName, ShaderLanguage::ShaderNode::Uniform>::Element E = node->uniforms.front(); E; E = E.next()) {
+		p_shader->uniforms[E.key()] = E.value();
+	}
+}
+
+// Ported from RasterizerStorageGLES2::shader_get_param_list().
+void RasterizerStorageGLFF::shader_get_param_list(RID p_shader, List<PropertyInfo> *p_param_list) const {
+	const Shader *s = shader_owner.getornull(p_shader);
+	ERR_FAIL_COND(!s);
+
+	Map<int, StringName> order;
+
+	for (const Map<StringName, ShaderLanguage::ShaderNode::Uniform>::Element *E = s->uniforms.front(); E; E = E->next()) {
+		if (E->get().texture_order >= 0) {
+			order[E->get().texture_order + 100000] = E->key();
+		} else {
+			order[E->get().order] = E->key();
+		}
+	}
+
+	for (Map<int, StringName>::Element *E = order.front(); E; E = E->next()) {
+		PropertyInfo pi;
+		const ShaderLanguage::ShaderNode::Uniform &u = s->uniforms.find(E->get())->get();
+
+		pi.name = E->get();
+
+		switch (u.type) {
+			case ShaderLanguage::TYPE_STRUCT: {
+				pi.type = Variant::ARRAY;
+			} break;
+			case ShaderLanguage::TYPE_VOID: {
+				pi.type = Variant::NIL;
+			} break;
+
+			case ShaderLanguage::TYPE_BOOL: {
+				pi.type = Variant::BOOL;
+			} break;
+
+			// bool vectors
+			case ShaderLanguage::TYPE_BVEC2: {
+				pi.type = Variant::INT;
+				pi.hint = PROPERTY_HINT_FLAGS;
+				pi.hint_string = "x,y";
+			} break;
+			case ShaderLanguage::TYPE_BVEC3: {
+				pi.type = Variant::INT;
+				pi.hint = PROPERTY_HINT_FLAGS;
+				pi.hint_string = "x,y,z";
+			} break;
+			case ShaderLanguage::TYPE_BVEC4: {
+				pi.type = Variant::INT;
+				pi.hint = PROPERTY_HINT_FLAGS;
+				pi.hint_string = "x,y,z,w";
+			} break;
+
+				// int stuff
+			case ShaderLanguage::TYPE_UINT:
+			case ShaderLanguage::TYPE_INT: {
+				pi.type = Variant::INT;
+
+				if (u.hint == ShaderLanguage::ShaderNode::Uniform::HINT_RANGE) {
+					pi.hint = PROPERTY_HINT_RANGE;
+					pi.hint_string = rtos(u.hint_range[0]) + "," + rtos(u.hint_range[1]) + "," + rtos(u.hint_range[2]);
+				}
+			} break;
+
+			case ShaderLanguage::TYPE_IVEC2:
+			case ShaderLanguage::TYPE_UVEC2:
+			case ShaderLanguage::TYPE_IVEC3:
+			case ShaderLanguage::TYPE_UVEC3:
+			case ShaderLanguage::TYPE_IVEC4:
+			case ShaderLanguage::TYPE_UVEC4: {
+				pi.type = Variant::POOL_INT_ARRAY;
+			} break;
+
+			case ShaderLanguage::TYPE_FLOAT: {
+				pi.type = Variant::REAL;
+				if (u.hint == ShaderLanguage::ShaderNode::Uniform::HINT_RANGE) {
+					pi.hint = PROPERTY_HINT_RANGE;
+					pi.hint_string = rtos(u.hint_range[0]) + "," + rtos(u.hint_range[1]) + "," + rtos(u.hint_range[2]);
+				}
+			} break;
+
+			case ShaderLanguage::TYPE_VEC2: {
+				pi.type = Variant::VECTOR2;
+			} break;
+			case ShaderLanguage::TYPE_VEC3: {
+				pi.type = Variant::VECTOR3;
+			} break;
+
+			case ShaderLanguage::TYPE_VEC4: {
+				if (u.hint == ShaderLanguage::ShaderNode::Uniform::HINT_COLOR) {
+					pi.type = Variant::COLOR;
+				} else {
+					pi.type = Variant::PLANE;
+				}
+			} break;
+
+			case ShaderLanguage::TYPE_MAT2: {
+				pi.type = Variant::TRANSFORM2D;
+			} break;
+
+			case ShaderLanguage::TYPE_MAT3: {
+				pi.type = Variant::BASIS;
+			} break;
+
+			case ShaderLanguage::TYPE_MAT4: {
+				pi.type = Variant::TRANSFORM;
+			} break;
+
+			case ShaderLanguage::TYPE_SAMPLER2D:
+			case ShaderLanguage::TYPE_SAMPLEREXT:
+			case ShaderLanguage::TYPE_ISAMPLER2D:
+			case ShaderLanguage::TYPE_USAMPLER2D: {
+				pi.type = Variant::OBJECT;
+				pi.hint = PROPERTY_HINT_RESOURCE_TYPE;
+				pi.hint_string = "Texture";
+			} break;
+
+			case ShaderLanguage::TYPE_SAMPLERCUBE: {
+				pi.type = Variant::OBJECT;
+				pi.hint = PROPERTY_HINT_RESOURCE_TYPE;
+				pi.hint_string = "CubeMap";
+			} break;
+
+			case ShaderLanguage::TYPE_SAMPLER2DARRAY:
+			case ShaderLanguage::TYPE_ISAMPLER2DARRAY:
+			case ShaderLanguage::TYPE_USAMPLER2DARRAY:
+			case ShaderLanguage::TYPE_SAMPLER3D:
+			case ShaderLanguage::TYPE_ISAMPLER3D:
+			case ShaderLanguage::TYPE_USAMPLER3D: {
+				// Not implemented in GLES2
+			} break;
+
+			default: {
+			}
+		}
+
+		p_param_list->push_back(pi);
+	}
 }
