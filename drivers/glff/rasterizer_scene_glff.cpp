@@ -508,6 +508,9 @@ void RasterizerSceneGLFF::_draw_glow(float p_intensity) {
 	glEnable(GL_BLEND);
 	glBlendEquation(GL_FUNC_ADD);
 	glBlendFunc(GL_ONE, GL_ONE);
+	// The capture is RGB (alpha reads as 1), so an additive pass would make
+	// a transparent Viewport fully opaque. Glow only adds colour.
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
 
 	// UVs sample only the real (bottom-left) sub-rectangle actually
 	// written by glCopyTexSubImage2D above, not the full [0,1] range --
@@ -522,6 +525,7 @@ void RasterizerSceneGLFF::_draw_glow(float p_intensity) {
 	glTexCoordPointer(2, GL_FLOAT, 0, quad_uv);
 	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
 
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 	glDisable(GL_BLEND);
 	glColor4f(1, 1, 1, 1);
 
@@ -2569,7 +2573,11 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// clear is exactly the kind of thing that isn't guaranteed to behave
 	// consistently on an old driver -- folding it into one combined
 	// clear at the top of the frame removes that separation entirely.
-	if (env && (env->bg_mode == VS::ENV_BG_COLOR || env->bg_mode == VS::ENV_BG_CANVAS || env->bg_mode == VS::ENV_BG_COLOR_SKY)) {
+	// A transparent_bg Viewport was already cleared to (0,0,0,0) by
+	// clear_render_target(); like GLES2, ignore the environment background
+	// (colour and sky) there so it stays transparent.
+	bool transparent_target = storage->is_current_target_transparent();
+	if (!transparent_target && env && (env->bg_mode == VS::ENV_BG_COLOR || env->bg_mode == VS::ENV_BG_CANVAS || env->bg_mode == VS::ENV_BG_COLOR_SKY)) {
 		glClearColor(env->bg_color.r, env->bg_color.g, env->bg_color.b, 1.0);
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
 	} else {
@@ -2601,7 +2609,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// geometry) and before the main opaque pass, with its own internal
 	// depth test/write override so it never occludes or is occluded by
 	// real content regardless of draw order after this point.
-	if (env && env->sky.is_valid() && (env->bg_mode == VS::ENV_BG_SKY || env->bg_mode == VS::ENV_BG_COLOR_SKY)) {
+	if (!transparent_target && env && env->sky.is_valid() && (env->bg_mode == VS::ENV_BG_SKY || env->bg_mode == VS::ENV_BG_COLOR_SKY)) {
 		RasterizerStorageGLFF::Sky *sky = storage->sky_owner.getornull(env->sky);
 		if (sky && sky->panorama.is_valid()) {
 			_draw_skybox(storage, p_cam_transform, sky->panorama);

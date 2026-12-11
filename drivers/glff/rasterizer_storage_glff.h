@@ -1622,9 +1622,13 @@ public:
 		// The root viewport renders straight to the window; nothing samples
 		// its texture, so skip capturing it.
 		bool direct_to_screen;
+		// Viewport::transparent_bg. 3D must not paint an opaque background
+		// (environment colour, sky) over the transparent clear.
+		bool transparent;
 		RenderTarget() {
 			width = height = 0;
 			direct_to_screen = false;
+			transparent = false;
 		}
 	};
 	mutable RID_Owner<RenderTarget> render_target_owner;
@@ -1641,6 +1645,10 @@ public:
 			return Size2(rt->width, rt->height);
 		}
 		return OS::get_singleton()->get_window_size();
+	}
+	bool is_current_target_transparent() const {
+		RenderTarget *rt = render_target_owner.getornull(current_render_target);
+		return rt && rt->transparent;
 	}
 
 	virtual RID render_target_create() {
@@ -1721,6 +1729,8 @@ public:
 		ERR_FAIL_COND(!rt);
 		if (p_flag == RENDER_TARGET_DIRECT_TO_SCREEN) {
 			rt->direct_to_screen = p_value;
+		} else if (p_flag == RENDER_TARGET_TRANSPARENT) {
+			rt->transparent = p_value;
 		}
 	}
 	virtual bool render_target_was_used(RID p_render_target) { return false; }
