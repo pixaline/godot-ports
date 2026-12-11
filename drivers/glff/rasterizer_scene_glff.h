@@ -280,6 +280,10 @@ public:
 	int glow_capture_pot_w;
 	int glow_capture_pot_h;
 
+	// Scratch per-vertex UVs for hard triplanar, rebuilt per draw (see
+	// _build_triplanar_uvs() in the .cpp).
+	PoolVector<Vector2> triplanar_uvs;
+
 	// godot-ports#31: whole-framebuffer glow/bloom via the classic
 	// fixed-function-era "downsample capture + forced-small-mip + additive
 	// upsample" technique -- see the .cpp definition for the full

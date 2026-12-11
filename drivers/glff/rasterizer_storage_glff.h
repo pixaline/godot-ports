@@ -278,6 +278,11 @@ public:
 		// Shader writes ALPHA from COLOR.a (e.g. the editor grid), so the
 		// vertex colour alpha must be blended even when albedo.a is 1.
 		bool alpha_from_vertex_color;
+		// SpatialMaterial "UV1 Triplanar" (+ "world_vertex_coords" for
+		// World Triplanar). Drawn as hard triplanar, see
+		// RasterizerSceneGLFF::_build_triplanar_uvs().
+		bool uv1_triplanar;
+		bool world_vertex_coords;
 		bool use_alpha_scissor;
 		bool emission_enabled;
 		// godot-ports#45: billboard_mode is the SAME "baked into the
@@ -315,6 +320,8 @@ public:
 			specular_disabled = false;
 			albedo_from_vertex_color = false;
 			alpha_from_vertex_color = false;
+			uv1_triplanar = false;
+			world_vertex_coords = false;
 			use_alpha_scissor = false;
 			emission_enabled = false;
 			billboard_mode = BILLBOARD_DISABLED;
@@ -372,6 +379,8 @@ public:
 		// as the 3D editor grid (spatial_editor_plugin.cpp).
 		s->albedo_from_vertex_color = p_code.find("albedo_tex *= COLOR;") != -1 || p_code.find("ALBEDO = COLOR") != -1;
 		s->alpha_from_vertex_color = p_code.find("ALPHA = COLOR.a") != -1;
+		s->uv1_triplanar = p_code.find("uv1_triplanar_pos = VERTEX * uv1_scale + uv1_offset;") != -1;
+		s->world_vertex_coords = tokens.find("world_vertex_coords") != -1;
 		s->use_alpha_scissor = p_code.find("ALPHA_SCISSOR=alpha_scissor_threshold;") != -1;
 		s->emission_enabled = p_code.find("uniform vec4 emission : hint_color;") != -1;
 

@@ -397,6 +397,63 @@ static void _draw_skybox(RasterizerStorageGLFF *p_storage, const Transform &p_ca
 	glPopMatrix();
 }
 
+// Hard triplanar for SpatialMaterial "UV1 Triplanar". Godot blends three
+// planar projections by pow(abs(NORMAL), sharpness); without a fragment
+// stage this picks, per vertex, the single projection the normal faces
+// most. Same projected coordinates as the generated shader:
+//   pos = VERTEX * uv1_scale + uv1_offset, pos.y = -pos.y
+//   X-facing: pos.zy * (-1, 1)   Y-facing: pos.xz   Z-facing: pos.xy
+// Flat-shaded geometry (split normals) maps exactly; on smooth geometry the
+// triangles where the dominant axis changes are stretched instead of
+// blended. With world_vertex_coords (World Triplanar) VERTEX/NORMAL are in
+// world space, so this runs per instance every frame either way.
+static void _build_triplanar_uvs(PoolVector<Vector2> &triplanar_uvs, const RasterizerStorageGLFF::Surface *p_surface, const RasterizerStorageGLFF::Material *p_material, bool p_world, const Transform &p_world_transform) {
+	Vector3 scale(1, 1, 1);
+	Vector3 offset;
+	if (p_material) {
+		const Map<StringName, Variant>::Element *E = p_material->params.find("uv1_scale");
+		if (E) {
+			scale = E->get();
+		}
+		E = p_material->params.find("uv1_offset");
+		if (E) {
+			offset = E->get();
+		}
+	}
+
+	int count = p_surface->vertices.size();
+	if (triplanar_uvs.size() < count) {
+		triplanar_uvs.resize(count);
+	}
+
+	PoolVector<Vector3>::Read vr = p_surface->vertices.read();
+	PoolVector<Vector3>::Read nr;
+	bool has_normals = p_surface->has_normals && p_surface->normals.size() >= count;
+	if (has_normals) {
+		nr = p_surface->normals.read();
+	}
+	Basis normal_basis = p_world_transform.basis.inverse().transposed();
+	PoolVector<Vector2>::Write w = triplanar_uvs.write();
+
+	for (int i = 0; i < count; i++) {
+		Vector3 v = p_world ? p_world_transform.xform(vr[i]) : vr[i];
+		Vector3 n = has_normals ? (p_world ? normal_basis.xform(nr[i]) : nr[i]) : Vector3(0, 0, 1);
+		Vector3 pos = v * scale + offset;
+		pos.y = -pos.y;
+
+		float ax = Math::abs(n.x);
+		float ay = Math::abs(n.y);
+		float az = Math::abs(n.z);
+		if (ax >= ay && ax >= az) {
+			w[i] = Vector2(-pos.z, pos.y);
+		} else if (ay >= az) {
+			w[i] = Vector2(pos.x, pos.z);
+		} else {
+			w[i] = Vector2(pos.x, pos.y);
+		}
+	}
+}
+
 // godot-ports#31: whole-framebuffer glow/bloom. Fixed-function GL 1.2 has no
 // shaders and no framebuffer objects, so this can't be a real HDR threshold
 // pass -- it's the classic "capture the frame, force-sample a blurry small
@@ -3127,6 +3184,15 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 							highest_unit_used = u;
 						}
 					}
+				} else if (tex && shader && shader->uv1_triplanar) {
+					glEnable(GL_TEXTURE_2D);
+					glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+					glBindTexture(GL_TEXTURE_2D, tex->tex_id);
+					_set_tex_matrix_scale(tex); // godot-ports#42
+					_build_triplanar_uvs(triplanar_uvs, surface, mat, shader->world_vertex_coords, instance->transform);
+					ur = triplanar_uvs.read();
+					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+					glTexCoordPointer(2, GL_FLOAT, 0, ur.ptr());
 				} else if (surface->has_uvs && tex) {
 					glEnable(GL_TEXTURE_2D);
 					glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
