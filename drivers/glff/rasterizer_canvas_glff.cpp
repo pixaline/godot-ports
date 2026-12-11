@@ -1,6 +1,7 @@
 #include "rasterizer_canvas_glff.h"
 
 #include "core/os/os.h"
+#include "rasterizer_scene_glff.h"
 #include "rasterizer_storage_glff.h"
 
 void RasterizerCanvasGLFF::canvas_begin() {
@@ -20,6 +21,39 @@ void RasterizerCanvasGLFF::canvas_begin() {
 
 	glDisable(GL_DEPTH_TEST);
 	glDisable(GL_LIGHTING);
+
+	// 3D can leave per-surface state behind (alpha scissor's alpha test,
+	// FixedFunctionMaterial texgen/combiners/extra units, ...). Which
+	// surface drew last changes with sorting, so a leak shows up in 2D as
+	// items with alpha flickering. Reset everything 2D relies on.
+	glDisable(GL_ALPHA_TEST);
+	glDisable(GL_STENCIL_TEST);
+	glDisable(GL_CULL_FACE);
+	glDisable(GL_COLOR_MATERIAL);
+	glDisable(GL_POLYGON_OFFSET_FILL);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glBlendEquation(GL_FUNC_ADD);
+	int units = (scene_render && scene_render->has_multitexture) ? MAX(scene_render->max_texture_units, 1) : 1;
+	for (int i = units - 1; i >= 0; i--) {
+		if (units > 1) {
+			glActiveTexture(GL_TEXTURE0 + i);
+		}
+		glDisable(GL_TEXTURE_GEN_S);
+		glDisable(GL_TEXTURE_GEN_T);
+		glMatrixMode(GL_TEXTURE);
+		glLoadIdentity();
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		if (i > 0) {
+			glDisable(GL_TEXTURE_2D);
+			glClientActiveTexture(GL_TEXTURE0 + i);
+			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		}
+	}
+	if (units > 1) {
+		glClientActiveTexture(GL_TEXTURE0);
+	}
+	glMatrixMode(GL_MODELVIEW);
+
 	glEnable(GL_BLEND);
 	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 	glEnable(GL_TEXTURE_2D);
@@ -417,10 +451,6 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 				} break;
 
 				case Item::Command::TYPE_NINEPATCH: {
-					// Simplification for this pass: draw as a plain stretched
-					// rect, ignoring the 9-slice margins entirely -- a real,
-					// documented approximation (see class comment), not a
-					// silent gap.
 					Item::CommandNinePatch *np = static_cast<Item::CommandNinePatch *>(command);
 
 					_load_transform2d_gl(batch.item->final_transform * extra_matrix);
@@ -440,23 +470,69 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 					Color c = np->color * batch.item->final_modulate;
 					glColor4f(c.r, c.g, c.b, c.a);
 
+					// Real 9-slice: 4x4 grid of positions/UVs, margins in
+					// texture pixels (same as GLES2). Tile/tile-fit axis
+					// modes are drawn stretched.
 					Rect2 rect = np->rect;
-					GLfloat verts[8] = {
-						(GLfloat)rect.position.x, (GLfloat)rect.position.y,
-						(GLfloat)(rect.position.x + rect.size.width), (GLfloat)rect.position.y,
-						(GLfloat)(rect.position.x + rect.size.width), (GLfloat)(rect.position.y + rect.size.height),
-						(GLfloat)rect.position.x, (GLfloat)(rect.position.y + rect.size.height)
-					};
-					float scale_u, scale_v;
-					_get_tex_uv_scale(tex, scale_u, scale_v);
-					GLfloat uvs[8] = { 0, 0, scale_u, 0, scale_u, scale_v, 0, scale_v };
+					Rect2 src = np->source;
+					float alloc_w = 1.0f, alloc_h = 1.0f;
+					if (tex) {
+						if (src.size == Size2()) {
+							src = Rect2(0, 0, tex->width, tex->height);
+						}
+						alloc_w = tex->gl_alloc_width > 0 ? tex->gl_alloc_width : MAX(tex->width, 1);
+						alloc_h = tex->gl_alloc_height > 0 ? tex->gl_alloc_height : MAX(tex->height, 1);
+					}
+					float m_l = np->margin[MARGIN_LEFT];
+					float m_t = np->margin[MARGIN_TOP];
+					float m_r = np->margin[MARGIN_RIGHT];
+					float m_b = np->margin[MARGIN_BOTTOM];
+
+					// Shrink screen-side margins proportionally when the rect
+					// is smaller than the margins themselves.
+					float s_l = m_l, s_r = m_r, s_t = m_t, s_b = m_b;
+					if (s_l + s_r > rect.size.width && s_l + s_r > 0) {
+						float k = rect.size.width / (s_l + s_r);
+						s_l *= k;
+						s_r *= k;
+					}
+					if (s_t + s_b > rect.size.height && s_t + s_b > 0) {
+						float k = rect.size.height / (s_t + s_b);
+						s_t *= k;
+						s_b *= k;
+					}
+
+					const float xs[4] = { rect.position.x, rect.position.x + s_l, rect.position.x + rect.size.width - s_r, rect.position.x + rect.size.width };
+					const float ys[4] = { rect.position.y, rect.position.y + s_t, rect.position.y + rect.size.height - s_b, rect.position.y + rect.size.height };
+					const float us[4] = { src.position.x / alloc_w, (src.position.x + m_l) / alloc_w, (src.position.x + src.size.width - m_r) / alloc_w, (src.position.x + src.size.width) / alloc_w };
+					const float vs[4] = { src.position.y / alloc_h, (src.position.y + m_t) / alloc_h, (src.position.y + src.size.height - m_b) / alloc_h, (src.position.y + src.size.height) / alloc_h };
+
+					GLfloat verts[9 * 6 * 2];
+					GLfloat uvs[9 * 6 * 2];
+					int n = 0;
+					for (int cy = 0; cy < 3; cy++) {
+						for (int cx = 0; cx < 3; cx++) {
+							if (cx == 1 && cy == 1 && !np->draw_center) {
+								continue;
+							}
+							const int corner_x[6] = { cx, cx + 1, cx + 1, cx, cx + 1, cx };
+							const int corner_y[6] = { cy, cy, cy + 1, cy, cy + 1, cy + 1 };
+							for (int k = 0; k < 6; k++) {
+								verts[n * 2 + 0] = xs[corner_x[k]];
+								verts[n * 2 + 1] = ys[corner_y[k]];
+								uvs[n * 2 + 0] = us[corner_x[k]];
+								uvs[n * 2 + 1] = vs[corner_y[k]];
+								n++;
+							}
+						}
+					}
 
 					glEnableClientState(GL_VERTEX_ARRAY);
 					glVertexPointer(2, GL_FLOAT, 0, verts);
 					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 					glTexCoordPointer(2, GL_FLOAT, 0, uvs);
 					glDisableClientState(GL_COLOR_ARRAY);
-					glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+					glDrawArrays(GL_TRIANGLES, 0, n);
 				} break;
 
 				case Item::Command::TYPE_MULTIRECT: {

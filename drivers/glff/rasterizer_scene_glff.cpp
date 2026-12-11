@@ -3348,6 +3348,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	glDisable(GL_LIGHTING);
 	glDisable(GL_TEXTURE_2D);
 	glDisable(GL_BLEND);
+	glDisable(GL_ALPHA_TEST);
 	// A BLEND_MODE_SUB surface leaves GL_FUNC_REVERSE_SUBTRACT active --
 	// canvas_begin() (2D pass, runs right after this) never touches the
 	// blend equation itself, only glBlendFunc, so this must be reset here
