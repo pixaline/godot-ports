@@ -312,7 +312,7 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 			switch (command->type) {
 				case Item::Command::TYPE_TRANSFORM: {
 					Item::CommandTransform *t = static_cast<Item::CommandTransform *>(command);
-					extra_matrix = extra_matrix * t->xform;
+					extra_matrix = t->xform;
 				} break;
 
 				case Item::Command::TYPE_CLIP_IGNORE: {
