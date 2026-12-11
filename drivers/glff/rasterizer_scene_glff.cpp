@@ -3007,7 +3007,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				// separate *shaded*-surface case, needing both the array
 				// AND GL_COLOR_MATERIAL together.
 				PoolVector<Color>::Read cr;
-				if (surface->has_colors && (surface_unshaded || max_lights == 0 || effective_albedo_from_vertex_color)) {
+				if (surface->has_colors && effective_albedo_from_vertex_color) {
 					cr = surface->colors.read();
 					glEnableClientState(GL_COLOR_ARRAY);
 					glColorPointer(4, GL_FLOAT, 0, cr.ptr());
