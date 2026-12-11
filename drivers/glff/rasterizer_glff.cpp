@@ -163,12 +163,88 @@ void RasterizerGLFF::blit_render_target_to_screen(RID p_render_target, const Rec
 
 void RasterizerGLFF::set_boot_image(const Ref<Image> &p_image, const Color &p_color, bool p_scale, bool p_use_filter) {
 	Size2 window_size = OS::get_singleton()->get_window_size();
-	glViewport(0, 0, window_size.width, window_size.height);
+	int window_w = window_size.width;
+	int window_h = window_size.height;
+
+	glViewport(0, 0, window_w, window_h);
+	glDisable(GL_SCISSOR_TEST);
 	glClearColor(p_color.r, p_color.g, p_color.b, 1.0);
 	glClear(GL_COLOR_BUFFER_BIT);
-	// The boot image itself isn't drawn -- doing so needs the textured-quad
-	// path that's Phase 2's job (RasterizerCanvas 2D rendering, #16). The
-	// boot *background color* still shows, which is enough for Phase 1.
+
+	if (p_image.is_null() || p_image->empty() || window_w <= 0 || window_h <= 0) {
+		end_frame(true);
+		return;
+	}
+
+	// Same placement as RasterizerGLES2::set_boot_image().
+	Rect2 imgrect(0, 0, p_image->get_width(), p_image->get_height());
+	Rect2 screenrect;
+	if (p_scale) {
+		if (window_w > window_h) {
+			screenrect.size.y = window_h;
+			screenrect.size.x = imgrect.size.x * window_h / imgrect.size.y;
+			screenrect.position.x = (window_w - screenrect.size.x) / 2;
+		} else {
+			screenrect.size.x = window_w;
+			screenrect.size.y = imgrect.size.y * window_w / imgrect.size.x;
+			screenrect.position.y = (window_h - screenrect.size.y) / 2;
+		}
+	} else {
+		screenrect = imgrect;
+		screenrect.position += ((Size2(window_w, window_h) - screenrect.size) / 2.0).floor();
+	}
+
+	// Temporary texture; texture_set_data() handles format conversion and
+	// POT padding, so only the populated sub-rect's UVs are sampled below.
+	RID texture = storage->texture_create();
+	storage->texture_allocate(texture, p_image->get_width(), p_image->get_height(), 0, p_image->get_format(), VS::TEXTURE_TYPE_2D, p_use_filter ? VS::TEXTURE_FLAG_FILTER : 0);
+	storage->texture_set_data(texture, p_image);
+	RasterizerStorageGLFF::Texture *t = storage->texture_owner.getornull(texture);
+
+	if (t) {
+		float u = 1.0f, v = 1.0f;
+		if (t->gl_alloc_width > 0 && t->gl_alloc_height > 0) {
+			u = (float)t->width / (float)t->gl_alloc_width;
+			v = (float)t->height / (float)t->gl_alloc_height;
+		}
+
+		glMatrixMode(GL_PROJECTION);
+		glLoadIdentity();
+		glOrtho(0, window_w, window_h, 0, -1, 1);
+		glMatrixMode(GL_MODELVIEW);
+		glLoadIdentity();
+
+		glDisable(GL_DEPTH_TEST);
+		glDisable(GL_LIGHTING);
+		glDisable(GL_CULL_FACE);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		glEnable(GL_TEXTURE_2D);
+		glBindTexture(GL_TEXTURE_2D, t->tex_id);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		glColor4f(1, 1, 1, 1);
+
+		float x0 = screenrect.position.x;
+		float y0 = screenrect.position.y;
+		float x1 = x0 + screenrect.size.x;
+		float y1 = y0 + screenrect.size.y;
+		glBegin(GL_QUADS);
+		glTexCoord2f(0, 0);
+		glVertex2f(x0, y0);
+		glTexCoord2f(u, 0);
+		glVertex2f(x1, y0);
+		glTexCoord2f(u, v);
+		glVertex2f(x1, y1);
+		glTexCoord2f(0, v);
+		glVertex2f(x0, y1);
+		glEnd();
+
+		glBindTexture(GL_TEXTURE_2D, 0);
+		glDisable(GL_TEXTURE_2D);
+		glDisable(GL_BLEND);
+	}
+
+	storage->free(texture);
 	end_frame(true);
 }
 
