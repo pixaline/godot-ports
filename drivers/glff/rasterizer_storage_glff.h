@@ -273,6 +273,9 @@ public:
 		// interpreted, just recognizing two exact literal strings this
 		// codebase's own code generator can produce.
 		bool albedo_from_vertex_color;
+		// Shader writes ALPHA from COLOR.a (e.g. the editor grid), so the
+		// vertex colour alpha must be blended even when albedo.a is 1.
+		bool alpha_from_vertex_color;
 		bool use_alpha_scissor;
 		bool emission_enabled;
 		// godot-ports#45: billboard_mode is the SAME "baked into the
@@ -305,6 +308,7 @@ public:
 			ambient_light_disabled = false;
 			specular_disabled = false;
 			albedo_from_vertex_color = false;
+			alpha_from_vertex_color = false;
 			use_alpha_scissor = false;
 			emission_enabled = false;
 			billboard_mode = BILLBOARD_DISABLED;
@@ -357,7 +361,10 @@ public:
 		// Body-marker detection (see the Shader struct comment above) --
 		// deliberately exact, whole-fragment substrings from this fork's
 		// own Material3D::_update_shader(), not a general GLSL parse.
-		s->albedo_from_vertex_color = p_code.find("albedo_tex *= COLOR;") != -1;
+		// "ALBEDO = COLOR" covers hand-written vertex-colour shaders such
+		// as the 3D editor grid (spatial_editor_plugin.cpp).
+		s->albedo_from_vertex_color = p_code.find("albedo_tex *= COLOR;") != -1 || p_code.find("ALBEDO = COLOR") != -1;
+		s->alpha_from_vertex_color = p_code.find("ALPHA = COLOR.a") != -1;
 		s->use_alpha_scissor = p_code.find("ALPHA_SCISSOR=alpha_scissor_threshold;") != -1;
 		s->emission_enabled = p_code.find("uniform vec4 emission : hint_color;") != -1;
 

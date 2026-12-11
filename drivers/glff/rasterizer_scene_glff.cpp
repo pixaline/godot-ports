@@ -2911,7 +2911,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 					glEnable(GL_BLEND);
 					glBlendEquation(GL_FUNC_REVERSE_SUBTRACT);
 					glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-				} else if (albedo.a < 0.999f) {
+				} else if (albedo.a < 0.999f || (shader && shader->alpha_from_vertex_color && surface->has_colors && !(mat && mat->ff_active))) {
 					glEnable(GL_BLEND);
 					glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 				} else {
