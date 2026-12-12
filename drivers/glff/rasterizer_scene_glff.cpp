@@ -686,6 +686,18 @@ void RasterizerSceneGLFF::_draw_glow(float p_amount, VS::EnvironmentGlowBlendMod
 // the light direction, so it's safe to share across every instance/every
 // frame that uses this surface until the underlying data changes
 // (invalidated in _decode_surface_arrays()).
+// A transform with negative determinant (an odd number of negative scale
+// axes) mirrors the mesh, which reverses its triangle winding on screen.
+// Godot's renderers flip the front face for such instances; GLFF's
+// convention is GL_CW front (see initialize()), so mirrored instances use
+// GL_CCW. Call before drawing, and _restore_front_face() after.
+static _FORCE_INLINE_ void _set_front_face_for(const Basis &p_basis) {
+	glFrontFace(p_basis.determinant() < 0 ? GL_CCW : GL_CW);
+}
+static _FORCE_INLINE_ void _restore_front_face() {
+	glFrontFace(GL_CW);
+}
+
 static void _build_shadow_topology_if_needed(RasterizerStorageGLFF::Surface *p_surface) {
 	if (p_surface->shadow_topology_built) {
 		return;
@@ -2042,6 +2054,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 		GLfloat gl_model[16];
 		_load_transform_gl(instance->transform, gl_model);
 		glMultMatrixf(gl_model);
+		_set_front_face_for(instance->transform.basis);
 
 		glVertexPointer(3, GL_FLOAT, 0, vol_tris.ptr());
 
@@ -2055,6 +2068,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 		glDrawArrays(GL_TRIANGLES, 0, vol_tris_valid);
 
 		glDisable(GL_CULL_FACE);
+		_restore_front_face();
 		glPopMatrix();
 	}
 
@@ -2293,6 +2307,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 				GLfloat gl_model[16];
 				_load_transform_gl(instance->transform, gl_model);
 				glMultMatrixf(gl_model);
+				_set_front_face_for(instance->transform.basis);
 				matrix_pushed = true;
 			}
 
@@ -2390,6 +2405,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 			}
 		}
 		if (matrix_pushed) {
+			_restore_front_face();
 			glPopMatrix();
 		}
 	}
@@ -2616,6 +2632,7 @@ static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, const 
 			GLfloat gl_model[16];
 			_load_transform_gl(world_xform, gl_model);
 			glMultMatrixf(gl_model);
+			_set_front_face_for(world_xform.basis);
 
 			Color inst_color = albedo;
 			if (mm->color_floats > 0) {
@@ -2707,6 +2724,7 @@ static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, const 
 				}
 			}
 
+			_restore_front_face();
 			glPopMatrix();
 		}
 	}
@@ -3006,6 +3024,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 					GLfloat gl_model[16];
 					_load_transform_gl(instance->transform, gl_model);
 					glMultMatrixf(gl_model);
+					_set_front_face_for(instance->transform.basis);
 					matrix_pushed = true;
 
 					GLfloat inst_amb[4] = { instance_ambient.r, instance_ambient.g, instance_ambient.b, 1.0f };
@@ -3454,6 +3473,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 			if (matrix_pushed) {
 				GLfloat amb[4] = { ambient_color.r, ambient_color.g, ambient_color.b, 1.0f };
 				glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb);
+				_restore_front_face();
 				glPopMatrix();
 			}
 		}
