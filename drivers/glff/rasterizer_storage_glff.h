@@ -69,6 +69,9 @@ public:
 		// flip here, which canceled Godot's own compensation back out and
 		// rendered SubViewport-as-texture content upside down).
 		bool is_render_target;
+		// Root viewport: rendered straight to the window, never captured
+		// into this texture, so texture_get_data() reads the window.
+		bool rt_direct_to_screen;
 		// Real GL texture storage dimensions when they differ from the
 		// logical width/height above. This driver (ATI/Mesa GL 1.2, no
 		// GL_ARB_texture_non_power_of_two) rejects glTexImage2D outright
@@ -117,6 +120,7 @@ public:
 			data_size = 0;
 			active = false;
 			is_render_target = false;
+			rt_direct_to_screen = false;
 			gl_alloc_width = gl_alloc_height = 0;
 			proxy = nullptr;
 		}
@@ -1829,6 +1833,10 @@ public:
 		ERR_FAIL_COND(!rt);
 		if (p_flag == RENDER_TARGET_DIRECT_TO_SCREEN) {
 			rt->direct_to_screen = p_value;
+			Texture *tex = texture_owner.getornull(rt->texture);
+			if (tex) {
+				tex->rt_direct_to_screen = p_value;
+			}
 		} else if (p_flag == RENDER_TARGET_TRANSPARENT) {
 			rt->transparent = p_value;
 		}

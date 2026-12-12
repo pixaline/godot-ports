@@ -183,6 +183,52 @@ void RasterizerStorageGLFF::texture_set_data_partial(RID p_texture, const Ref<Im
 Ref<Image> RasterizerStorageGLFF::texture_get_data(RID p_texture, int p_level) const {
 	Texture *texture = texture_owner.getornull(p_texture);
 	ERR_FAIL_COND_V(!texture, Ref<Image>());
+
+	// Viewport textures (e.g. get_viewport().get_texture().get_data() for
+	// screenshots). Rows are returned bottom-up, as GL stores them -- same
+	// as GLES2, so the usual flip_y() applies.
+	if (texture->is_render_target) {
+		int w = texture->width;
+		int h = texture->height;
+		if (w <= 0 || h <= 0) {
+			return Ref<Image>();
+		}
+		PoolVector<uint8_t> data;
+		data.resize(w * h * 4);
+		glPixelStorei(GL_PACK_ALIGNMENT, 1);
+
+		if (texture->rt_direct_to_screen) {
+			// The root viewport only exists in the window. By the time a
+			// script asks, the frame has been swapped, so read the front
+			// buffer: the last presented frame.
+			PoolVector<uint8_t>::Write w_ptr = data.write();
+			glReadBuffer(GL_FRONT);
+			glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, w_ptr.ptr());
+			glReadBuffer(GL_BACK);
+		} else {
+			// Captured (padded) copy: read the whole allocation, crop.
+			int aw = texture->gl_alloc_width > 0 ? texture->gl_alloc_width : w;
+			int ah = texture->gl_alloc_height > 0 ? texture->gl_alloc_height : h;
+			PoolVector<uint8_t> full;
+			full.resize(aw * ah * 4);
+			{
+				PoolVector<uint8_t>::Write fw = full.write();
+				glBindTexture(GL_TEXTURE_2D, texture->tex_id);
+				glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, fw.ptr());
+			}
+			PoolVector<uint8_t>::Read fr = full.read();
+			PoolVector<uint8_t>::Write w_ptr = data.write();
+			for (int y = 0; y < h; y++) {
+				memcpy(w_ptr.ptr() + y * w * 4, fr.ptr() + y * aw * 4, w * 4);
+			}
+		}
+
+		Ref<Image> img;
+		img.instance();
+		img->create(w, h, false, Image::FORMAT_RGBA8, data);
+		return img;
+	}
+
 	// No glReadPixels-based GPU readback (not needed -- this backend never
 	// renders *to* a texture, only uploads *from* Image data, see §2's
 	// no-FBO design), but callers like default_theme.cpp's flip_icon()
