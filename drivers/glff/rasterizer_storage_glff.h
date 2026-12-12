@@ -946,7 +946,30 @@ public:
 	   already-established "GLES2 already does CPU-side per-instance
 	   draws" precedent (#16's original design audit). */
 
-	struct MultiMesh : public RID_Data {
+	// Mirrors GLES2's Instantiable: lets instances depending on a base be
+	// told when its AABB changes (see instance_add_dependency()).
+	struct Instantiable : public RID_Data {
+		SelfList<RasterizerScene::InstanceBase>::List instance_list;
+
+		void instance_change_notify(bool p_aabb, bool p_materials) {
+			SelfList<RasterizerScene::InstanceBase> *instances = instance_list.first();
+			while (instances) {
+				instances->self()->base_changed(p_aabb, p_materials);
+				instances = instances->next();
+			}
+		}
+		void instance_remove_deps() {
+			SelfList<RasterizerScene::InstanceBase> *instances = instance_list.first();
+			while (instances) {
+				SelfList<RasterizerScene::InstanceBase> *next = instances->next();
+				instances->self()->base_removed();
+				instances = next;
+			}
+		}
+		virtual ~Instantiable() {}
+	};
+
+	struct MultiMesh : public Instantiable {
 		RID mesh;
 		int instance_count;
 		VS::MultimeshTransformFormat transform_format;
@@ -957,6 +980,7 @@ public:
 		int color_floats;
 		int custom_data_floats;
 		AABB aabb;
+		bool aabb_dirty;
 		int visible_instances;
 
 		int stride() const { return xform_floats + color_floats + custom_data_floats; }
@@ -969,6 +993,7 @@ public:
 			xform_floats = 0;
 			color_floats = 0;
 			custom_data_floats = 0;
+			aabb_dirty = false;
 			visible_instances = -1;
 		}
 	};
@@ -993,7 +1018,7 @@ public:
 		for (int i = 0; i < mm->data.size(); i++) {
 			mm->data.write[i] = 0.0f;
 		}
-		mm->aabb = AABB();
+		_multimesh_mark_changed(mm);
 	}
 	virtual int _multimesh_get_instance_count(RID p_multimesh) const {
 		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
@@ -1004,6 +1029,7 @@ public:
 		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
 		ERR_FAIL_COND(!mm);
 		mm->mesh = p_mesh;
+		_multimesh_mark_changed(mm);
 	}
 	virtual void _multimesh_instance_set_transform(RID p_multimesh, int p_index, const Transform &p_transform) {
 		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
@@ -1025,6 +1051,7 @@ public:
 		d[9] = p_transform.basis.elements[2][1];
 		d[10] = p_transform.basis.elements[2][2];
 		d[11] = p_transform.origin.z;
+		_multimesh_mark_changed(mm);
 	}
 	// CPUParticles2D's own 2D transform/render path is out of scope for
 	// this pass (godot-ports#45 scoped to 3D CPUParticles + the shared
@@ -1128,6 +1155,18 @@ public:
 		for (int i = 0; i < mm->data.size(); i++) {
 			mm->data.write[i] = r[i];
 		}
+		_multimesh_mark_changed(mm);
+	}
+	// The scene only re-reads an instance's AABB when its base notifies a
+	// change; without that the AABB stays whatever it was at
+	// instance_set_base() time (usually empty: data/mesh arrive later), and
+	// the MultiMeshInstance is culled forever. Recompute lazily.
+	void _multimesh_mark_changed(MultiMesh *mm) {
+		mm->aabb_dirty = true;
+		mm->instance_change_notify(true, false);
+	}
+	void _multimesh_update_aabb(MultiMesh *mm) const {
+		mm->aabb_dirty = false;
 		// Real AABB: merge the mesh's own real AABB, transformed by every
 		// real active instance (real == non-zero transform basis -- an
 		// inactive CPUParticles slot is written as an all-zero transform,
@@ -1172,6 +1211,9 @@ public:
 	virtual AABB _multimesh_get_aabb(RID p_multimesh) const {
 		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
 		ERR_FAIL_COND_V(!mm, AABB());
+		if (mm->aabb_dirty) {
+			_multimesh_update_aabb(mm);
+		}
 		return mm->aabb;
 	}
 	virtual MMInterpolator *_multimesh_get_interpolator(RID p_multimesh) const { return nullptr; }
@@ -1451,8 +1493,22 @@ public:
 
 	virtual void instance_add_skeleton(RID p_skeleton, RasterizerScene::InstanceBase *p_instance) {}
 	virtual void instance_remove_skeleton(RID p_skeleton, RasterizerScene::InstanceBase *p_instance) {}
-	virtual void instance_add_dependency(RID p_base, RasterizerScene::InstanceBase *p_instance) {}
-	virtual void instance_remove_dependency(RID p_base, RasterizerScene::InstanceBase *p_instance) {}
+	// Only MultiMesh tracks dependents so far; other bases keep the old
+	// behaviour (AABB read once at instance_set_base()).
+	virtual void instance_add_dependency(RID p_base, RasterizerScene::InstanceBase *p_instance) {
+		if (p_instance->base_type == VS::INSTANCE_MULTIMESH) {
+			MultiMesh *mm = multimesh_owner.getornull(p_base);
+			ERR_FAIL_COND(!mm);
+			mm->instance_list.add(&p_instance->dependency_item);
+		}
+	}
+	virtual void instance_remove_dependency(RID p_base, RasterizerScene::InstanceBase *p_instance) {
+		if (p_instance->base_type == VS::INSTANCE_MULTIMESH) {
+			MultiMesh *mm = multimesh_owner.getornull(p_base);
+			ERR_FAIL_COND(!mm);
+			mm->instance_list.remove(&p_instance->dependency_item);
+		}
+	}
 
 	/* GI PROBE (stub -- dropped, see proposal §8.1) */
 

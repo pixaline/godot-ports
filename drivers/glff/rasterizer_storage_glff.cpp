@@ -769,6 +769,7 @@ bool RasterizerStorageGLFF::free(RID p_rid) {
 		return true;
 	} else if (multimesh_owner.owns(p_rid)) {
 		MultiMesh *mm = multimesh_owner.getornull(p_rid);
+		mm->instance_remove_deps();
 		multimesh_owner.free(p_rid);
 		memdelete(mm);
 		return true;
