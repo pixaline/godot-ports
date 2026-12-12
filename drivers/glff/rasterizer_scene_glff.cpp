@@ -2498,6 +2498,59 @@ static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, const 
 
 		RasterizerStorageGLFF::Shader::BillboardMode billboard = shader ? shader->billboard_mode : RasterizerStorageGLFF::Shader::BILLBOARD_DISABLED;
 
+		// Per-material state, same rules as the main mesh pass (these were
+		// previously inherited from whatever surface drew last).
+		bool ff = mat && mat->ff_active;
+		if (!ff && shader && shader->use_alpha_scissor && mat) {
+			glEnable(GL_ALPHA_TEST);
+			glAlphaFunc(GL_GREATER, mat->alpha_scissor_threshold);
+		} else {
+			glDisable(GL_ALPHA_TEST);
+		}
+
+		RasterizerStorageGLFF::GLFFCullMode cull_mode = ff ? mat->ff_cull_mode : (shader ? shader->cull_mode : RasterizerStorageGLFF::GLFF_CULL_BACK);
+		if (cull_mode == RasterizerStorageGLFF::GLFF_CULL_FRONT) {
+			glEnable(GL_CULL_FACE);
+			glCullFace(GL_FRONT);
+		} else if (cull_mode == RasterizerStorageGLFF::GLFF_CULL_DISABLED || surface_unshaded) {
+			glDisable(GL_CULL_FACE);
+		} else {
+			glEnable(GL_CULL_FACE);
+			glCullFace(GL_BACK);
+		}
+
+		bool depth_test_disabled = ff ? mat->ff_depth_test_disabled : (shader && shader->depth_test_disabled);
+		if (depth_test_disabled) {
+			glDisable(GL_DEPTH_TEST);
+		} else {
+			glEnable(GL_DEPTH_TEST);
+		}
+
+		// blend_add / blend_mul always blend; MIX only when translucent
+		// (decided per instance below).
+		RasterizerStorageGLFF::GLFFBlendMode blend_mode = ff ? mat->ff_blend_mode : (shader ? shader->blend_mode : RasterizerStorageGLFF::GLFF_BLEND_MIX);
+
+		// SpatialMaterial particle animation (Particles billboard with
+		// H/V frames): pick the sprite-sheet cell from INSTANCE_CUSTOM.z,
+		// same formula as the generated shader, via the texture matrix.
+		int anim_h = 1, anim_v = 1;
+		bool anim_loop = false;
+		if (mat && billboard == RasterizerStorageGLFF::Shader::BILLBOARD_PARTICLES) {
+			const Map<StringName, Variant>::Element *E = mat->params.find("particles_anim_h_frames");
+			if (E) {
+				anim_h = MAX(1, (int)E->get());
+			}
+			E = mat->params.find("particles_anim_v_frames");
+			if (E) {
+				anim_v = MAX(1, (int)E->get());
+			}
+			E = mat->params.find("particles_anim_loop");
+			if (E) {
+				anim_loop = E->get();
+			}
+		}
+		bool use_anim = tex && (anim_h > 1 || anim_v > 1) && mm->custom_data_floats == 4;
+
 		int visible = (mm->visible_instances >= 0) ? MIN(mm->visible_instances, mm->instance_count) : mm->instance_count;
 		int stride = mm->stride();
 		const float *data = mm->data.ptr();
@@ -2550,8 +2603,10 @@ static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, const 
 					b.set_axis(0, cam_x * scale_xy);
 					b.set_axis(1, cam_y * scale_xy);
 					b.set_axis(2, cam_z * scale_z);
-					float angle = (mm->custom_data_floats > 0) ? d[stride - mm->custom_data_floats] : 0.0f;
-					world_xform.basis = b.rotated(cam_z, angle);
+					// Shader post-multiplies mat4(cos,-sin / sin,cos), i.e. a
+					// local rotation by -angle around Z.
+					float angle = (mm->custom_data_floats == 4) ? d[stride - mm->custom_data_floats] : 0.0f;
+					world_xform.basis = b.rotated(cam_z, -angle);
 				} break;
 				default:
 					break;
@@ -2579,12 +2634,35 @@ static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, const 
 			glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, mat_diffuse);
 			glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, mat_diffuse);
 
-			if (inst_color.a < 0.999f) {
+			glBlendEquation(GL_FUNC_ADD);
+			if (blend_mode == RasterizerStorageGLFF::GLFF_BLEND_ADD) {
 				glEnable(GL_BLEND);
-				glBlendEquation(GL_FUNC_ADD);
+				glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+			} else if (blend_mode == RasterizerStorageGLFF::GLFF_BLEND_MUL) {
+				glEnable(GL_BLEND);
+				glBlendFunc(GL_DST_COLOR, GL_ZERO);
+			} else if (inst_color.a < 0.999f) {
+				glEnable(GL_BLEND);
 				glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 			} else {
 				glDisable(GL_BLEND);
+			}
+
+			if (use_anim) {
+				float total = (float)(anim_h * anim_v);
+				float frame = Math::floor(d[stride - 4 + 2] * total);
+				if (anim_loop) {
+					frame = Math::fposmod(frame, total);
+				} else {
+					frame = CLAMP(frame, 0.0f, total - 1.0f);
+				}
+				float cell_u = Math::fposmod(frame, (float)anim_h) / anim_h;
+				float cell_v = Math::floor((frame + 0.5f) / anim_h) / anim_v;
+				_set_tex_matrix_scale(tex); // padding scale first (outermost)
+				glMatrixMode(GL_TEXTURE);
+				glTranslatef(cell_u, cell_v, 0.0f);
+				glScalef(1.0f / anim_h, 1.0f / anim_v, 1.0f);
+				glMatrixMode(GL_MODELVIEW);
 			}
 
 			for (int s = 0; s < mesh->surfaces.size(); s++) {
@@ -2608,7 +2686,9 @@ static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, const 
 
 				PoolVector<Vector2>::Read ur;
 				if (tex && surface->has_uvs) {
-					_set_tex_matrix_scale(tex);
+					if (!use_anim) {
+						_set_tex_matrix_scale(tex);
+					}
 					ur = surface->uvs.read();
 					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 					glTexCoordPointer(2, GL_FLOAT, 0, ur.ptr());
@@ -2631,6 +2711,8 @@ static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, const 
 		}
 	}
 	glDisable(GL_BLEND);
+	glDisable(GL_ALPHA_TEST);
+	glEnable(GL_DEPTH_TEST);
 	_set_tex_matrix_scale(nullptr);
 }
 
