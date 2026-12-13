@@ -172,6 +172,38 @@ static void _set_tex_matrix_scale(const RasterizerStorageGLFF::Texture *p_tex) {
 	glMatrixMode(GL_MODELVIEW);
 }
 
+// SpatialMaterial uv1_scale / uv1_offset (or uv2_*): the generated vertex
+// code does UV = UV * scale + offset.
+static void _material_uv_transform(const RasterizerStorageGLFF::Material *p_mat, bool p_uv2, Vector2 &r_scale, Vector2 &r_offset) {
+	r_scale = Vector2(1, 1);
+	r_offset = Vector2();
+	if (!p_mat || p_mat->ff_active) {
+		return;
+	}
+	const Map<StringName, Variant>::Element *E = p_mat->params.find(p_uv2 ? "uv2_scale" : "uv1_scale");
+	if (E && E->get().get_type() == Variant::VECTOR3) {
+		Vector3 v = E->get();
+		r_scale = Vector2(v.x, v.y);
+	}
+	E = p_mat->params.find(p_uv2 ? "uv2_offset" : "uv1_offset");
+	if (E && E->get().get_type() == Variant::VECTOR3) {
+		Vector3 v = E->get();
+		r_offset = Vector2(v.x, v.y);
+	}
+}
+
+// Texture matrix for the active unit: padding scale (outermost), then the
+// material's UV scale and offset.
+static void _set_tex_matrix_uv(const RasterizerStorageGLFF::Texture *p_tex, const Vector2 &p_scale, const Vector2 &p_offset) {
+	_set_tex_matrix_scale(p_tex);
+	if (p_scale != Vector2(1, 1) || p_offset != Vector2()) {
+		glMatrixMode(GL_TEXTURE);
+		glTranslatef(p_offset.x, p_offset.y, 0.0f);
+		glScalef(p_scale.x, p_scale.y, 1.0f);
+		glMatrixMode(GL_MODELVIEW);
+	}
+}
+
 static bool _ff_setup_texture_unit(RasterizerSceneGLFF *p_scene, GLenum p_gl_texture_unit, GLenum p_second_operand_source, RasterizerStorageGLFF::Texture *p_tex, int p_env_mode, int p_combine_func, int p_texgen_mode, const Vector3 &p_dot3_light_direction) {
 	if (p_scene->has_multitexture) {
 		glActiveTexture(p_gl_texture_unit);
@@ -2985,7 +3017,9 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 				glEnable(GL_TEXTURE_2D);
 				glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 				glBindTexture(GL_TEXTURE_2D, tex->tex_id);
-				_set_tex_matrix_scale(tex);
+				Vector2 uv_scale, uv_offset;
+				_material_uv_transform(mat, false, uv_scale, uv_offset);
+				_set_tex_matrix_uv(tex, uv_scale, uv_offset);
 				ur = surface->uvs.read();
 				glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 				glTexCoordPointer(2, GL_FLOAT, 0, ur.ptr());
@@ -3460,7 +3494,9 @@ static void _render_immediate_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 			glEnable(GL_TEXTURE_2D);
 			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 			glBindTexture(GL_TEXTURE_2D, tex->tex_id);
-			_set_tex_matrix_scale(tex);
+			Vector2 uv_scale, uv_offset;
+			_material_uv_transform(c.texture.is_valid() ? nullptr : mat, false, uv_scale, uv_offset);
+			_set_tex_matrix_uv(tex, uv_scale, uv_offset);
 			glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 			glTexCoordPointer(2, GL_FLOAT, 0, c.uvs.ptr());
 		} else {
@@ -3874,7 +3910,9 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				// leak into a following surface with no emission at all.
 				bool effective_emission_enabled = (mat && mat->ff_active) ? false : (shader && shader->emission_enabled);
 				Color total_emission(0, 0, 0, 1);
-				if (effective_emission_enabled && mat) {
+				// With a Multiply-operator emission texture all emission
+				// comes from the emission pass below.
+				if (effective_emission_enabled && mat && !(shader->emission_texture && shader->emission_op_mul)) {
 					total_emission = Color(mat->emission.r * mat->emission_energy, mat->emission.g * mat->emission_energy, mat->emission.b * mat->emission_energy, 1.0f);
 				}
 				// Background colour reflection (see _env_specular_weight()).
@@ -4125,7 +4163,11 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 					glEnable(GL_TEXTURE_2D);
 					glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 					glBindTexture(GL_TEXTURE_2D, tex->tex_id);
-					_set_tex_matrix_scale(tex); // godot-ports#42
+					{
+						Vector2 uv_scale, uv_offset;
+						_material_uv_transform(mat, false, uv_scale, uv_offset);
+						_set_tex_matrix_uv(tex, uv_scale, uv_offset); // godot-ports#42 + uv1_scale/offset
+					}
 					ur = surface->uvs.read();
 					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 					glTexCoordPointer(2, GL_FLOAT, 0, ur.ptr());
@@ -4292,6 +4334,58 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						} else {
 							glDisable(GL_BLEND);
 						}
+					}
+				}
+
+				// Emission texture: an extra additive draw (works on any GL),
+				// since Godot adds emission after lighting, untinted by the
+				// albedo. Add operator: the emission colour is already in
+				// GL_EMISSION and this adds texture * energy. Multiply: all
+				// of colour * texture * energy is drawn here.
+				if (effective_emission_enabled && mat && shader->emission_texture && (shader->emission_on_uv2 ? surface->has_uv2 : surface->has_uvs)) {
+					const Map<StringName, Variant>::Element *ET = mat->params.find("texture_emission");
+					RasterizerStorageGLFF::Texture *etex = ET ? storage->texture_owner.getornull(RID(ET->get())) : nullptr;
+					if (etex) {
+						etex = etex->get_ptr();
+					}
+					if (etex) {
+						float energy = mat->emission_energy;
+						Color c = shader->emission_op_mul ? Color(mat->emission.r * energy, mat->emission.g * energy, mat->emission.b * energy) : Color(energy, energy, energy);
+						if (has_multitexture) {
+							glActiveTexture(GL_TEXTURE0);
+							glClientActiveTexture(GL_TEXTURE0);
+						}
+						glDisable(GL_LIGHTING);
+						glDisable(GL_COLOR_MATERIAL);
+						glDisableClientState(GL_COLOR_ARRAY);
+						glColor4f(c.r, c.g, c.b, albedo.a);
+						glDisable(GL_ALPHA_TEST);
+						glEnable(GL_TEXTURE_2D);
+						glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+						glBindTexture(GL_TEXTURE_2D, etex->tex_id);
+						Vector2 uv_scale, uv_offset;
+						_material_uv_transform(mat, shader->emission_on_uv2, uv_scale, uv_offset);
+						_set_tex_matrix_uv(etex, uv_scale, uv_offset);
+						PoolVector<Vector2>::Read eur = shader->emission_on_uv2 ? surface->uv2.read() : surface->uvs.read();
+						glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+						glTexCoordPointer(2, GL_FLOAT, 0, eur.ptr());
+
+						glEnable(GL_BLEND);
+						glBlendEquation(GL_FUNC_ADD);
+						glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+						glDepthMask(GL_FALSE);
+						glDepthFunc(GL_LEQUAL);
+						_fog_set_color(GLFF_FOG_COLOR_BLACK);
+						if (surface->index_count > 0) {
+							GLenum index_type = (surface->vertex_count >= (1 << 16)) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+							PoolVector<uint8_t>::Read ir = surface->index_array.read();
+							glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
+						} else {
+							glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
+						}
+						_fog_set_color(GLFF_FOG_COLOR_ENV);
+						glDepthMask(surface_writes_depth ? GL_TRUE : GL_FALSE);
+						_set_tex_matrix_scale(nullptr);
 					}
 				}
 

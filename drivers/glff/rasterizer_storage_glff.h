@@ -375,6 +375,11 @@ public:
 		bool distance_fade_alpha;
 		// SpatialMaterial Grow ("VERTEX+=NORMAL*grow;"), applied on the CPU.
 		bool grow_enabled;
+		// SpatialMaterial emission texture (drawn as an additive pass),
+		// its operator (Multiply instead of Add) and "On UV2".
+		bool emission_texture;
+		bool emission_op_mul;
+		bool emission_on_uv2;
 		String code;
 		// Uniform declarations, parsed with the engine's ShaderLanguage
 		// only so ShaderMaterial can list/get/set its params. Never used
@@ -405,6 +410,9 @@ public:
 			shadows_disabled = false;
 			distance_fade_alpha = false;
 			grow_enabled = false;
+			emission_texture = false;
+			emission_op_mul = false;
+			emission_on_uv2 = false;
 		}
 	};
 	mutable RID_Owner<Shader> shader_owner;
@@ -477,6 +485,9 @@ public:
 		s->use_alpha_scissor = p_code.find("ALPHA_SCISSOR=alpha_scissor_threshold;") != -1;
 		s->emission_enabled = p_code.find("uniform vec4 emission : hint_color;") != -1;
 		s->grow_enabled = p_code.find("VERTEX+=NORMAL*grow;") != -1;
+		s->emission_texture = p_code.find("uniform sampler2D texture_emission") != -1;
+		s->emission_op_mul = p_code.find("EMISSION = (emission.rgb*emission_tex)*emission_energy;") != -1;
+		s->emission_on_uv2 = p_code.find("emission_tex = texture(texture_emission,base_uv2)") != -1 || p_code.find("emission_tex = triplanar_texture(texture_emission,uv2_power_normal") != -1;
 		s->distance_fade_alpha = p_code.find("ALPHA *= clamp(smoothstep(distance_fade_min, distance_fade_max, length(VERTEX)), 0.0, 1.0);") != -1;
 
 		// godot-ports#45: billboard_mode, same body-marker technique --
