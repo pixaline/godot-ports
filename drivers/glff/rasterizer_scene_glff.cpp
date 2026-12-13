@@ -855,6 +855,226 @@ static RasterizerStorageGLFF::Shader *_instance_first_shader(RasterizerStorageGL
 	return (mat && mat->shader.is_valid()) ? p_storage->shader_owner.getornull(mat->shader) : nullptr;
 }
 
+// Per-object light selection. GL 1.2 only guarantees GL_LIGHT0-7, so like
+// GLES2 (which binds lights per draw) lights are chosen per instance:
+// directional lights keep fixed slots for the whole frame, and the other
+// slots go to the omni/spot lights the engine paired with the instance
+// (InstanceBase::light_instances), strongest at the instance's origin
+// first. Light cull masks are honoured. A slot is only reconfigured when
+// its light changes.
+//
+// GL_POSITION/GL_SPOT_DIRECTION are transformed by the current modelview,
+// so configure() and apply() must run while the modelview is the view
+// matrix, i.e. between instances.
+struct _GLFFLightSetup {
+	static const int MAX_SLOTS = 8;
+	static const int MAX_DIRECTIONAL = 4;
+
+	RasterizerSceneGLFF *scene;
+	RasterizerStorageGLFF *storage;
+
+	int dir_count;
+	uint32_t dir_cull_mask[MAX_DIRECTIONAL];
+	bool has_omni_spot;
+	// Slot whose light is kept off (the primary shadow light during an
+	// additive base pass, see render_scene()). -1 for none.
+	int suppressed_slot;
+
+	const RasterizerSceneGLFF::LightInstance *slot_light[MAX_SLOTS];
+	bool slot_enabled[MAX_SLOTS];
+
+	_GLFFLightSetup(RasterizerSceneGLFF *p_scene, RasterizerStorageGLFF *p_storage) {
+		scene = p_scene;
+		storage = p_storage;
+		dir_count = 0;
+		has_omni_spot = false;
+		suppressed_slot = -1;
+		for (int i = 0; i < MAX_SLOTS; i++) {
+			slot_light[i] = nullptr;
+			slot_enabled[i] = false;
+			glDisable(GL_LIGHT0 + i);
+		}
+	}
+
+	bool has_lights() const { return dir_count > 0 || has_omni_spot; }
+
+	static void configure(GLenum p_gl_light, const RasterizerSceneGLFF::LightInstance *p_li, const RasterizerStorageGLFF::Light *p_light) {
+		float energy = p_light->param[VS::LIGHT_PARAM_ENERGY] * (p_light->negative ? -1.0f : 1.0f);
+		float spec = p_light->param[VS::LIGHT_PARAM_SPECULAR];
+		GLfloat diffuse[4] = { p_light->color.r * energy, p_light->color.g * energy, p_light->color.b * energy, 1.0f };
+		GLfloat specular[4] = { diffuse[0] * spec, diffuse[1] * spec, diffuse[2] * spec, 1.0f };
+		GLfloat zero[4] = { 0, 0, 0, 1 };
+		glLightfv(p_gl_light, GL_DIFFUSE, diffuse);
+		glLightfv(p_gl_light, GL_SPECULAR, specular);
+		glLightfv(p_gl_light, GL_AMBIENT, zero);
+
+		GLfloat pos[4];
+		if (p_light->type == VS::LIGHT_DIRECTIONAL) {
+			// Godot directional lights shine along their transform's -Z;
+			// GL's directional light position is the direction *toward*
+			// the light, i.e. the opposite (+Z) of that.
+			Vector3 dir = p_li->transform.basis.xform(Vector3(0, 0, 1)).normalized();
+			pos[0] = dir.x;
+			pos[1] = dir.y;
+			pos[2] = dir.z;
+			pos[3] = 0.0f;
+			glLightf(p_gl_light, GL_SPOT_CUTOFF, 180.0f);
+			glLightf(p_gl_light, GL_CONSTANT_ATTENUATION, 1.0f);
+			glLightf(p_gl_light, GL_LINEAR_ATTENUATION, 0.0f);
+			glLightf(p_gl_light, GL_QUADRATIC_ATTENUATION, 0.0f);
+		} else {
+			Vector3 origin = p_li->transform.origin;
+			pos[0] = origin.x;
+			pos[1] = origin.y;
+			pos[2] = origin.z;
+			pos[3] = 1.0f;
+			// Godot: (1 - d/range)^attenuation, zero at range. GL can only
+			// do 1/(1 + q*d^2); q is picked so both curves agree at half
+			// range (and GL keeps a faint tail past it).
+			float range = MAX(p_light->param[VS::LIGHT_PARAM_RANGE], 0.01f);
+			float decay = MAX(p_light->param[VS::LIGHT_PARAM_ATTENUATION], 0.01f);
+			float q = 4.0f * (Math::pow(2.0f, decay) - 1.0f) / (range * range);
+			glLightf(p_gl_light, GL_CONSTANT_ATTENUATION, 1.0f);
+			glLightf(p_gl_light, GL_LINEAR_ATTENUATION, 0.0f);
+			glLightf(p_gl_light, GL_QUADRATIC_ATTENUATION, q);
+			if (p_light->type == VS::LIGHT_SPOT) {
+				Vector3 spot_dir = p_li->transform.basis.xform(Vector3(0, 0, -1)).normalized();
+				GLfloat sdir[3] = { spot_dir.x, spot_dir.y, spot_dir.z };
+				glLightfv(p_gl_light, GL_SPOT_DIRECTION, sdir);
+				float cutoff_deg = CLAMP(p_light->param[VS::LIGHT_PARAM_SPOT_ANGLE], 0.1f, 90.0f);
+				glLightf(p_gl_light, GL_SPOT_CUTOFF, cutoff_deg);
+				// Godot: 1 - rim^spot_attenuation, rim = (1 - cos a) /
+				// (1 - cos cutoff). GL: cos(a)^exponent. Match at half the
+				// cone angle.
+				float cos_cut = Math::cos(Math::deg2rad(cutoff_deg));
+				float cos_half = Math::cos(Math::deg2rad(cutoff_deg * 0.5f));
+				float rim = (1.0f - cos_half) / MAX(1.0f - cos_cut, 0.0001f);
+				float target = 1.0f - Math::pow(rim, MAX(p_light->param[VS::LIGHT_PARAM_SPOT_ATTENUATION], 0.01f));
+				float exponent = 128.0f;
+				if (target > 0.0001f && cos_half < 0.99999f) {
+					exponent = CLAMP(Math::log(target) / Math::log(cos_half), 0.0f, 128.0f);
+				}
+				glLightf(p_gl_light, GL_SPOT_EXPONENT, exponent);
+			} else {
+				glLightf(p_gl_light, GL_SPOT_CUTOFF, 180.0f);
+			}
+		}
+		glLightfv(p_gl_light, GL_POSITION, pos);
+	}
+
+	// Directional lights into the first slots. Returns the first directional
+	// light (the primary one), or null.
+	const RasterizerSceneGLFF::LightInstance *begin(RID *p_lights, int p_count) {
+		const RasterizerSceneGLFF::LightInstance *primary = nullptr;
+		for (int i = 0; i < p_count; i++) {
+			RasterizerSceneGLFF::LightInstance *li = scene->light_instance_owner.getornull(p_lights[i]);
+			RasterizerStorageGLFF::Light *light = li ? storage->light_owner.getornull(li->light) : nullptr;
+			if (!light) {
+				continue;
+			}
+			if (light->type != VS::LIGHT_DIRECTIONAL) {
+				has_omni_spot = true;
+				continue;
+			}
+			if (dir_count >= MAX_DIRECTIONAL) {
+				continue;
+			}
+			configure(GL_LIGHT0 + dir_count, li, light);
+			slot_light[dir_count] = li;
+			dir_cull_mask[dir_count] = light->cull_mask;
+			if (!primary) {
+				primary = li;
+			}
+			dir_count++;
+		}
+		return primary;
+	}
+
+	_FORCE_INLINE_ void _set_slot_enabled(int p_slot, bool p_enabled) {
+		if (slot_enabled[p_slot] != p_enabled) {
+			slot_enabled[p_slot] = p_enabled;
+			if (p_enabled) {
+				glEnable(GL_LIGHT0 + p_slot);
+			} else {
+				glDisable(GL_LIGHT0 + p_slot);
+			}
+		}
+	}
+
+	// Enable the lights affecting p_instance. With p_omni_spot false only
+	// the directional slots are considered.
+	void apply(const RasterizerScene::InstanceBase *p_instance, bool p_omni_spot = true) {
+		for (int i = 0; i < dir_count; i++) {
+			_set_slot_enabled(i, i != suppressed_slot && (dir_cull_mask[i] & p_instance->layer_mask));
+		}
+
+		int free_slots = MAX_SLOTS - dir_count;
+		const RasterizerSceneGLFF::LightInstance *chosen[MAX_SLOTS];
+		const RasterizerStorageGLFF::Light *chosen_light[MAX_SLOTS];
+		float chosen_score[MAX_SLOTS];
+		int chosen_count = 0;
+
+		if (p_omni_spot && free_slots > 0) {
+			Vector3 at = p_instance->transform.origin;
+			for (int i = 0; i < p_instance->light_instances.size(); i++) {
+				const RasterizerSceneGLFF::LightInstance *li = scene->light_instance_owner.getornull(p_instance->light_instances[i]);
+				const RasterizerStorageGLFF::Light *light = li ? storage->light_owner.getornull(li->light) : nullptr;
+				if (!light || light->type == VS::LIGHT_DIRECTIONAL || !(light->cull_mask & p_instance->layer_mask)) {
+					continue;
+				}
+				float range = MAX(light->param[VS::LIGHT_PARAM_RANGE], 0.01f);
+				float nd = MIN(li->transform.origin.distance_to(at) / range, 1.0f);
+				float score = Math::abs(light->param[VS::LIGHT_PARAM_ENERGY]) * light->color.get_v() * (1.05f - nd);
+
+				// Keep the free_slots best, sorted by descending score.
+				int pos = chosen_count;
+				while (pos > 0 && chosen_score[pos - 1] < score) {
+					pos--;
+				}
+				if (pos >= free_slots) {
+					continue;
+				}
+				int last = MIN(chosen_count, free_slots - 1);
+				for (int k = last; k > pos; k--) {
+					chosen[k] = chosen[k - 1];
+					chosen_light[k] = chosen_light[k - 1];
+					chosen_score[k] = chosen_score[k - 1];
+				}
+				chosen[pos] = li;
+				chosen_light[pos] = light;
+				chosen_score[pos] = score;
+				chosen_count = MIN(chosen_count + 1, free_slots);
+			}
+		}
+
+		for (int i = 0; i < free_slots; i++) {
+			int slot = dir_count + i;
+			if (i < chosen_count) {
+				if (slot_light[slot] != chosen[i]) {
+					configure(GL_LIGHT0 + slot, chosen[i], chosen_light[i]);
+					slot_light[slot] = chosen[i];
+				}
+				_set_slot_enabled(slot, true);
+			} else {
+				_set_slot_enabled(slot, false);
+			}
+		}
+	}
+
+	// Only p_slot on (the relight pass's additive draw).
+	void apply_only(int p_slot) {
+		for (int i = 0; i < MAX_SLOTS; i++) {
+			_set_slot_enabled(i, i == p_slot);
+		}
+	}
+
+	void disable_all() {
+		for (int i = 0; i < MAX_SLOTS; i++) {
+			_set_slot_enabled(i, false);
+		}
+	}
+};
+
 static void _build_shadow_topology_if_needed(RasterizerStorageGLFF::Surface *p_surface) {
 	if (p_surface->shadow_topology_built) {
 		return;
@@ -1900,7 +2120,7 @@ static const int SHADOW_VOLUME_CACHE_MAX_ENTRIES = 256;
 // hitting real geometry. p_light_dir_world is GL's own light-position
 // convention already used elsewhere in this file: the direction FROM a
 // surface TOWARD the light, not the direction the light travels.
-static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage, GLenum p_gl_light, const Vector3 &p_light_dir_world, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, RasterizerScene::InstanceBase **p_cull_result, int p_cull_count, bool p_subtractive, const Color &p_ambient_color, int p_max_distance_casters, int p_max_priority_casters) {
+static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage, _GLFFLightSetup *p_light_setup, GLenum p_gl_light, const Vector3 &p_light_dir_world, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, RasterizerScene::InstanceBase **p_cull_result, int p_cull_count, bool p_subtractive, const Color &p_ambient_color, int p_max_distance_casters, int p_max_priority_casters) {
 	if (shadow_volume_cache.size() > SHADOW_VOLUME_CACHE_MAX_ENTRIES) {
 		shadow_volume_cache.clear();
 	}
@@ -2329,13 +2549,17 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 	// side instead of drawn everywhere. No subtraction anywhere, so no
 	// cancellation risk, and still exactly one extra draw -- the existing
 	// correction pass just does a different thing now, not a new one.
+	// Subtractive: every light affecting the instance except this one,
+	// applied per instance below. Additive: this light only (the base pass
+	// already drew the others).
+	const int primary_slot = p_gl_light - GL_LIGHT0;
 	if (subtractive) {
-		glDisable(p_gl_light);
+		p_light_setup->suppressed_slot = primary_slot;
 		glDisable(GL_BLEND);
 		GLfloat real_amb[4] = { p_ambient_color.r, p_ambient_color.g, p_ambient_color.b, 1.0f };
 		glLightModelfv(GL_LIGHT_MODEL_AMBIENT, real_amb);
 	} else {
-		glEnable(p_gl_light);
+		p_light_setup->apply_only(primary_slot);
 		glEnable(GL_BLEND);
 		glBlendEquation(GL_FUNC_ADD);
 		glBlendFunc(GL_ONE, GL_ONE);
@@ -2417,6 +2641,14 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 					continue;
 				}
 			}
+		}
+
+		// Not lit by this light at all (cull mask): nothing to correct.
+		if (!(p_light_setup->dir_cull_mask[primary_slot] & instance->layer_mask)) {
+			continue;
+		}
+		if (subtractive) {
+			p_light_setup->apply(instance);
 		}
 
 		bool matrix_pushed = false;
@@ -2582,7 +2814,8 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 		}
 	}
 	glDisable(GL_STENCIL_TEST);
-	glDisable(p_gl_light);
+	p_light_setup->suppressed_slot = -1;
+	p_light_setup->disable_all();
 	glDisable(GL_POLYGON_OFFSET_FILL);
 	glDepthFunc(GL_LEQUAL);
 	glDepthMask(GL_TRUE);
@@ -2638,7 +2871,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 // receive the #26 shadow-volume pass or the #23 baked-lightmap pass
 // (both scoped to INSTANCE_MESH only, and neither is a common particle
 // use case).
-static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, RasterizerScene::InstanceBase **p_cull_result, int p_cull_count, int p_max_lights) {
+static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, _GLFFLightSetup *p_light_setup, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, RasterizerScene::InstanceBase **p_cull_result, int p_cull_count, int p_max_lights) {
 	for (int i = 0; i < p_cull_count; i++) {
 		RasterizerScene::InstanceBase *instance = p_cull_result[i];
 		if (!instance->visible || instance->base_type != VS::INSTANCE_MULTIMESH) {
@@ -2669,6 +2902,7 @@ static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, const 
 			glDisable(GL_LIGHTING);
 		} else {
 			glEnable(GL_LIGHTING);
+			p_light_setup->apply(instance);
 		}
 
 		Color albedo = mat ? mat->albedo : Color(1, 1, 1, 1);
@@ -2999,79 +3233,29 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	int primary_light_max_distance_casters = 3;
 	int primary_light_max_priority_casters = 8;
 
-	int max_lights = MIN(p_light_cull_count, 8);
-	bool scene_lit = max_lights > 0 || env_without_sky;
+	// Lights are assigned to GL_LIGHT0-7 per instance (_GLFFLightSetup);
+	// directional lights take the first slots for the whole frame.
+	_GLFFLightSetup light_setup(this, storage);
+	const LightInstance *primary_li = light_setup.begin(p_light_cull_result, p_light_cull_count);
+	if (primary_li) {
+		const RasterizerStorageGLFF::Light *light = storage->light_owner.getornull(primary_li->light);
+		has_primary_directional_light = true;
+		primary_directional_light_dir_world = primary_li->transform.basis.xform(Vector3(0, 0, 1)).normalized();
+		primary_shadow_gl_light = GL_LIGHT0; // begin() puts it in slot 0
+		primary_light_casts_shadow = light->shadow_enabled;
+		primary_light_relight_subtractive = light->shadow_relight_mode == VS::SHADOW_RELIGHT_MODE_SUBTRACTIVE;
+		primary_light_max_distance_casters = light->shadow_max_distance_casters;
+		primary_light_max_priority_casters = light->shadow_max_priority_casters;
+	}
+
+	bool scene_lit = light_setup.has_lights() || env_without_sky;
 	if (scene_lit) {
 		glEnable(GL_LIGHTING);
 		glEnable(GL_NORMALIZE);
 		GLfloat amb[4] = { ambient_color.r, ambient_color.g, ambient_color.b, 1.0f };
 		glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb);
-
-		for (int i = 0; i < max_lights; i++) {
-			GLenum gl_light = GL_LIGHT0 + i;
-			LightInstance *li = light_instance_owner.getornull(p_light_cull_result[i]);
-			RasterizerStorageGLFF::Light *light = li ? storage->light_owner.getornull(li->light) : nullptr;
-			if (!light) {
-				glDisable(gl_light);
-				continue;
-			}
-
-			glEnable(gl_light);
-
-			float energy = light->param[VS::LIGHT_PARAM_ENERGY];
-			GLfloat diffuse[4] = { light->color.r * energy, light->color.g * energy, light->color.b * energy, 1.0f };
-			GLfloat zero[4] = { 0, 0, 0, 1 };
-			glLightfv(gl_light, GL_DIFFUSE, diffuse);
-			glLightfv(gl_light, GL_SPECULAR, diffuse);
-			glLightfv(gl_light, GL_AMBIENT, zero);
-
-			GLfloat pos[4];
-			if (light->type == VS::LIGHT_DIRECTIONAL) {
-				// Godot directional lights shine along their transform's -Z;
-				// GL's directional light position is the direction *toward*
-				// the light, i.e. the opposite (+Z) of that.
-				Vector3 dir = li->transform.basis.xform(Vector3(0, 0, 1));
-				pos[0] = dir.x;
-				pos[1] = dir.y;
-				pos[2] = dir.z;
-				pos[3] = 0.0f;
-				glLightf(gl_light, GL_SPOT_CUTOFF, 180.0f);
-				if (!has_primary_directional_light) {
-					has_primary_directional_light = true;
-					primary_directional_light_dir_world = dir;
-					primary_shadow_gl_light = gl_light;
-					primary_light_casts_shadow = light->shadow_enabled;
-					primary_light_relight_subtractive = light->shadow_relight_mode == VS::SHADOW_RELIGHT_MODE_SUBTRACTIVE;
-					primary_light_max_distance_casters = light->shadow_max_distance_casters;
-					primary_light_max_priority_casters = light->shadow_max_priority_casters;
-				}
-			} else {
-				Vector3 origin = li->transform.origin;
-				pos[0] = origin.x;
-				pos[1] = origin.y;
-				pos[2] = origin.z;
-				pos[3] = 1.0f;
-				float range = MAX(light->param[VS::LIGHT_PARAM_RANGE], 0.01f);
-				glLightf(gl_light, GL_CONSTANT_ATTENUATION, 1.0f);
-				glLightf(gl_light, GL_LINEAR_ATTENUATION, 0.0f);
-				glLightf(gl_light, GL_QUADRATIC_ATTENUATION, 1.0f / (range * range));
-				if (light->type == VS::LIGHT_SPOT) {
-					Vector3 spot_dir = li->transform.basis.xform(Vector3(0, 0, -1));
-					GLfloat sdir[3] = { spot_dir.x, spot_dir.y, spot_dir.z };
-					glLightfv(gl_light, GL_SPOT_DIRECTION, sdir);
-					glLightf(gl_light, GL_SPOT_CUTOFF, CLAMP(Math::rad2deg(light->param[VS::LIGHT_PARAM_SPOT_ANGLE]), 0.0f, 90.0f));
-					glLightf(gl_light, GL_SPOT_EXPONENT, light->param[VS::LIGHT_PARAM_SPOT_ATTENUATION] * 128.0f);
-				} else {
-					glLightf(gl_light, GL_SPOT_CUTOFF, 180.0f);
-				}
-			}
-			glLightfv(gl_light, GL_POSITION, pos);
-		}
 	} else {
 		glDisable(GL_LIGHTING);
-	}
-	for (int i = max_lights; i < 8; i++) {
-		glDisable(GL_LIGHT0 + i);
 	}
 
 	// godot-ports#26: the base pass below must NOT include the shadow-
@@ -3084,7 +3268,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// everything is drawn fully lit here, and the second pass subtracts
 	// this light's contribution back out only where shadowed instead.
 	if (primary_light_casts_shadow && !primary_light_relight_subtractive) {
-		glDisable(primary_shadow_gl_light);
+		light_setup.suppressed_slot = primary_shadow_gl_light - GL_LIGHT0;
 	}
 
 	// Two passes: real (depth-tested) scene content first, then anything
@@ -3147,6 +3331,11 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 
 			bool matrix_pushed = false;
 			int matrix_key = 0;
+
+			// Lights for this instance; the modelview is the view matrix here.
+			if (scene_lit) {
+				light_setup.apply(instance);
+			}
 
 			// godot-ports#34: real LightmapCapture ambient. lightmap_capture_data
 			// is 12 real captured colors (one per fixed cone-trace direction,
@@ -3693,7 +3882,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// full account. Placed alongside the main opaque/on-top passes (same
 	// ambient/ambient-restore state already active), before the shadow and
 	// glow passes so particles are visible in a glow capture too.
-	_render_multimesh_instances(storage, p_cam_transform, p_cam_projection, p_cull_result, p_cull_count, scene_lit ? MAX(max_lights, 1) : 0);
+	_render_multimesh_instances(storage, &light_setup, p_cam_transform, p_cam_projection, p_cull_result, p_cull_count, scene_lit ? 1 : 0);
 
 	// godot-ports#26: real stencil-shadow-volume pass + additive relight
 	// for the one primary shadow-casting DirectionalLight, if any. Must
@@ -3706,7 +3895,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	glDepthMask(GL_TRUE);
 
 	if (primary_light_casts_shadow) {
-		_render_primary_shadow_and_relight(storage, primary_shadow_gl_light, primary_directional_light_dir_world, p_cam_transform, p_cam_projection, p_cull_result, p_cull_count, primary_light_relight_subtractive, ambient_color, primary_light_max_distance_casters, primary_light_max_priority_casters);
+		_render_primary_shadow_and_relight(storage, &light_setup, primary_shadow_gl_light, primary_directional_light_dir_world, p_cam_transform, p_cam_projection, p_cull_result, p_cull_count, primary_light_relight_subtractive, ambient_color, primary_light_max_distance_casters, primary_light_max_priority_casters);
 	}
 
 	// godot-ports#31: capture+blur+blend the fully-composited opaque/
@@ -3724,6 +3913,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	glDisableClientState(GL_NORMAL_ARRAY);
 	glDisableClientState(GL_COLOR_ARRAY);
 	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	light_setup.disable_all();
 	glDisable(GL_LIGHTING);
 	glDisable(GL_TEXTURE_2D);
 	glDisable(GL_BLEND);
