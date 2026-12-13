@@ -203,8 +203,6 @@ void RasterizerGLFF::set_boot_image(const Ref<Image> &p_image, const Color &p_co
 	RasterizerStorageGLFF::Texture *t = storage->texture_owner.getornull(texture);
 
 	if (t) {
-		float u = 1.0f, v = 1.0f;
-		t->get_uv_scale(u, v);
 
 		glMatrixMode(GL_PROJECTION);
 		glLoadIdentity();
@@ -218,7 +216,9 @@ void RasterizerGLFF::set_boot_image(const Ref<Image> &p_image, const Color &p_co
 		glEnable(GL_BLEND);
 		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 		glEnable(GL_TEXTURE_2D);
-		glBindTexture(GL_TEXTURE_2D, t->tex_id);
+		glff_bind_texture(t); // uploads it, settling its storage size
+		float u = 1.0f, v = 1.0f;
+		t->get_uv_scale(u, v);
 		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 		glColor4f(1, 1, 1, 1);
 

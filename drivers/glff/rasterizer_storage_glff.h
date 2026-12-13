@@ -107,6 +107,13 @@ public:
 		// wrapping and mip levels cover the whole image. UVs then need no
 		// scale.
 		bool gl_resized_pot;
+		// Upload on first use: texture_set_data() only keeps the image
+		// (cached_image) and the GL upload happens at the first
+		// glff_bind_texture(), so textures GLFF never samples (normal maps,
+		// roughness maps, ...) take no video memory. gl_storage_allocated
+		// is false until GL storage exists.
+		bool upload_pending;
+		bool gl_storage_allocated;
 		// Mip levels uploaded (1 = base only). The mipmap min filter is
 		// only used when the full chain is present.
 		int gl_mipmap_levels;
@@ -151,6 +158,8 @@ public:
 			gl_alloc_width = gl_alloc_height = 0;
 			gl_resized_pot = false;
 			gl_mipmap_levels = 1;
+			upload_pending = false;
+			gl_storage_allocated = false;
 			proxy = nullptr;
 		}
 
@@ -180,6 +189,12 @@ public:
 		bool has_anisotropic; // GL_EXT_texture_filter_anisotropic
 		float anisotropic_level;
 		bool has_s3tc; // GL_EXT_texture_compression_s3tc + GL 1.3 glCompressedTexImage2D
+		// rendering/quality/gl_fixed_function/*: texture budget and upload.
+		int size_limit; // max_texture_size, 0 = GPU limit
+		bool use_16bit; // 16_bit_textures, for mipmapped (3D) textures
+		bool upload_on_first_use;
+		// Effective size cap.
+		int max_size() const { return size_limit > 0 ? MIN(size_limit, max_texture_size) : max_texture_size; }
 
 		TextureConfig() {
 			max_texture_size = 1024; // GL 1.2 minimum is 64; set from GL in initialize()
@@ -187,11 +202,18 @@ public:
 			has_anisotropic = false;
 			anisotropic_level = 1.0f;
 			has_s3tc = false;
+			size_limit = 0;
+			use_16bit = false;
+			upload_on_first_use = true;
 		}
 	} texture_config;
 
 	void _texture_apply_params(Texture *p_texture);
 	bool _texture_upload_compressed(Texture *p_texture, const Ref<Image> &p_image, int p_level);
+	void _texture_upload(Texture *p_texture, const Ref<Image> &p_image, int p_level);
+	static RasterizerStorageGLFF *singleton;
+	// Called by glff_bind_texture() for a texture with upload_pending.
+	void texture_upload_pending(Texture *p_texture);
 
 	virtual RID texture_create();
 	virtual void texture_allocate(RID p_texture, int p_width, int p_height, int p_depth_3d, Image::Format p_format, VS::TextureType p_type, uint32_t p_flags = VS::TEXTURE_FLAGS_DEFAULT);
@@ -2223,6 +2245,10 @@ public:
 			case GL_RGB:
 				bpp = 3;
 				break;
+			case GL_RGBA4:
+			case GL_RGB5:
+				bpp = 2;
+				break;
 			default:
 				bpp = 4;
 				break;
@@ -2287,6 +2313,15 @@ static _FORCE_INLINE_ void glff_draw_elements(GLenum p_mode, GLsizei p_count, GL
 	RasterizerStorageGLFF::render_info.vertices_count += p_count;
 	glDrawElements(p_mode, p_count, p_type, p_indices);
 }
+// Binds a texture for drawing, uploading it first if its upload was
+// deferred (Texture::upload_pending). Use for every texture GLFF samples.
+static _FORCE_INLINE_ void glff_bind_texture(RasterizerStorageGLFF::Texture *p_texture) {
+	if (p_texture->upload_pending) {
+		RasterizerStorageGLFF::singleton->texture_upload_pending(p_texture);
+	}
+	glBindTexture(GL_TEXTURE_2D, p_texture->tex_id);
+}
+
 // Buffer binding, tracked (see RasterizerStorageGLFF::vbo_enabled).
 static _FORCE_INLINE_ void glff_bind_array_buffer(GLuint p_buffer) {
 	if (RasterizerStorageGLFF::vbo_enabled && RasterizerStorageGLFF::bound_array_buffer != p_buffer) {

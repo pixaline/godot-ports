@@ -223,7 +223,7 @@ static bool _ff_setup_texture_unit(RasterizerSceneGLFF *p_scene, GLenum p_gl_tex
 	}
 
 	glEnable(GL_TEXTURE_2D);
-	glBindTexture(GL_TEXTURE_2D, p_tex->tex_id);
+	glff_bind_texture(p_tex);
 	_set_tex_matrix_scale(p_tex);
 
 	if (p_env_mode == 4 /* ENV_COMBINE */ && p_scene->has_texture_env_combine) {
@@ -398,7 +398,7 @@ static void _draw_skybox(RasterizerStorageGLFF *p_storage, const Transform &p_ca
 	glDisableClientState(GL_NORMAL_ARRAY);
 
 	glEnable(GL_TEXTURE_2D);
-	glBindTexture(GL_TEXTURE_2D, tex->tex_id);
+	glff_bind_texture(tex);
 	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
 
 	// godot-ports#42: rescale for a non-POT panorama texture (godot-ports#40
@@ -3016,7 +3016,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 			if (textured) {
 				glEnable(GL_TEXTURE_2D);
 				glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-				glBindTexture(GL_TEXTURE_2D, tex->tex_id);
+				glff_bind_texture(tex);
 				Vector2 uv_scale, uv_offset;
 				_material_uv_transform(mat, false, uv_scale, uv_offset);
 				_set_tex_matrix_uv(tex, uv_scale, uv_offset);
@@ -3285,7 +3285,7 @@ static void _render_multimesh_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 		if (textured) {
 			glEnable(GL_TEXTURE_2D);
 			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-			glBindTexture(GL_TEXTURE_2D, tex->tex_id);
+			glff_bind_texture(tex);
 		} else {
 			glDisable(GL_TEXTURE_2D);
 		}
@@ -3654,7 +3654,7 @@ static void _render_immediate_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 		if (tex && c.uvs.size() == count) {
 			glEnable(GL_TEXTURE_2D);
 			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-			glBindTexture(GL_TEXTURE_2D, tex->tex_id);
+			glff_bind_texture(tex);
 			Vector2 uv_scale, uv_offset;
 			_material_uv_transform(c.texture.is_valid() ? nullptr : mat, false, uv_scale, uv_offset);
 			_set_tex_matrix_uv(tex, uv_scale, uv_offset);
@@ -4352,7 +4352,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				} else if (tex && shader && shader->uv1_triplanar) {
 					glEnable(GL_TEXTURE_2D);
 					glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-					glBindTexture(GL_TEXTURE_2D, tex->tex_id);
+					glff_bind_texture(tex);
 					_set_tex_matrix_scale(tex); // godot-ports#42
 					_build_triplanar_uvs(triplanar_uvs, surface, mat, shader->world_vertex_coords, instance->transform);
 					ur = triplanar_uvs.read();
@@ -4361,7 +4361,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				} else if (surface->has_uvs && tex) {
 					glEnable(GL_TEXTURE_2D);
 					glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-					glBindTexture(GL_TEXTURE_2D, tex->tex_id);
+					glff_bind_texture(tex);
 					{
 						Vector2 uv_scale, uv_offset;
 						_material_uv_transform(mat, false, uv_scale, uv_offset);
@@ -4444,7 +4444,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						glActiveTexture(GL_TEXTURE0);
 						glClientActiveTexture(GL_TEXTURE0);
 						glEnable(GL_TEXTURE_2D);
-						glBindTexture(GL_TEXTURE_2D, lightmap_tex->tex_id);
+						glff_bind_texture(lightmap_tex);
 						glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
 						glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 						glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV2, u2r.ptr()));
@@ -4552,7 +4552,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						glDisable(GL_ALPHA_TEST);
 						glEnable(GL_TEXTURE_2D);
 						glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-						glBindTexture(GL_TEXTURE_2D, etex->tex_id);
+						glff_bind_texture(etex);
 						Vector2 uv_scale, uv_offset;
 						_material_uv_transform(mat, shader->emission_on_uv2, uv_scale, uv_offset);
 						_set_tex_matrix_uv(etex, uv_scale, uv_offset);

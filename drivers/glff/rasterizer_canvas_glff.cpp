@@ -191,11 +191,11 @@ static void _draw_canvas_light(RasterizerStorageGLFF *p_storage, RasterizerCanva
 	float hw = tex->width * p_light->scale * 0.5f;
 	float hh = tex->height * p_light->scale * 0.5f;
 	GLfloat verts[8] = { -hw, -hh, hw, -hh, hw, hh, -hw, hh };
+	glff_bind_texture(tex); // first: uploads it, settling its storage size
 	float scale_u, scale_v;
 	_get_tex_uv_scale(tex, scale_u, scale_v);
 	GLfloat uvs[8] = { 0, 0, scale_u, 0, scale_u, scale_v, 0, scale_v };
 
-	glBindTexture(GL_TEXTURE_2D, tex->tex_id);
 	glEnable(GL_TEXTURE_2D);
 	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 	glEnableClientState(GL_VERTEX_ARRAY);
@@ -369,7 +369,7 @@ static void _canvas_bind_mesh_texture(RasterizerStorageGLFF::Texture *p_tex) {
 	glLoadIdentity();
 	if (p_tex) {
 		glEnable(GL_TEXTURE_2D);
-		glBindTexture(GL_TEXTURE_2D, p_tex->tex_id);
+		glff_bind_texture(p_tex);
 		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 		float su, sv;
 		p_tex->get_uv_scale(su, sv);
@@ -678,7 +678,7 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 					}
 					if (tex) {
 						glEnable(GL_TEXTURE_2D);
-						glBindTexture(GL_TEXTURE_2D, tex->tex_id);
+						glff_bind_texture(tex);
 						glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 					} else {
 						glDisable(GL_TEXTURE_2D);
@@ -758,7 +758,7 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 					}
 					if (tex) {
 						glEnable(GL_TEXTURE_2D);
-						glBindTexture(GL_TEXTURE_2D, tex->tex_id);
+						glff_bind_texture(tex);
 						glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 					} else {
 						glDisable(GL_TEXTURE_2D);
@@ -843,7 +843,7 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 					}
 					if (tex) {
 						glEnable(GL_TEXTURE_2D);
-						glBindTexture(GL_TEXTURE_2D, tex->tex_id);
+						glff_bind_texture(tex);
 						glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 					} else {
 						glDisable(GL_TEXTURE_2D);
@@ -952,7 +952,7 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 					}
 					if (tex) {
 						glEnable(GL_TEXTURE_2D);
-						glBindTexture(GL_TEXTURE_2D, tex->tex_id);
+						glff_bind_texture(tex);
 						glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 					} else {
 						glDisable(GL_TEXTURE_2D);
@@ -1013,7 +1013,7 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 						}
 						if (tex) {
 							glEnable(GL_TEXTURE_2D);
-							glBindTexture(GL_TEXTURE_2D, tex->tex_id);
+							glff_bind_texture(tex);
 							glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 						} else {
 							glDisable(GL_TEXTURE_2D);

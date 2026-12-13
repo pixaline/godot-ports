@@ -25,6 +25,7 @@ RasterizerStorageGLFF::RenderInfo RasterizerStorageGLFF::render_info;
 RasterizerStorageGLFF::RenderInfo RasterizerStorageGLFF::render_info_final;
 uint64_t RasterizerStorageGLFF::texture_mem_used = 0;
 bool RasterizerStorageGLFF::vbo_enabled = false;
+RasterizerStorageGLFF *RasterizerStorageGLFF::singleton = nullptr;
 GLuint RasterizerStorageGLFF::bound_array_buffer = 0;
 GLuint RasterizerStorageGLFF::bound_element_buffer = 0;
 uint64_t RasterizerStorageGLFF::vertex_mem_used = 0;
@@ -235,10 +236,19 @@ void RasterizerStorageGLFF::texture_allocate(RID p_texture, int p_width, int p_h
 	// real pixels later, and decides between padded and resized storage.
 	// Mip levels are generated on the CPU there (strict GL 1.2 has no
 	// SGIS_generate_mipmap/glGenerateMipmap).
-	glTexImage2D(GL_TEXTURE_2D, 0, gl_internal_format, texture->gl_alloc_width, texture->gl_alloc_height, 0, gl_format, gl_type, nullptr);
-	track_texture_mem(texture->gl_mem_size, estimate_gl_mem(texture->gl_alloc_width, texture->gl_alloc_height, gl_internal_format, false));
+	// With upload on first use, storage is only created at the upload
+	// (render targets are always allocated now).
 	texture->gl_resized_pot = false;
 	texture->gl_mipmap_levels = 1;
+	texture->upload_pending = false;
+	if (texture_config.upload_on_first_use && !texture->is_render_target) {
+		texture->gl_storage_allocated = false;
+		track_texture_mem(texture->gl_mem_size, 0);
+	} else {
+		glTexImage2D(GL_TEXTURE_2D, 0, gl_internal_format, texture->gl_alloc_width, texture->gl_alloc_height, 0, gl_format, gl_type, nullptr);
+		texture->gl_storage_allocated = true;
+		track_texture_mem(texture->gl_mem_size, estimate_gl_mem(texture->gl_alloc_width, texture->gl_alloc_height, gl_internal_format, false));
+	}
 
 	_texture_apply_params(texture);
 }
@@ -273,11 +283,26 @@ void RasterizerStorageGLFF::_texture_apply_params(Texture *p_texture) {
 	}
 }
 
+// First mip level of a mipmapped image within the size cap (0 if the base
+// level fits). Dropping levels keeps compressed data compressed and costs
+// nothing, unlike resizing.
+static int _base_level_within(const Ref<Image> &p_image, int p_max_size) {
+	int w = p_image->get_width();
+	int h = p_image->get_height();
+	int levels = p_image->get_mipmap_count() + 1;
+	int base = 0;
+	while (base < levels - 1 && (MAX(1, w >> base) > p_max_size || MAX(1, h >> base) > p_max_size)) {
+		base++;
+	}
+	return base;
+}
+
 // DXT1/3/5 uploaded as they are, 4-8x smaller in video memory and on the
 // bus than decompressed RGBA. Only when nothing needs the pixels: the
-// image is power-of-two, within the size limit and, for a mipmapped
-// texture, carries its own mip chain (padding, resizing and mip generation
-// work on uncompressed data). Returns false to use the decompressing path.
+// image is power-of-two and, for a mipmapped texture, carries its own mip
+// chain (padding, resizing and mip generation work on uncompressed data).
+// Above the size cap, top mip levels are dropped. Returns false to use the
+// decompressing path.
 bool RasterizerStorageGLFF::_texture_upload_compressed(Texture *p_texture, const Ref<Image> &p_image, int p_level) {
 	if (!texture_config.has_s3tc || p_level != 0 || p_texture->is_render_target) {
 		return false;
@@ -298,14 +323,19 @@ bool RasterizerStorageGLFF::_texture_upload_compressed(Texture *p_texture, const
 	}
 	int w = p_image->get_width();
 	int h = p_image->get_height();
-	if ((int)_next_pot(w) != w || (int)_next_pot(h) != h || w > texture_config.max_texture_size || h > texture_config.max_texture_size) {
+	if ((int)_next_pot(w) != w || (int)_next_pot(h) != h) {
 		return false;
 	}
 	bool want_mipmaps = p_texture->flags & VS::TEXTURE_FLAG_MIPMAPS;
 	if (want_mipmaps && !p_image->has_mipmaps()) {
 		return false;
 	}
-	int levels = want_mipmaps ? p_image->get_mipmap_count() + 1 : 1;
+	int max_size = texture_config.max_size();
+	int base = want_mipmaps ? _base_level_within(p_image, max_size) : 0;
+	if (MAX(1, w >> base) > max_size || MAX(1, h >> base) > max_size) {
+		return false; // no smaller level to use: decompress and resize
+	}
+	int levels = want_mipmaps ? p_image->get_mipmap_count() + 1 - base : 1;
 
 	glBindTexture(GL_TEXTURE_2D, p_texture->tex_id);
 	for (int i = 0; i < 32 && glGetError() != GL_NO_ERROR; i++) {
@@ -315,12 +345,12 @@ bool RasterizerStorageGLFF::_texture_upload_compressed(Texture *p_texture, const
 	int uploaded = 0;
 	for (int i = 0; i < levels; i++) {
 		int ofs, size, mw, mh;
-		p_image->get_mipmap_offset_size_and_dimensions(i, ofs, size, mw, mh);
+		p_image->get_mipmap_offset_size_and_dimensions(base + i, ofs, size, mw, mh);
 		// Image reports the dimensions of levels below 4x4 clamped to the
 		// DXT block size; GL needs the real ones (2x2, 1x1), or the texture
 		// is incomplete and samples white. The data size is the same.
-		mw = MAX(1, w >> i);
-		mh = MAX(1, h >> i);
+		mw = MAX(1, w >> (base + i));
+		mh = MAX(1, h >> (base + i));
 		glCompressedTexImage2D(GL_TEXTURE_2D, i, gl_format, mw, mh, 0, size, r.ptr() + ofs);
 		uploaded += size;
 	}
@@ -329,21 +359,42 @@ bool RasterizerStorageGLFF::_texture_upload_compressed(Texture *p_texture, const
 	}
 
 	p_texture->cached_image = p_image;
-	p_texture->gl_alloc_width = w;
-	p_texture->gl_alloc_height = h;
-	p_texture->gl_resized_pot = false;
+	p_texture->gl_alloc_width = MAX(1, w >> base);
+	p_texture->gl_alloc_height = MAX(1, h >> base);
+	p_texture->gl_resized_pot = base > 0;
 	p_texture->gl_mipmap_levels = levels;
+	p_texture->gl_storage_allocated = true;
 	p_texture->data_size = data.size();
 	track_texture_mem(p_texture->gl_mem_size, uploaded);
 	_texture_apply_params(p_texture);
 	return true;
 }
 
+// Upload on first use (see Texture::upload_pending): keep the image, upload
+// at the first glff_bind_texture(). Render targets and layered/3D levels
+// are uploaded at once.
 void RasterizerStorageGLFF::texture_set_data(RID p_texture, const Ref<Image> &p_image, int p_level) {
 	Texture *texture = texture_owner.getornull(p_texture);
 	ERR_FAIL_COND(!texture);
 	ERR_FAIL_COND(p_image.is_null());
 
+	if (texture_config.upload_on_first_use && p_level == 0 && !texture->is_render_target) {
+		texture->cached_image = p_image->duplicate(); // shares the pixel data until written
+		texture->upload_pending = true;
+		return;
+	}
+	texture->upload_pending = false;
+	_texture_upload(texture, p_image, p_level);
+}
+
+void RasterizerStorageGLFF::texture_upload_pending(Texture *p_texture) {
+	p_texture->upload_pending = false;
+	if (p_texture->cached_image.is_valid()) {
+		_texture_upload(p_texture, p_texture->cached_image, 0);
+	}
+}
+
+void RasterizerStorageGLFF::_texture_upload(Texture *texture, const Ref<Image> &p_image, int p_level) {
 	if (_texture_upload_compressed(texture, p_image, p_level)) {
 		return;
 	}
@@ -352,6 +403,17 @@ void RasterizerStorageGLFF::texture_set_data(RID p_texture, const Ref<Image> &p_
 
 	GLenum gl_format, gl_internal_format, gl_type;
 	_get_gl_format(texture->format, img, gl_format, gl_internal_format, gl_type);
+
+	bool want_mipmaps = (texture->flags & VS::TEXTURE_FLAG_MIPMAPS) && p_level == 0;
+	// 16-bit budget: mipmapped textures only (3D surfaces); UI, fonts and
+	// render targets keep full precision.
+	if (texture_config.use_16bit && want_mipmaps) {
+		if (gl_internal_format == GL_RGBA) {
+			gl_internal_format = GL_RGBA4;
+		} else if (gl_internal_format == GL_RGB) {
+			gl_internal_format = GL_RGB5;
+		}
+	}
 
 	glBindTexture(GL_TEXTURE_2D, texture->tex_id);
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -365,10 +427,18 @@ void RasterizerStorageGLFF::texture_set_data(RID p_texture, const Ref<Image> &p_
 	int img_h = img->get_height();
 	uint32_t pot_w = _next_pot(img_w);
 	uint32_t pot_h = _next_pot(img_h);
-	int max_size = texture_config.max_texture_size;
-	bool want_mipmaps = (texture->flags & VS::TEXTURE_FLAG_MIPMAPS) && p_level == 0;
+	int max_size = texture_config.max_size();
 	bool npot = (int)pot_w != img_w || (int)pot_h != img_h;
-	bool too_big = (int)pot_w > max_size || (int)pot_h > max_size;
+
+	// POT and mipmapped above the cap: drop top levels instead of resizing.
+	int base = 0;
+	if (!npot && want_mipmaps && img->has_mipmaps()) {
+		base = _base_level_within(img, max_size);
+	}
+	bool too_big = MAX(1, (int)pot_w >> base) > max_size || MAX(1, (int)pot_h >> base) > max_size;
+	if (too_big) {
+		base = 0;
+	}
 	// Padding (below) only works for clamped, single-level textures:
 	// repeating would show the padding and mip levels would blend it in.
 	bool resize = too_big || (npot && (texture->flags & (VS::TEXTURE_FLAG_REPEAT | VS::TEXTURE_FLAG_MIPMAPS)));
@@ -377,10 +447,11 @@ void RasterizerStorageGLFF::texture_set_data(RID p_texture, const Ref<Image> &p_
 		// godot-ports#40: fill the POT-allocated storage's top-left
 		// sub-rect; a glTexImage2D at a non-POT size fails outright on
 		// GL 1.2 drivers without GL_ARB_texture_non_power_of_two.
-		if (pot_w > texture->gl_alloc_width || pot_h > texture->gl_alloc_height || texture->gl_resized_pot || texture->gl_mipmap_levels > 1) {
+		if (!texture->gl_storage_allocated || pot_w > texture->gl_alloc_width || pot_h > texture->gl_alloc_height || texture->gl_resized_pot || texture->gl_mipmap_levels > 1) {
 			texture->gl_alloc_width = pot_w;
 			texture->gl_alloc_height = pot_h;
 			glTexImage2D(GL_TEXTURE_2D, p_level, gl_internal_format, texture->gl_alloc_width, texture->gl_alloc_height, 0, gl_format, gl_type, nullptr);
+			texture->gl_storage_allocated = true;
 		}
 		PoolVector<uint8_t> data = img->get_data();
 		PoolVector<uint8_t>::Read r = data.read();
@@ -407,19 +478,20 @@ void RasterizerStorageGLFF::texture_set_data(RID p_texture, const Ref<Image> &p_
 		}
 	}
 
-	int levels = want_mipmaps ? up->get_mipmap_count() + 1 : 1;
+	int levels = want_mipmaps ? up->get_mipmap_count() + 1 - base : 1;
 	PoolVector<uint8_t> data = up->get_data();
 	PoolVector<uint8_t>::Read r = data.read();
 	for (int i = 0; i < levels; i++) {
 		int ofs, size, w, h;
-		up->get_mipmap_offset_size_and_dimensions(i, ofs, size, w, h);
+		up->get_mipmap_offset_size_and_dimensions(base + i, ofs, size, w, h);
 		glTexImage2D(GL_TEXTURE_2D, p_level + i, gl_internal_format, w, h, 0, gl_format, gl_type, r.ptr() + ofs);
 	}
 
-	texture->gl_alloc_width = up->get_width();
-	texture->gl_alloc_height = up->get_height();
-	texture->gl_resized_pot = resize;
+	texture->gl_alloc_width = MAX(1, up->get_width() >> base);
+	texture->gl_alloc_height = MAX(1, up->get_height() >> base);
+	texture->gl_resized_pot = resize || base > 0;
 	texture->gl_mipmap_levels = levels;
+	texture->gl_storage_allocated = true;
 	texture->data_size = data.size();
 	track_texture_mem(texture->gl_mem_size, estimate_gl_mem(texture->gl_alloc_width, texture->gl_alloc_height, gl_internal_format, levels > 1));
 	_texture_apply_params(texture);
@@ -429,6 +501,26 @@ void RasterizerStorageGLFF::texture_set_data_partial(RID p_texture, const Ref<Im
 	Texture *texture = texture_owner.getornull(p_texture);
 	ERR_FAIL_COND(!texture);
 	ERR_FAIL_COND(p_image.is_null());
+
+	// Not uploaded yet: update the kept image only.
+	if (texture->upload_pending && texture->cached_image.is_valid()) {
+		Ref<Image> full = texture->cached_image->duplicate();
+		Ref<Image> src = p_image;
+		if (src->get_format() != full->get_format()) {
+			src = p_image->duplicate();
+			if (src->is_compressed()) {
+				src->decompress();
+			}
+			if (full->is_compressed()) {
+				full->decompress();
+			}
+			src->convert(full->get_format());
+		}
+		full->clear_mipmaps();
+		full->blit_rect(src, Rect2(src_x, src_y, src_w, src_h), Point2(dst_x, dst_y));
+		texture->cached_image = full;
+		return;
+	}
 
 	Ref<Image> img = p_image->duplicate();
 	GLenum gl_format, gl_internal_format, gl_type;
@@ -519,6 +611,9 @@ void RasterizerStorageGLFF::texture_set_flags(RID p_texture, uint32_t p_flags) {
 	// Repeat and mipmaps decide between padded and resized storage, and
 	// whether mip levels exist, so re-upload when they change.
 	const uint32_t layout_flags = VS::TEXTURE_FLAG_REPEAT | VS::TEXTURE_FLAG_MIPMAPS;
+	if (texture->upload_pending) {
+		return; // applied at the upload
+	}
 	if (((old_flags ^ p_flags) & layout_flags) && !texture->is_render_target && texture->cached_image.is_valid()) {
 		texture_set_data(p_texture, texture->cached_image);
 		return;
@@ -1314,6 +1409,14 @@ void RasterizerStorageGLFF::initialize() {
 	}
 	texture_config.use_fast_texture_filter = GLOBAL_GET("rendering/quality/filters/use_nearest_mipmap_filter");
 
+	// Texture budget. Upload on first use keeps never-sampled textures
+	// (normal maps etc.) out of video memory; the size cap and 16-bit
+	// formats are for cards with little memory (Rage 128, GMA).
+	texture_config.upload_on_first_use = GLOBAL_DEF("rendering/quality/gl_fixed_function/upload_textures_on_first_use", true);
+	texture_config.size_limit = GLOBAL_DEF("rendering/quality/gl_fixed_function/max_texture_size", 0);
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/max_texture_size", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/max_texture_size", PROPERTY_HINT_ENUM, "GPU Limit:0,256:256,512:512,1024:1024,2048:2048"));
+	texture_config.use_16bit = GLOBAL_DEF("rendering/quality/gl_fixed_function/16_bit_textures", false);
+
 	// Vertex buffers need GL 1.5 (core glGenBuffers etc.). The setting is
 	// there to compare against client arrays on real hardware.
 	bool use_vbo = GLOBAL_DEF("rendering/quality/gl_fixed_function/use_vertex_buffers", true);
@@ -1348,6 +1451,7 @@ void RasterizerStorageGLFF::finalize() {
 }
 
 RasterizerStorageGLFF::RasterizerStorageGLFF() {
+	singleton = this;
 	canvas = nullptr;
 	scene = nullptr;
 }
