@@ -199,7 +199,7 @@ static void _draw_canvas_light(RasterizerStorageGLFF *p_storage, RasterizerCanva
 	glDisableClientState(GL_COLOR_ARRAY);
 	glVertexPointer(2, GL_FLOAT, 0, verts);
 	glTexCoordPointer(2, GL_FLOAT, 0, uvs);
-	glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+	glff_canvas_draw_arrays(GL_TRIANGLE_FAN, 0, 4);
 }
 
 static void _draw_canvas_lights(RasterizerStorageGLFF *p_storage, RasterizerCanvas::Light *p_light) {
@@ -231,6 +231,7 @@ void RasterizerCanvasGLFF::canvas_render_items_implementation(Item *p_item_list,
 		Item *ci = p_item_list;
 
 		if (ci->visible) {
+			RasterizerStorageGLFF::render_info._2d_item_count++;
 			if (current_clip != ci->final_clip_owner) {
 				current_clip = ci->final_clip_owner;
 
@@ -447,7 +448,7 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 					glTexCoordPointer(2, GL_FLOAT, 0, uvs);
 					glDisableClientState(GL_COLOR_ARRAY);
-					glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+					glff_canvas_draw_arrays(GL_TRIANGLE_FAN, 0, 4);
 				} break;
 
 				case Item::Command::TYPE_NINEPATCH: {
@@ -532,7 +533,7 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 					glTexCoordPointer(2, GL_FLOAT, 0, uvs);
 					glDisableClientState(GL_COLOR_ARRAY);
-					glDrawArrays(GL_TRIANGLES, 0, n);
+					glff_canvas_draw_arrays(GL_TRIANGLES, 0, n);
 				} break;
 
 				case Item::Command::TYPE_MULTIRECT: {
@@ -587,7 +588,7 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 						glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 						glTexCoordPointer(2, GL_FLOAT, 0, uvs);
 						glDisableClientState(GL_COLOR_ARRAY);
-						glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+						glff_canvas_draw_arrays(GL_TRIANGLE_FAN, 0, 4);
 					}
 				} break;
 
@@ -606,7 +607,7 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 					glVertexPointer(2, GL_FLOAT, 0, verts);
 					glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 					glDisableClientState(GL_COLOR_ARRAY);
-					glDrawArrays(GL_LINES, 0, 2);
+					glff_canvas_draw_arrays(GL_LINES, 0, 2);
 				} break;
 
 				case Item::Command::TYPE_POLYLINE: {
@@ -640,7 +641,7 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 						glVertexPointer(2, GL_FLOAT, 0, verts.ptr());
 						glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 						glDisableClientState(GL_COLOR_ARRAY);
-						glDrawArrays(prim, 0, count);
+						glff_canvas_draw_arrays(prim, 0, count);
 					}
 				} break;
 
@@ -682,7 +683,7 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 						glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 						glTexCoordPointer(2, GL_FLOAT, 0, uvs);
 						glDisableClientState(GL_COLOR_ARRAY);
-						glDrawArrays(count == 3 ? GL_TRIANGLES : GL_TRIANGLE_FAN, 0, count);
+						glff_canvas_draw_arrays(count == 3 ? GL_TRIANGLES : GL_TRIANGLE_FAN, 0, count);
 					}
 				} break;
 
@@ -770,9 +771,9 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 							for (int idx_i = 0; idx_i < icount; idx_i++) {
 								idx.write[idx_i] = poly->indices[idx_i];
 							}
-							glDrawElements(GL_TRIANGLES, icount, GL_UNSIGNED_SHORT, idx.ptr());
+							glff_canvas_draw_elements(GL_TRIANGLES, icount, GL_UNSIGNED_SHORT, idx.ptr());
 						} else {
-							glDrawArrays(GL_TRIANGLE_FAN, 0, vcount);
+							glff_canvas_draw_arrays(GL_TRIANGLE_FAN, 0, vcount);
 						}
 					}
 				} break;
@@ -800,7 +801,7 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 					glVertexPointer(2, GL_FLOAT, 0, verts);
 					glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 					glDisableClientState(GL_COLOR_ARRAY);
-					glDrawArrays(GL_TRIANGLE_FAN, 0, segments + 2);
+					glff_canvas_draw_arrays(GL_TRIANGLE_FAN, 0, segments + 2);
 				} break;
 
 				default: {

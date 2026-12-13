@@ -7,6 +7,8 @@
 #include "servers/visual/shader_types.h"
 
 GLuint RasterizerStorageGLFF::system_fbo = 0;
+RasterizerStorageGLFF::RenderInfo RasterizerStorageGLFF::render_info;
+RasterizerStorageGLFF::RenderInfo RasterizerStorageGLFF::render_info_final;
 
 /* TEXTURE */
 

@@ -107,10 +107,10 @@ void RasterizerGLFF::initialize() {
 }
 
 void RasterizerGLFF::begin_frame(double frame_step) {
-	// No per-frame dirty-resource/time bookkeeping needed yet -- Phase 1's
-	// milestone (clear + one hardcoded triangle) doesn't depend on it.
-	// Revisit if a later phase needs frame-relative shader-free effects
-	// (e.g. time-based UV animation) that would read this.
+	// Publish last frame's Performance monitor counters (same point as
+	// RasterizerGLES2::begin_frame()).
+	RasterizerStorageGLFF::render_info_final = RasterizerStorageGLFF::render_info;
+	RasterizerStorageGLFF::render_info.reset();
 }
 
 void RasterizerGLFF::set_current_render_target(RID p_render_target) {

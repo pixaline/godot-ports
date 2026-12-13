@@ -386,7 +386,7 @@ static void _draw_skybox(RasterizerStorageGLFF *p_storage, const Transform &p_ca
 	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 	glVertexPointer(3, GL_FLOAT, sizeof(_SkyboxVertex), &verts->ptr()[0].pos[0]);
 	glTexCoordPointer(2, GL_FLOAT, sizeof(_SkyboxVertex), &verts->ptr()[0].uv[0]);
-	glDrawArrays(GL_TRIANGLES, 0, verts->size());
+	glff_draw_arrays(GL_TRIANGLES, 0, verts->size());
 
 	glMatrixMode(GL_TEXTURE);
 	glPopMatrix();
@@ -633,7 +633,7 @@ void RasterizerSceneGLFF::_draw_glow(float p_amount, VS::EnvironmentGlowBlendMod
 	glVertexPointer(2, GL_FLOAT, 0, quad_pos);
 	glTexCoordPointer(2, GL_FLOAT, 0, quad_uv);
 	for (int i = 0; i < passes; i++) {
-		glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
+		glff_draw_arrays(GL_TRIANGLE_FAN, 0, 4);
 	}
 
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -2061,11 +2061,11 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 		glEnable(GL_CULL_FACE);
 		glCullFace(GL_BACK);
 		glStencilOp(GL_KEEP, GL_KEEP, GL_INCR);
-		glDrawArrays(GL_TRIANGLES, 0, vol_tris_valid);
+		glff_draw_arrays(GL_TRIANGLES, 0, vol_tris_valid);
 
 		glCullFace(GL_FRONT);
 		glStencilOp(GL_KEEP, GL_KEEP, GL_DECR);
-		glDrawArrays(GL_TRIANGLES, 0, vol_tris_valid);
+		glff_draw_arrays(GL_TRIANGLES, 0, vol_tris_valid);
 
 		glDisable(GL_CULL_FACE);
 		_restore_front_face();
@@ -2399,9 +2399,9 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 			if (surface->index_count > 0) {
 				GLenum index_type = (surface->vertex_count >= (1 << 16)) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
 				PoolVector<uint8_t>::Read ir = surface->index_array.read();
-				glDrawElements(gl_primitive, surface->index_count, index_type, ir.ptr());
+				glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
 			} else {
-				glDrawArrays(gl_primitive, 0, surface->vertex_count);
+				glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
 			}
 		}
 		if (matrix_pushed) {
@@ -2718,9 +2718,9 @@ static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, const 
 				if (surface->index_count > 0) {
 					GLenum index_type = (surface->vertex_count >= (1 << 16)) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
 					PoolVector<uint8_t>::Read ir = surface->index_array.read();
-					glDrawElements(gl_primitive, surface->index_count, index_type, ir.ptr());
+					glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
 				} else {
-					glDrawArrays(gl_primitive, 0, surface->vertex_count);
+					glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
 				}
 			}
 
@@ -2955,6 +2955,11 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// frame -- exactly reproducing the user's "camera-angle-dependent,
 	// abrupt disappearance" report, and explained by the octree's
 	// traversal order changing with camera position/angle).
+	// Performance monitors: same meaning as GLES2's counters.
+	RasterizerStorageGLFF::render_info.object_count += p_cull_count;
+	const RasterizerStorageGLFF::Material *info_last_material = nullptr;
+	const RasterizerStorageGLFF::Surface *info_last_surface = nullptr;
+
 	for (int pass = 0; pass < 2; pass++) {
 		for (int i = 0; i < p_cull_count; i++) {
 			InstanceBase *instance = p_cull_result[i];
@@ -3015,6 +3020,16 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				RasterizerStorageGLFF::Shader *shader = (mat && mat->shader.is_valid()) ? storage->shader_owner.getornull(mat->shader) : nullptr;
 
 				bool surface_on_top = shader && shader->depth_test_disabled;
+				if (surface_on_top == (pass == 1)) {
+					if (mat != info_last_material) {
+						RasterizerStorageGLFF::render_info.material_switch_count++;
+						info_last_material = mat;
+					}
+					if (surface != info_last_surface) {
+						RasterizerStorageGLFF::render_info.surface_switch_count++;
+						info_last_surface = surface;
+					}
+				}
 				if (surface_on_top != (pass == 1)) {
 					continue;
 				}
@@ -3323,9 +3338,9 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				if (surface->index_count > 0) {
 					GLenum index_type = (surface->vertex_count >= (1 << 16)) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
 					PoolVector<uint8_t>::Read ir = surface->index_array.read();
-					glDrawElements(gl_primitive, surface->index_count, index_type, ir.ptr());
+					glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
 				} else {
-					glDrawArrays(gl_primitive, 0, surface->vertex_count);
+					glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
 				}
 
 	// godot-ports#23: baked lightmap modulation, a second draw
@@ -3396,9 +3411,9 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						if (surface->index_count > 0) {
 							GLenum index_type = (surface->vertex_count >= (1 << 16)) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
 							PoolVector<uint8_t>::Read ir = surface->index_array.read();
-							glDrawElements(gl_primitive, surface->index_count, index_type, ir.ptr());
+							glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
 						} else {
-							glDrawArrays(gl_primitive, 0, surface->vertex_count);
+							glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
 						}
 
 						glDepthFunc(GL_LEQUAL);

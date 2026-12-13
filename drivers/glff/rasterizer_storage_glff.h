@@ -1896,7 +1896,52 @@ public:
 	virtual void render_info_begin_capture() {}
 	virtual void render_info_end_capture() {}
 	virtual int get_captured_render_info(VS::RenderInfo p_info) { return 0; }
-	virtual uint64_t get_render_info(VS::RenderInfo p_info) { return 0; }
+	// Performance monitor counters (RENDER_*_IN_FRAME). Static so the
+	// scene's file-static draw helpers can count without a storage pointer.
+	// Accumulated during a frame, published in RasterizerGLFF::begin_frame().
+	struct RenderInfo {
+		uint32_t object_count;
+		uint32_t draw_call_count;
+		uint32_t material_switch_count;
+		uint32_t surface_switch_count;
+		uint32_t vertices_count;
+		uint32_t _2d_item_count;
+		uint32_t _2d_draw_call_count;
+		void reset() {
+			object_count = 0;
+			draw_call_count = 0;
+			material_switch_count = 0;
+			surface_switch_count = 0;
+			vertices_count = 0;
+			_2d_item_count = 0;
+			_2d_draw_call_count = 0;
+		}
+	};
+	static RenderInfo render_info;
+	static RenderInfo render_info_final;
+
+	virtual uint64_t get_render_info(VS::RenderInfo p_info) {
+		switch (p_info) {
+			case VS::INFO_OBJECTS_IN_FRAME:
+				return render_info_final.object_count;
+			case VS::INFO_VERTICES_IN_FRAME:
+				return render_info_final.vertices_count;
+			case VS::INFO_MATERIAL_CHANGES_IN_FRAME:
+				return render_info_final.material_switch_count;
+			case VS::INFO_SHADER_CHANGES_IN_FRAME:
+				return 0; // No shaders.
+			case VS::INFO_SURFACE_CHANGES_IN_FRAME:
+				return render_info_final.surface_switch_count;
+			case VS::INFO_DRAW_CALLS_IN_FRAME:
+				return render_info_final.draw_call_count;
+			case VS::INFO_2D_ITEMS_IN_FRAME:
+				return render_info_final._2d_item_count;
+			case VS::INFO_2D_DRAW_CALLS_IN_FRAME:
+				return render_info_final._2d_draw_call_count;
+			default:
+				return 0;
+		}
+	}
 	virtual String get_video_adapter_name() const;
 	virtual String get_video_adapter_vendor() const;
 
@@ -1906,5 +1951,27 @@ public:
 	RasterizerStorageGLFF();
 	~RasterizerStorageGLFF();
 };
+
+// Counted draw wrappers: every glDrawArrays/glDrawElements in the 3D and
+// 2D renderers goes through these so the Performance monitors see them.
+// 3D counts include shadow volumes, skybox and glow passes.
+static _FORCE_INLINE_ void glff_draw_arrays(GLenum p_mode, GLint p_first, GLsizei p_count) {
+	RasterizerStorageGLFF::render_info.draw_call_count++;
+	RasterizerStorageGLFF::render_info.vertices_count += p_count;
+	glDrawArrays(p_mode, p_first, p_count);
+}
+static _FORCE_INLINE_ void glff_draw_elements(GLenum p_mode, GLsizei p_count, GLenum p_type, const GLvoid *p_indices) {
+	RasterizerStorageGLFF::render_info.draw_call_count++;
+	RasterizerStorageGLFF::render_info.vertices_count += p_count;
+	glDrawElements(p_mode, p_count, p_type, p_indices);
+}
+static _FORCE_INLINE_ void glff_canvas_draw_arrays(GLenum p_mode, GLint p_first, GLsizei p_count) {
+	RasterizerStorageGLFF::render_info._2d_draw_call_count++;
+	glDrawArrays(p_mode, p_first, p_count);
+}
+static _FORCE_INLINE_ void glff_canvas_draw_elements(GLenum p_mode, GLsizei p_count, GLenum p_type, const GLvoid *p_indices) {
+	RasterizerStorageGLFF::render_info._2d_draw_call_count++;
+	glDrawElements(p_mode, p_count, p_type, p_indices);
+}
 
 #endif // RASTERIZER_STORAGE_GLFF_H
