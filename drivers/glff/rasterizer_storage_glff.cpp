@@ -1788,6 +1788,10 @@ bool RasterizerStorageGLFF::free(RID p_rid) {
 			glDeleteTextures(1, &sky->reflection_cube);
 			track_texture_mem(sky->reflection_cube_mem, 0);
 		}
+		if (sky->reflection_sphere) {
+			glDeleteTextures(1, &sky->reflection_sphere);
+			track_texture_mem(sky->reflection_sphere_mem, 0);
+		}
 		sky_owner.free(p_rid);
 		memdelete(sky);
 		return true;

@@ -313,6 +313,16 @@ public:
 		RID reflection_cube_of;
 		int reflection_cube_levels = 0;
 		uint64_t reflection_cube_mem = 0;
+		// Sphere map for reflections without cube maps, regenerated
+		// for the camera's orientation when it turns
+		// (RasterizerSceneGLFF::_sky_reflection_sphere()).
+		GLuint reflection_sphere = 0;
+		RID reflection_sphere_of;
+		Ref<Image> reflection_sphere_source; // small RGB copy of the panorama
+		Basis reflection_sphere_basis;
+		bool reflection_sphere_valid = false;
+		int reflection_sphere_levels = 0;
+		uint64_t reflection_sphere_mem = 0;
 	};
 	mutable RID_Owner<Sky> sky_owner;
 

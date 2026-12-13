@@ -4343,34 +4343,158 @@ static GLuint _sky_reflection_cube(RasterizerStorageGLFF *p_storage, RasterizerS
 	return p_sky->reflection_cube;
 }
 
+// Sky reflections without cube maps (Rage 128 class): a sphere map, the
+// eye-space reflection lookup GL_SPHERE_MAP texgen gives, built on the CPU
+// from a small copy of the panorama for the camera's current orientation.
+// Rebuilt when the camera turns (64x64, one panorama sample per texel).
+static GLuint _sky_reflection_sphere(RasterizerStorageGLFF *p_storage, RasterizerStorageGLFF::Sky *p_sky, const Basis &p_cam_basis) {
+	if (p_sky->reflection_sphere_of != p_sky->panorama) {
+		p_sky->reflection_sphere_of = p_sky->panorama;
+		p_sky->reflection_sphere_source.unref();
+		p_sky->reflection_sphere_valid = false;
+		RasterizerStorageGLFF::Texture *tex = p_storage->texture_owner.getornull(p_sky->panorama);
+		if (tex) {
+			tex = tex->get_ptr();
+		}
+		if (tex && tex->cached_image.is_valid() && !tex->cached_image->empty()) {
+			Ref<Image> src = tex->cached_image->duplicate();
+			if (src->is_compressed()) {
+				src->decompress();
+			}
+			if (!src->is_compressed()) {
+				src->clear_mipmaps();
+				src->convert(Image::FORMAT_RGB8);
+				if (src->get_width() > 256 || src->get_height() > 128) {
+					src->resize(MIN(src->get_width(), 256), MIN(src->get_height(), 128), Image::INTERPOLATE_BILINEAR);
+				}
+				p_sky->reflection_sphere_source = src;
+			}
+		}
+	}
+	if (p_sky->reflection_sphere_source.is_null()) {
+		return 0;
+	}
+	if (p_sky->reflection_sphere_valid) {
+		const Basis &b = p_sky->reflection_sphere_basis;
+		bool same = true;
+		for (int i = 0; i < 3 && same; i++) {
+			same = b.get_axis(i).dot(p_cam_basis.get_axis(i)) > 0.9995f;
+		}
+		if (same) {
+			return p_sky->reflection_sphere;
+		}
+	}
+	p_sky->reflection_sphere_valid = true;
+	p_sky->reflection_sphere_basis = p_cam_basis;
+
+	const Ref<Image> &pano = p_sky->reflection_sphere_source;
+	int pw = pano->get_width();
+	int ph = pano->get_height();
+	PoolVector<uint8_t> pdata = pano->get_data();
+	PoolVector<uint8_t>::Read pr = pdata.read();
+
+	const int size = 64;
+	PoolVector<uint8_t> data;
+	data.resize(size * size * 3);
+	{
+		PoolVector<uint8_t>::Write w = data.write();
+		for (int y = 0; y < size; y++) {
+			for (int x = 0; x < size; x++) {
+				// Sphere normal at this texel; outside the circle, its edge.
+				float nx = (x + 0.5f) / size * 2.0f - 1.0f;
+				float ny = (y + 0.5f) / size * 2.0f - 1.0f;
+				float r2 = nx * nx + ny * ny;
+				if (r2 > 1.0f) {
+					float l = Math::sqrt(r2);
+					nx /= l;
+					ny /= l;
+					r2 = 1.0f;
+				}
+				float nz = Math::sqrt(MAX(0.0f, 1.0f - r2));
+				// Eye ray (0, 0, -1) reflected about the normal, to world.
+				Vector3 d = p_cam_basis.xform(Vector3(2.0f * nz * nx, 2.0f * nz * ny, 2.0f * nz * nz - 1.0f));
+				d.normalize();
+				float u = Math::fposmod((float)(Math::atan2(d.z, d.x) / Math_TAU), 1.0f);
+				float v = Math::acos(CLAMP(d.y, -1.0f, 1.0f)) / Math_PI;
+				const uint8_t *src = pr.ptr() + (MIN(ph - 1, (int)(v * ph)) * pw + MIN(pw - 1, (int)(u * pw))) * 3;
+				uint8_t *t = w.ptr() + (y * size + x) * 3;
+				t[0] = src[0];
+				t[1] = src[1];
+				t[2] = src[2];
+			}
+		}
+	}
+	Ref<Image> img;
+	img.instance();
+	img->create(size, size, false, Image::FORMAT_RGB8, data);
+	img->generate_mipmaps();
+	int levels = img->get_mipmap_count() + 1;
+
+	if (!p_sky->reflection_sphere) {
+		glGenTextures(1, &p_sky->reflection_sphere);
+	}
+	glBindTexture(GL_TEXTURE_2D, p_sky->reflection_sphere);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	PoolVector<uint8_t> idata = img->get_data();
+	PoolVector<uint8_t>::Read r = idata.read();
+	for (int i = 0; i < levels; i++) {
+		int ofs, isize, w, h;
+		img->get_mipmap_offset_size_and_dimensions(i, ofs, isize, w, h);
+		glTexImage2D(GL_TEXTURE_2D, i, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, r.ptr() + ofs);
+	}
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	p_sky->reflection_sphere_levels = levels;
+	RasterizerStorageGLFF::track_texture_mem(p_sky->reflection_sphere_mem, idata.size());
+	return p_sky->reflection_sphere;
+}
+
 // Reflection of a cube map (sky or reflection probe) as an additive pass
 // over the surface just drawn: GL_REFLECTION_MAP texgen gives eye-space
 // reflection vectors, the texture matrix turns them into world space,
 // roughness picks blurrier mip levels through LOD bias, and the colour is
 // the environment BRDF weight (_env_specular_weight()).
-static void _draw_cube_reflection(RasterizerStorageGLFF::Surface *p_surface, GLenum p_primitive, GLuint p_cube, int p_levels, const Basis &p_view_to_world, const Color &p_weight, float p_alpha, float p_roughness) {
+// p_sphere: p_cube is a 2D sphere map (_sky_reflection_sphere()) for the
+// current camera; GL_SPHERE_MAP texgen, no texture matrix.
+static void _draw_cube_reflection(RasterizerStorageGLFF::Surface *p_surface, GLenum p_primitive, GLuint p_cube, int p_levels, const Basis &p_view_to_world, const Color &p_weight, float p_alpha, float p_roughness, bool p_sphere = false) {
 	glDisable(GL_LIGHTING);
 	glDisable(GL_COLOR_MATERIAL);
 	glDisableClientState(GL_COLOR_ARRAY);
 	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 	glColor4f(MIN(p_weight.r, 1.0f), MIN(p_weight.g, 1.0f), MIN(p_weight.b, 1.0f), p_alpha);
 	glDisable(GL_ALPHA_TEST);
-	glDisable(GL_TEXTURE_2D);
-	glEnable(GL_TEXTURE_CUBE_MAP);
-	glBindTexture(GL_TEXTURE_CUBE_MAP, p_cube);
+	if (p_sphere) {
+		glEnable(GL_TEXTURE_2D);
+		glBindTexture(GL_TEXTURE_2D, p_cube);
+	} else {
+		glDisable(GL_TEXTURE_2D);
+		glEnable(GL_TEXTURE_CUBE_MAP);
+		glBindTexture(GL_TEXTURE_CUBE_MAP, p_cube);
+	}
 	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 	glTexEnvf(GL_TEXTURE_FILTER_CONTROL, GL_TEXTURE_LOD_BIAS, p_roughness * (p_levels - 1));
-	glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
-	glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
-	glTexGeni(GL_R, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
-	glEnable(GL_TEXTURE_GEN_S);
-	glEnable(GL_TEXTURE_GEN_T);
-	glEnable(GL_TEXTURE_GEN_R);
-	GLfloat m[16];
-	_load_transform_gl(Transform(p_view_to_world, Vector3()), m);
-	glMatrixMode(GL_TEXTURE);
-	glLoadMatrixf(m);
-	glMatrixMode(GL_MODELVIEW);
+	if (p_sphere) {
+		glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+		glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_SPHERE_MAP);
+		glEnable(GL_TEXTURE_GEN_S);
+		glEnable(GL_TEXTURE_GEN_T);
+		_set_tex_matrix_scale(nullptr);
+	} else {
+		glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+		glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+		glTexGeni(GL_R, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+		glEnable(GL_TEXTURE_GEN_S);
+		glEnable(GL_TEXTURE_GEN_T);
+		glEnable(GL_TEXTURE_GEN_R);
+		GLfloat m[16];
+		_load_transform_gl(Transform(p_view_to_world, Vector3()), m);
+		glMatrixMode(GL_TEXTURE);
+		glLoadMatrixf(m);
+		glMatrixMode(GL_MODELVIEW);
+	}
 
 	glEnable(GL_BLEND);
 	glBlendEquation(GL_FUNC_ADD);
@@ -4388,9 +4512,13 @@ static void _draw_cube_reflection(RasterizerStorageGLFF::Surface *p_surface, GLe
 	_fog_set_color(GLFF_FOG_COLOR_ENV);
 	glDisable(GL_TEXTURE_GEN_S);
 	glDisable(GL_TEXTURE_GEN_T);
-	glDisable(GL_TEXTURE_GEN_R);
 	glTexEnvf(GL_TEXTURE_FILTER_CONTROL, GL_TEXTURE_LOD_BIAS, 0.0f);
-	glDisable(GL_TEXTURE_CUBE_MAP);
+	if (p_sphere) {
+		glDisable(GL_TEXTURE_2D);
+	} else {
+		glDisable(GL_TEXTURE_GEN_R);
+		glDisable(GL_TEXTURE_CUBE_MAP);
+	}
 	_set_tex_matrix_scale(nullptr);
 }
 
@@ -4454,6 +4582,14 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 		if (sky) {
 			sky_reflection_cube = _sky_reflection_cube(storage, sky);
 			sky_reflection_levels = sky->reflection_cube_levels;
+		}
+	}
+	GLuint sky_reflection_sphere = 0;
+	if (env && !env_without_sky && env->sky.is_valid() && !(has_cube_map && has_texgen_reflection_map) && sky_reflections_enabled) {
+		RasterizerStorageGLFF::Sky *sky = storage->sky_owner.getornull(env->sky);
+		if (sky) {
+			sky_reflection_sphere = _sky_reflection_sphere(storage, sky, p_cam_transform.basis);
+			sky_reflection_levels = sky->reflection_sphere_levels;
 		}
 	}
 	Color env_specular_color(0, 0, 0, 1);
@@ -5437,7 +5573,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				// A reflection probe replaces the sky (intensity instead of
 				// background energy; lookups in the probe's local space).
 				bool use_probe = instance_probe && instance_probe_data;
-				if ((use_probe || sky_reflection_cube) && !surface_unshaded && surface->has_normals && mat && !mat->ff_active && shader && !shader->specular_disabled) {
+				if ((use_probe || sky_reflection_cube || sky_reflection_sphere) && !surface_unshaded && surface->has_normals && mat && !mat->ff_active && shader && !shader->specular_disabled) {
 					Color weight = _env_specular_weight(mat, albedo) * (use_probe ? instance_probe_data->intensity : env->bg_energy);
 					if (MAX(weight.r, MAX(weight.g, weight.b)) > 0.05f) {
 						if (has_multitexture) {
@@ -5448,7 +5584,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 							Basis to_probe = instance_probe->transform.basis.orthonormalized().transposed() * p_cam_transform.basis;
 							_draw_cube_reflection(surface, gl_primitive, instance_probe->cube, instance_probe->levels, to_probe, weight, albedo.a, mat->roughness);
 						} else {
-							_draw_cube_reflection(surface, gl_primitive, sky_reflection_cube, sky_reflection_levels, p_cam_transform.basis, weight, albedo.a, mat->roughness);
+							_draw_cube_reflection(surface, gl_primitive, sky_reflection_cube ? sky_reflection_cube : sky_reflection_sphere, sky_reflection_levels, p_cam_transform.basis, weight, albedo.a, mat->roughness, !sky_reflection_cube);
 						}
 						glDepthMask(surface_writes_depth ? GL_TRUE : GL_FALSE);
 					}
