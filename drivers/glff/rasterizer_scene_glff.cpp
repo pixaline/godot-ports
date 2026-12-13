@@ -1097,7 +1097,17 @@ static _FORCE_INLINE_ void _restore_front_face() {
 // linear ramp is fitted to reach half of that at the same distance and the
 // full density at `end`. Like GLES2's additive light passes, additive
 // passes fog towards black, and the multiplying lightmap pass towards
-// white, so fog isn't applied twice. Height fog isn't drawn.
+// white, so fog isn't applied twice.
+//
+// Height fog needs a per-vertex fog coordinate (EXT_fog_coord / GL 1.4).
+// With it enabled, every 3D draw computes GLES2's per-vertex amount on the
+// CPU -- max(depth amount, height amount) -- and feeds it as the fog
+// coordinate through GL_LINEAR 0..1 (factor = 1 - amount). Depth fog is
+// then exact too. Without fog coordinates height fog isn't drawn.
+#define GLFF_FOG_COORDINATE_SOURCE 0x8450
+#define GLFF_FOG_COORDINATE 0x8451
+#define GLFF_FRAGMENT_DEPTH 0x8452
+#define GLFF_FOG_COORDINATE_ARRAY 0x8457
 enum _GLFFFogColor {
 	GLFF_FOG_COLOR_ENV,
 	GLFF_FOG_COLOR_BLACK,
@@ -1106,21 +1116,90 @@ enum _GLFFFogColor {
 static bool _fog_active = false;
 static GLfloat _fog_env_color[4] = { 0, 0, 0, 1 };
 
+static bool _fog_height_fog_setting = true;
+static struct {
+	bool on = false; // fog coordinates in use this frame
+	bool array_on = false;
+	bool depth = false;
+	bool height = false;
+	Vector3 cam_origin;
+	float depth_begin = 0, depth_end = 1, depth_curve = 1, density = 1;
+	float height_min = 0, height_max = 1, height_curve = 1;
+	LocalVector<GLfloat> coords;
+} _fog_coord;
+
+static _FORCE_INLINE_ float _fog_smoothstep(float p_from, float p_to, float p_x) {
+	float d = p_to - p_from;
+	if (Math::is_zero_approx(d)) {
+		return p_x < p_from ? 0.0f : 1.0f;
+	}
+	float t = CLAMP((p_x - p_from) / d, 0.0f, 1.0f);
+	return t * t * (3.0f - 2.0f * t);
+}
+
+static _FORCE_INLINE_ float _fog_curve(float p_x, float p_curve) {
+	return p_curve == 1.0f ? p_x : Math::pow(p_x, p_curve);
+}
+
+// Fog coordinates for p_count vertices drawn with p_world (object to
+// world). Call after the vertex pointer is set, before drawing; the array
+// stays enabled until _fog_unbind_coords() or the next bind.
+static void _fog_bind_coords(const Vector3 *p_vertices, int p_count, const Transform &p_world) {
+	if (!_fog_coord.on || p_count <= 0) {
+		return;
+	}
+	if ((int)_fog_coord.coords.size() < p_count) {
+		_fog_coord.coords.resize(p_count);
+	}
+	GLfloat *out = _fog_coord.coords.ptr();
+	for (int i = 0; i < p_count; i++) {
+		Vector3 w = p_world.xform(p_vertices[i]);
+		float amount = 0.0f;
+		if (_fog_coord.depth) {
+			float z = _fog_smoothstep(_fog_coord.depth_begin, _fog_coord.depth_end, w.distance_to(_fog_coord.cam_origin));
+			amount = _fog_curve(z, _fog_coord.depth_curve) * _fog_coord.density;
+		}
+		if (_fog_coord.height) {
+			amount = MAX(amount, _fog_curve(_fog_smoothstep(_fog_coord.height_min, _fog_coord.height_max, w.y), _fog_coord.height_curve));
+		}
+		out[i] = amount;
+	}
+	glFogCoordPointer(GL_FLOAT, 0, glff_client_ptr(out));
+	if (!_fog_coord.array_on) {
+		glEnableClientState(GLFF_FOG_COORDINATE_ARRAY);
+		_fog_coord.array_on = true;
+	}
+}
+
+static void _fog_unbind_coords() {
+	if (_fog_coord.array_on) {
+		glDisableClientState(GLFF_FOG_COORDINATE_ARRAY);
+		_fog_coord.array_on = false;
+	}
+}
+
 static void _fog_end() {
 	if (_fog_active) {
 		glDisable(GL_FOG);
 		_fog_active = false;
+	}
+	if (_fog_coord.on) {
+		_fog_unbind_coords();
+		glFogi(GLFF_FOG_COORDINATE_SOURCE, GLFF_FRAGMENT_DEPTH);
+		_fog_coord.on = false;
 	}
 }
 
 static void _fog_begin(const RasterizerSceneGLFF::Environment *p_env, const CameraMatrix &p_cam_projection, const Transform &p_cam_transform, bool p_has_sun, const Vector3 &p_toward_sun) {
 	_fog_active = true; // so _fog_end() always disables
 	_fog_end();
-	if (!p_env || !p_env->fog_enabled || !p_env->fog_depth_enabled) {
+	if (!p_env || !p_env->fog_enabled) {
 		return;
 	}
 	float density = CLAMP(p_env->fog_color.a, 0.0f, 1.0f);
-	if (density <= 0.0001f) {
+	bool depth_on = p_env->fog_depth_enabled && density > 0.0001f;
+	bool height_on = p_env->fog_height_enabled && _fog_height_fog_setting && RasterizerStorageGLFF::fog_coord_supported;
+	if (!depth_on && !height_on) {
 		return;
 	}
 	float begin = p_env->fog_depth_begin;
@@ -1154,6 +1233,23 @@ static void _fog_begin(const RasterizerSceneGLFF::Environment *p_env, const Came
 	_fog_env_color[1] = c.g;
 	_fog_env_color[2] = c.b;
 	_fog_env_color[3] = 1.0f;
+
+	if (height_on) {
+		_fog_coord.on = true;
+		_fog_coord.depth = depth_on;
+		_fog_coord.height = true;
+		_fog_coord.cam_origin = p_cam_transform.origin;
+		_fog_coord.depth_begin = begin;
+		_fog_coord.depth_end = end;
+		_fog_coord.depth_curve = MAX(p_env->fog_depth_curve, 0.001f);
+		_fog_coord.density = density;
+		_fog_coord.height_min = p_env->fog_height_min;
+		_fog_coord.height_max = p_env->fog_height_max;
+		_fog_coord.height_curve = MAX(p_env->fog_height_curve, 0.001f);
+		gl_start = 0.0f;
+		gl_end = 1.0f;
+		glFogi(GLFF_FOG_COORDINATE_SOURCE, GLFF_FOG_COORDINATE);
+	}
 
 	glFogi(GL_FOG_MODE, GL_LINEAR);
 	glFogf(GL_FOG_START, gl_start);
@@ -3078,6 +3174,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 		}
 
 		bool matrix_pushed = false;
+		Transform fog_xform;
 		int matrix_key = 0;
 		for (int s = 0; s < mesh->surfaces.size(); s++) {
 			RasterizerStorageGLFF::Surface *surface = mesh->surfaces[s];
@@ -3135,6 +3232,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 			}
 			if (!matrix_pushed) {
 				Transform draw_xform = _billboard_transform(instance->transform, shader, p_cam_transform, p_cam_projection);
+				fog_xform = draw_xform;
 				glPushMatrix();
 				GLfloat gl_model[16];
 				_load_transform_gl(draw_xform, gl_model);
@@ -3259,6 +3357,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 			PoolVector<Vector3>::Read vr = surface->vertices.read();
 			PoolVector<Vector3>::Read nr = surface->normals.read();
 			glVertexPointer(3, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
+			_fog_bind_coords(vr.ptr(), surface->vertex_count, fog_xform);
 			glEnableClientState(GL_NORMAL_ARRAY);
 			glNormalPointer(GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_NORMAL, nr.ptr()));
 
@@ -3298,6 +3397,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 			glPopMatrix();
 		}
 	}
+	_fog_unbind_coords();
 	glDisable(GL_STENCIL_TEST);
 	glDisable(GL_TEXTURE_2D);
 	glDisable(GL_COLOR_MATERIAL);
@@ -3375,6 +3475,7 @@ static void _flush_mm_batch(GLenum p_primitive, bool p_normals, bool p_colors, b
 	}
 	glEnableClientState(GL_VERTEX_ARRAY);
 	glVertexPointer(3, GL_FLOAT, 0, glff_client_ptr(_mm_vertices.ptr()));
+	_fog_bind_coords(_mm_vertices.ptr(), (int)_mm_vertices.size(), Transform());
 	if (p_normals) {
 		glEnableClientState(GL_NORMAL_ARRAY);
 		glNormalPointer(GL_FLOAT, 0, glff_client_ptr(_mm_normals.ptr()));
@@ -3735,6 +3836,7 @@ static void _render_multimesh_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 				_load_transform_gl(xform, gl_model);
 				glMultMatrixf(gl_model);
 				_set_front_face_for(xform.basis);
+				_fog_bind_coords(vr.ptr(), surface->vertex_count, xform);
 				// The array pointers keep the buffer they were set with, so
 				// they stay valid after the draw helper unbinds it.
 				glff_draw_surface(surface, gl_primitive, ir.ptr());
@@ -3875,6 +3977,7 @@ static void _render_immediate_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 			continue;
 		}
 		glVertexPointer(3, GL_FLOAT, 0, glff_client_ptr(c.vertices.ptr()));
+		_fog_bind_coords(c.vertices.ptr(), count, draw_xform);
 
 		if (c.normals.size() == count) {
 			glEnableClientState(GL_NORMAL_ARRAY);
@@ -4546,6 +4649,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 			}
 
 			bool matrix_pushed = false;
+			Transform fog_xform;
 			int matrix_key = 0;
 
 			// Lights for this instance; the modelview is the view matrix here.
@@ -4665,6 +4769,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				}
 				if (!matrix_pushed) {
 					Transform draw_xform = _billboard_transform(instance->transform, shader, p_cam_transform, p_cam_projection);
+					fog_xform = draw_xform;
 					glPushMatrix();
 					GLfloat gl_model[16];
 					_load_transform_gl(draw_xform, gl_model);
@@ -4884,6 +4989,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				} else {
 					glVertexPointer(3, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
 				}
+				_fog_bind_coords(vr.ptr(), surface->vertex_count, fog_xform);
 
 				PoolVector<Vector3>::Read nr;
 				if (surface->has_normals) {
@@ -5292,6 +5398,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// contribution from inside the loop above).
 	// Translucent surfaces leave depth writes off.
 	glDepthMask(GL_TRUE);
+	_fog_unbind_coords(); // shadow volumes draw other arrays
 
 	if (primary_light_casts_shadow) {
 		_render_primary_shadow_and_relight(storage, &light_setup, primary_shadow_gl_light, primary_directional_light_dir_world, p_cam_transform, p_cam_projection, p_cull_result, p_cull_count, primary_light_relight_subtractive, ambient_color, primary_light_max_distance_casters, primary_light_max_priority_casters);
@@ -5464,6 +5571,8 @@ void RasterizerSceneGLFF::initialize() {
 	normalization_cube_tex = 0;
 	reflection_probes_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/reflection_probes", true) && has_cube_map && has_texgen_reflection_map;
 	sky_reflections_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/sky_reflections", true);
+	// Height fog costs a CPU pass over every drawn vertex while enabled.
+	_fog_height_fog_setting = GLOBAL_DEF("rendering/quality/gl_fixed_function/height_fog", true);
 	normal_maps_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/normal_maps", true) && has_multitexture && has_texture_env_combine && has_texture_env_dot3 && has_cube_map && max_texture_units >= DOT3_UNITS;
 	print_verbose(vformat("GLFF: normal maps %s.", normal_maps_enabled ? "on (Dot3)" : "off"));
 
