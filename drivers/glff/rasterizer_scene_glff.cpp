@@ -458,6 +458,24 @@ static void _build_triplanar_uvs(PoolVector<Vector2> &triplanar_uvs, const Raste
 // translucent albedo / vertex alpha. These are drawn after all opaque
 // geometry, back to front, without depth writes (GLES2's default
 // depth_draw_opaque), and are not relit by the stencil-shadow pass.
+// Vertex colours times the material albedo, cached on the surface. Godot
+// multiplies COLOR into the albedo; GL_COLOR_MATERIAL (lit) and a plain
+// colour array (unlit) would replace it instead.
+static const Color *_surface_tinted_colors(RasterizerStorageGLFF::Surface *p_surface, const Color &p_albedo) {
+	int n = p_surface->colors.size();
+	if (!p_surface->colors_tint_valid || p_surface->colors_tint != p_albedo || p_surface->colors_tinted.size() != n) {
+		p_surface->colors_tinted.resize(n);
+		PoolVector<Color>::Read r = p_surface->colors.read();
+		Color *w = p_surface->colors_tinted.ptrw();
+		for (int i = 0; i < n; i++) {
+			w[i] = r[i] * p_albedo;
+		}
+		p_surface->colors_tint = p_albedo;
+		p_surface->colors_tint_valid = true;
+	}
+	return p_surface->colors_tinted.ptr();
+}
+
 static bool _surface_is_translucent(const RasterizerStorageGLFF::Material *p_mat, const RasterizerStorageGLFF::Shader *p_shader, const RasterizerStorageGLFF::Surface *p_surface) {
 	if (p_mat && p_mat->ff_active) {
 		return p_mat->ff_blend_mode != RasterizerStorageGLFF::GLFF_BLEND_MIX || p_mat->albedo.a < 0.999f;
@@ -2872,8 +2890,40 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 			// pass enables/disables it per-surface, relight never
 			// touches it) -- fixed alongside for the same reason, even
 			// without a confirmed repro for it specifically.
-			glDisable(GL_COLOR_MATERIAL);
 			glDisable(GL_ALPHA_TEST);
+
+			// Same albedo as the base pass: vertex colour and albedo
+			// texture (triplanar excepted), or the added/overwritten light
+			// comes out untextured.
+			bool from_vertex_color = !(mat && mat->ff_active) && shader && shader->albedo_from_vertex_color && surface->has_colors;
+			if (from_vertex_color) {
+				glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
+				glEnable(GL_COLOR_MATERIAL);
+				glEnableClientState(GL_COLOR_ARRAY);
+				glColorPointer(4, GL_FLOAT, 0, _surface_tinted_colors(surface, Color(albedo.r, albedo.g, albedo.b, 1.0f)));
+			} else {
+				glDisable(GL_COLOR_MATERIAL);
+				glDisableClientState(GL_COLOR_ARRAY);
+			}
+
+			RasterizerStorageGLFF::Texture *tex = (mat && !mat->ff_active && mat->albedo_texture.is_valid()) ? p_storage->texture_owner.getornull(mat->albedo_texture) : nullptr;
+			if (tex) {
+				tex = tex->get_ptr();
+			}
+			PoolVector<Vector2>::Read ur;
+			bool textured = tex && surface->has_uvs && !(shader && shader->uv1_triplanar);
+			if (textured) {
+				glEnable(GL_TEXTURE_2D);
+				glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+				glBindTexture(GL_TEXTURE_2D, tex->tex_id);
+				_set_tex_matrix_scale(tex);
+				ur = surface->uvs.read();
+				glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+				glTexCoordPointer(2, GL_FLOAT, 0, ur.ptr());
+			} else {
+				glDisable(GL_TEXTURE_2D);
+				glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+			}
 
 			PoolVector<Vector3>::Read vr = surface->vertices.read();
 			PoolVector<Vector3>::Read nr = surface->normals.read();
@@ -2896,6 +2946,11 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 		}
 	}
 	glDisable(GL_STENCIL_TEST);
+	glDisable(GL_TEXTURE_2D);
+	glDisable(GL_COLOR_MATERIAL);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glDisableClientState(GL_COLOR_ARRAY);
+	_set_tex_matrix_scale(nullptr);
 	p_light_setup->suppressed_slot = -1;
 	p_light_setup->disable_all();
 	_fog_set_color(GLFF_FOG_COLOR_ENV);
@@ -3694,9 +3749,10 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				// into unrelated draws. Not exposed on FixedFunctionMaterial
 				// (godot-ports#35 didn't request it).
 				bool effective_albedo_from_vertex_color = (mat && mat->ff_active) ? false : (shader && shader->albedo_from_vertex_color);
-				if (effective_albedo_from_vertex_color) {
+				if (effective_albedo_from_vertex_color && surface->has_colors) {
+					// Ambient-disabled surfaces keep their black GL_AMBIENT.
+					glColorMaterial(GL_FRONT_AND_BACK, effective_ambient_disabled ? GL_DIFFUSE : GL_AMBIENT_AND_DIFFUSE);
 					glEnable(GL_COLOR_MATERIAL);
-					glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
 				} else {
 					glDisable(GL_COLOR_MATERIAL);
 				}
@@ -3709,11 +3765,9 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				// effective_albedo_from_vertex_color (just above) is the
 				// separate *shaded*-surface case, needing both the array
 				// AND GL_COLOR_MATERIAL together.
-				PoolVector<Color>::Read cr;
 				if (surface->has_colors && effective_albedo_from_vertex_color) {
-					cr = surface->colors.read();
 					glEnableClientState(GL_COLOR_ARRAY);
-					glColorPointer(4, GL_FLOAT, 0, cr.ptr());
+					glColorPointer(4, GL_FLOAT, 0, _surface_tinted_colors(surface, albedo));
 				} else {
 					glDisableClientState(GL_COLOR_ARRAY);
 				}

@@ -754,6 +754,12 @@ public:
 		PoolVector<Color> colors;
 		PoolVector<Vector2> uvs;
 		PoolVector<Vector2> uv2;
+		// colors × material albedo, rebuilt when the albedo changes
+		// (Godot multiplies vertex colour into albedo; GL_COLOR_MATERIAL
+		// and unlit colour arrays would replace it).
+		Vector<Color> colors_tinted;
+		Color colors_tint;
+		bool colors_tint_valid = false;
 		bool has_normals = false;
 		bool has_colors = false;
 		bool has_uvs = false;

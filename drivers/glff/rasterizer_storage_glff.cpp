@@ -543,6 +543,7 @@ void RasterizerStorageGLFF::_decode_surface_arrays(Surface *surface) {
 
 	surface->has_normals = (p_format & VS::ARRAY_FORMAT_NORMAL) != 0;
 	surface->has_colors = (p_format & VS::ARRAY_FORMAT_COLOR) != 0;
+	surface->colors_tint_valid = false;
 	surface->has_uvs = (p_format & VS::ARRAY_FORMAT_TEX_UV) != 0;
 	surface->has_uv2 = (p_format & VS::ARRAY_FORMAT_TEX_UV2) != 0;
 
