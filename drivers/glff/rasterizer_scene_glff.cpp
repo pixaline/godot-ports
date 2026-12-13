@@ -3681,6 +3681,55 @@ static void _render_immediate_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 	glPopMatrix();
 }
 
+// Average colour of a sky panorama, weighted by solid angle (cos of the
+// latitude), from a 64x32 sample grid of the kept image. Computed once per
+// panorama.
+static Color _sky_average(RasterizerStorageGLFF *p_storage, RasterizerStorageGLFF::Sky *p_sky) {
+	if (p_sky->average_of == p_sky->panorama) {
+		return p_sky->average;
+	}
+	p_sky->average_of = p_sky->panorama;
+	p_sky->average = Color(0, 0, 0);
+	RasterizerStorageGLFF::Texture *tex = p_storage->texture_owner.getornull(p_sky->panorama);
+	if (tex) {
+		tex = tex->get_ptr();
+	}
+	if (!tex || tex->cached_image.is_null() || tex->cached_image->empty()) {
+		return p_sky->average;
+	}
+	Ref<Image> img = tex->cached_image;
+	if (img->is_compressed()) {
+		img = img->duplicate();
+		img->decompress();
+		if (img->is_compressed()) {
+			return p_sky->average;
+		}
+	}
+	int w = img->get_width();
+	int h = img->get_height();
+	const int SX = 64, SY = 32;
+	float r = 0, g = 0, b = 0, total = 0;
+	img->lock();
+	for (int y = 0; y < SY; y++) {
+		float lat = Math_PI * ((y + 0.5f) / SY - 0.5f);
+		float weight = Math::cos(lat);
+		int py = MIN(h - 1, (int)((y + 0.5f) * h / SY));
+		for (int x = 0; x < SX; x++) {
+			int px = MIN(w - 1, (int)((x + 0.5f) * w / SX));
+			Color c = img->get_pixel(px, py);
+			r += c.r * weight;
+			g += c.g * weight;
+			b += c.b * weight;
+			total += weight;
+		}
+	}
+	img->unlock();
+	if (total > 0.0f) {
+		p_sky->average = Color(r / total, g / total, b / total);
+	}
+	return p_sky->average;
+}
+
 // Phase 3 (godot-ports#14 proposal): real mesh/material rendering, walking
 // p_cull_result instead of Phase 1's hardcoded test triangle. Scope
 // deliberately excludes (see rasterizer_storage_glff.h's Surface/Material
@@ -3698,7 +3747,18 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	Color ambient_color(0, 0, 0, 1);
 	Environment *env = p_environment.is_valid() ? environment_owner.getornull(p_environment) : nullptr;
 	if (env) {
-		ambient_color = Color(env->ambient_color.r * env->ambient_energy, env->ambient_color.g * env->ambient_energy, env->ambient_color.b * env->ambient_energy, 1.0);
+		// GLES2: mix(ambient_color, sky irradiance * bg_energy,
+		// sky_contribution) * ambient_energy. The sky term is constant here
+		// (per-vertex lighting has no per-normal sky lookup): the
+		// panorama's average.
+		Color amb = env->ambient_color;
+		bool sky_bg = env->bg_mode == VS::ENV_BG_SKY || env->bg_mode == VS::ENV_BG_COLOR_SKY;
+		RasterizerStorageGLFF::Sky *sky = (sky_bg && env->sky.is_valid()) ? storage->sky_owner.getornull(env->sky) : nullptr;
+		if (sky && env->ambient_sky_contribution > 0.0f) {
+			Color s = _sky_average(storage, sky) * env->bg_energy;
+			amb = amb.linear_interpolate(s, CLAMP(env->ambient_sky_contribution, 0.0f, 1.0f));
+		}
+		ambient_color = Color(amb.r * env->ambient_energy, amb.g * env->ambient_energy, amb.b * env->ambient_energy, 1.0);
 	}
 
 	// GLES2 without a sky (no radiance map): ambient is exactly
@@ -3827,7 +3887,10 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 		primary_light_max_priority_casters = light->shadow_max_priority_casters;
 	}
 
-	bool scene_lit = light_setup.has_lights() || env_without_sky;
+	// With an Environment, surfaces are lit by its ambient light even
+	// without lights (sky backgrounds included, now that the sky gives
+	// ambient), as in GLES2.
+	bool scene_lit = light_setup.has_lights() || env;
 
 	// Fog for everything after the sky.
 	_fog_begin(env, p_cam_projection, p_cam_transform, has_primary_directional_light, primary_directional_light_dir_world);

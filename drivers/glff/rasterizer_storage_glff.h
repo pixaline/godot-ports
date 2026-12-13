@@ -301,6 +301,10 @@ public:
 	   PanoramaSky is handled. */
 	struct Sky : public RID_Data {
 		RID panorama;
+		// Average radiance of the panorama, weighted by solid angle: the
+		// sky's ambient light (RasterizerSceneGLFF::_sky_average()).
+		Color average;
+		RID average_of; // panorama the average was taken from
 	};
 	mutable RID_Owner<Sky> sky_owner;
 
@@ -309,6 +313,7 @@ public:
 		Sky *s = sky_owner.getornull(p_sky);
 		ERR_FAIL_COND(!s);
 		s->panorama = p_cube_map;
+		s->average_of = RID();
 	}
 
 	/* SHADER -- real for Phase 4 (godot-ports#24), but only as a tiny

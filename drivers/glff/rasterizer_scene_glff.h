@@ -52,6 +52,7 @@ public:
 		float bg_energy;
 		Color ambient_color;
 		float ambient_energy;
+		float ambient_sky_contribution;
 		int canvas_max_layer;
 		// godot-ports#30: real panorama-sky RID, drawn as an ordinary
 		// textured skybox (see render_scene()'s _draw_skybox() call) when
@@ -95,6 +96,7 @@ public:
 			bg_mode = VS::ENV_BG_CLEAR_COLOR;
 			bg_energy = 1.0;
 			ambient_energy = 1.0;
+			ambient_sky_contribution = 0.0;
 			canvas_max_layer = 0;
 			glow_enabled = false;
 			glow_intensity = 1.0;
@@ -154,6 +156,7 @@ public:
 		ERR_FAIL_COND(!e);
 		e->ambient_color = p_color;
 		e->ambient_energy = p_energy;
+		e->ambient_sky_contribution = p_sky_contribution;
 	}
 	virtual void environment_set_camera_feed_id(RID p_env, int p_camera_feed_id) {}
 	virtual void environment_set_dof_blur_near(RID p_env, bool p_enable, float p_distance, float p_transition, float p_far_amount, VS::EnvironmentDOFBlurQuality p_quality) {}
