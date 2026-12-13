@@ -263,6 +263,9 @@ void RasterizerStorageGLFF::_texture_apply_params(Texture *p_texture) {
 	}
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter ? GL_LINEAR : GL_NEAREST);
+	// Only the uploaded levels count towards completeness (GL 1.2), so a
+	// chain that stops early can't turn the texture white.
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, MAX(p_texture->gl_mipmap_levels - 1, 0));
 
 	if (texture_config.has_anisotropic) {
 		float level = ((flags & VS::TEXTURE_FLAG_ANISOTROPIC_FILTER) && p_texture->gl_mipmap_levels > 1) ? texture_config.anisotropic_level : 1.0f;
@@ -313,6 +316,11 @@ bool RasterizerStorageGLFF::_texture_upload_compressed(Texture *p_texture, const
 	for (int i = 0; i < levels; i++) {
 		int ofs, size, mw, mh;
 		p_image->get_mipmap_offset_size_and_dimensions(i, ofs, size, mw, mh);
+		// Image reports the dimensions of levels below 4x4 clamped to the
+		// DXT block size; GL needs the real ones (2x2, 1x1), or the texture
+		// is incomplete and samples white. The data size is the same.
+		mw = MAX(1, w >> i);
+		mh = MAX(1, h >> i);
 		glCompressedTexImage2D(GL_TEXTURE_2D, i, gl_format, mw, mh, 0, size, r.ptr() + ofs);
 		uploaded += size;
 	}
