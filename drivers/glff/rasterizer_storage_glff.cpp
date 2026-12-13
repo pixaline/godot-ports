@@ -191,10 +191,29 @@ static void _get_gl_format(Image::Format p_format, Ref<Image> &r_image, GLenum &
 			break;
 		default:
 			if (r_image.is_valid()) {
+				Image::Format source_format = r_image->get_format();
 				if (r_image->is_compressed()) {
 					r_image->decompress();
 				}
 				r_image->convert(Image::FORMAT_RGBA8);
+				// Two-channel images are normal maps (VRAM-compressed normal
+				// maps import as RGTC RG); Godot's shaders rebuild Z from X/Y,
+				// the Dot3 path needs it in the texture.
+				if (source_format == Image::FORMAT_RGTC_RG || source_format == Image::FORMAT_RG8) {
+					PoolVector<uint8_t> data = r_image->get_data();
+					{
+						PoolVector<uint8_t>::Write w = data.write();
+						int n = data.size() / 4;
+						for (int i = 0; i < n; i++) {
+							float x = w[i * 4 + 0] / 127.5f - 1.0f;
+							float y = w[i * 4 + 1] / 127.5f - 1.0f;
+							float z = Math::sqrt(MAX(0.0f, 1.0f - x * x - y * y));
+							w[i * 4 + 2] = (uint8_t)CLAMP((z * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f);
+							w[i * 4 + 3] = 255;
+						}
+					}
+					r_image->create(r_image->get_width(), r_image->get_height(), r_image->has_mipmaps(), Image::FORMAT_RGBA8, data);
+				}
 			}
 			r_gl_format = GL_RGBA;
 			r_gl_internal_format = GL_RGBA;
@@ -834,6 +853,15 @@ void RasterizerStorageGLFF::_decode_surface_arrays(Surface *surface) {
 	surface->vbo_dirty = true;
 	surface->has_uvs = (p_format & VS::ARRAY_FORMAT_TEX_UV) != 0;
 	surface->has_uv2 = (p_format & VS::ARRAY_FORMAT_TEX_UV2) != 0;
+	surface->has_tangents = (p_format & VS::ARRAY_FORMAT_TANGENT) && surface->has_normals;
+	surface->dot3_light_valid = false;
+	if (surface->has_tangents) {
+		surface->tangents.resize(p_vertex_count);
+		surface->bitangents.resize(p_vertex_count);
+	} else {
+		surface->tangents.clear();
+		surface->bitangents.clear();
+	}
 
 	if (!(p_vertex_count > 0 && (p_format & VS::ARRAY_FORMAT_VERTEX))) {
 		return;
@@ -904,6 +932,33 @@ void RasterizerStorageGLFF::_decode_surface_arrays(Surface *surface) {
 				const float *f = (const float *)nptr;
 				nw[i] = Vector3(f[0], f[1], f[2]);
 			}
+		}
+
+		if (surface->has_tangents) {
+			const uint8_t *tptr = base + offsets[VS::ARRAY_TANGENT] + i * strides[VS::ARRAY_TANGENT];
+			Vector3 t;
+			float sign = 1.0f;
+			if (p_format & VS::ARRAY_FLAG_USE_OCTAHEDRAL_COMPRESSION) {
+				Vector2 oct;
+				if ((p_format & VS::ARRAY_COMPRESS_TANGENT) && normal_packed_byte) {
+					const int8_t *b = (const int8_t *)tptr;
+					oct = Vector2(b[0] / 127.0f, b[1] / 127.0f);
+				} else {
+					const int16_t *s16 = (const int16_t *)tptr;
+					oct = Vector2(s16[0] / 32767.0f, s16[1] / 32767.0f);
+				}
+				t = VisualServer::oct_to_tangent(oct, &sign);
+			} else if (p_format & VS::ARRAY_COMPRESS_TANGENT) {
+				const int8_t *b = (const int8_t *)tptr;
+				t = Vector3(b[0] / 127.0f, b[1] / 127.0f, b[2] / 127.0f);
+				sign = b[3] < 0 ? -1.0f : 1.0f;
+			} else {
+				const float *f = (const float *)tptr;
+				t = Vector3(f[0], f[1], f[2]);
+				sign = f[3] < 0 ? -1.0f : 1.0f;
+			}
+			surface->tangents.write[i] = t;
+			surface->bitangents.write[i] = nw[i].cross(t) * sign;
 		}
 
 		if (surface->has_colors) {

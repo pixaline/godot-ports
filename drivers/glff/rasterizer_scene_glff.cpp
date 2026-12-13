@@ -2,10 +2,14 @@
 
 #include "rasterizer_storage_glff.h"
 #include "core/local_vector.h"
+#include "core/project_settings.h"
 #include "core/map.h"
 #include "core/pair.h"
 #include <stdio.h>
 #include <string.h>
+
+// Texture units a normal-mapped (Dot3) draw uses, see _setup_dot3_units().
+static const int DOT3_UNITS = 5;
 
 // Transform -> GL column-major 4x4. Basis::xform() (see core/math/basis.h)
 // confirms elements[row] is a ROW of the basis, i.e. elements[row].x/y/z
@@ -570,6 +574,218 @@ struct _GLFFSurfaceElement {
 };
 static LocalVector<_GLFFSurfaceElement> _surface_elements;
 static const int MAX_NEXT_PASS_DEPTH = 4;
+
+// Normal maps with Dot3 combiners (any GL with texture_env_combine/dot3,
+// cube maps and 5 texture units, e.g. Radeon 9550, GMA X3100). Only the
+// primary directional light is bumped; every other light stays per-vertex.
+// Per vertex, the light direction in tangent space goes in as texture
+// coordinates into a normalization cube map (unit 0), which keeps the
+// primary colour free for the normal GL lighting:
+//   unit 0  cube map            -> L (tangent space, normalized)
+//   unit 1  normal map          -> DOT3(N, L)
+//   unit 2  constant            -> * sun colour * albedo colour
+//   unit 3  primary colour      -> + ambient, other lights, emission
+//   unit 4  albedo texture      -> * albedo
+// Unit 3 is left out for the sun-only relight draw.
+
+// 32x32 per face: each texel holds its own direction, normalized and
+// biased to 0..1.
+static GLuint _normalization_cube(RasterizerSceneGLFF *p_scene) {
+	if (p_scene->normalization_cube_tex) {
+		return p_scene->normalization_cube_tex;
+	}
+	const int size = 32;
+	Vector<uint8_t> face;
+	face.resize(size * size * 3);
+	glGenTextures(1, &p_scene->normalization_cube_tex);
+	glBindTexture(GL_TEXTURE_CUBE_MAP, p_scene->normalization_cube_tex);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	for (int f = 0; f < 6; f++) {
+		uint8_t *w = face.ptrw();
+		for (int y = 0; y < size; y++) {
+			for (int x = 0; x < size; x++) {
+				float sc = (x + 0.5f) / size * 2.0f - 1.0f;
+				float tc = (y + 0.5f) / size * 2.0f - 1.0f;
+				Vector3 v;
+				switch (f) {
+					case 0:
+						v = Vector3(1, -tc, -sc);
+						break; // +X
+					case 1:
+						v = Vector3(-1, -tc, sc);
+						break; // -X
+					case 2:
+						v = Vector3(sc, 1, tc);
+						break; // +Y
+					case 3:
+						v = Vector3(sc, -1, -tc);
+						break; // -Y
+					case 4:
+						v = Vector3(sc, -tc, 1);
+						break; // +Z
+					default:
+						v = Vector3(-sc, -tc, -1);
+						break; // -Z
+				}
+				v.normalize();
+				uint8_t *t = w + (y * size + x) * 3;
+				t[0] = (uint8_t)CLAMP((v.x * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f);
+				t[1] = (uint8_t)CLAMP((v.y * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f);
+				t[2] = (uint8_t)CLAMP((v.z * 0.5f + 0.5f) * 255.0f + 0.5f, 0.0f, 255.0f);
+			}
+		}
+		glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, GL_RGB, size, size, 0, GL_RGB, GL_UNSIGNED_BYTE, face.ptr());
+	}
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	RasterizerStorageGLFF::texture_mem_used += 6 * size * size * 3;
+	return p_scene->normalization_cube_tex;
+}
+
+// Per-vertex light vector in tangent space (T.L, B.L, N.L), cached on the
+// surface for one object-space light direction. normal_scale scales the
+// normal map's x/y (exact for the common 1 and -1).
+static const Vector3 *_surface_dot3_light(RasterizerStorageGLFF::Surface *p_surface, const Vector3 &p_light_obj, float p_normal_scale) {
+	int n = p_surface->tangents.size();
+	if (!p_surface->dot3_light_valid || p_surface->dot3_light_dir != p_light_obj || p_surface->dot3_normal_scale != p_normal_scale || p_surface->dot3_light.size() != n) {
+		p_surface->dot3_light.resize(n);
+		PoolVector<Vector3>::Read nr = p_surface->normals.read();
+		const Vector3 *t = p_surface->tangents.ptr();
+		const Vector3 *b = p_surface->bitangents.ptr();
+		Vector3 *w = p_surface->dot3_light.ptrw();
+		for (int i = 0; i < n; i++) {
+			w[i] = Vector3(t[i].dot(p_light_obj) * p_normal_scale, b[i].dot(p_light_obj) * p_normal_scale, nr[i].dot(p_light_obj));
+		}
+		p_surface->dot3_light_dir = p_light_obj;
+		p_surface->dot3_normal_scale = p_normal_scale;
+		p_surface->dot3_light_valid = true;
+	}
+	return p_surface->dot3_light.ptr();
+}
+
+static void _dot3_select_unit(int p_unit) {
+	glActiveTexture(GL_TEXTURE0 + p_unit);
+	glClientActiveTexture(GL_TEXTURE0 + p_unit);
+}
+
+static void _dot3_combine(GLenum p_rgb_func, GLenum p_src0, GLenum p_src1, GLenum p_alpha_func, GLenum p_alpha_src0, GLenum p_alpha_src1, float p_scale) {
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+	glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, p_rgb_func);
+	glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, p_src0);
+	glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR);
+	glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, p_src1);
+	glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_SRC_COLOR);
+	glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, p_alpha_func);
+	glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, p_alpha_src0);
+	glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_ALPHA, GL_SRC_ALPHA);
+	glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_ALPHA, p_alpha_src1);
+	glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_ALPHA, GL_SRC_ALPHA);
+	glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, p_scale);
+	glTexEnvf(GL_TEXTURE_ENV, GL_ALPHA_SCALE, 1.0f);
+}
+
+// Sets units 0..3 (or 0..4 with an albedo texture) for a Dot3 draw; the
+// vertex arrays are set by the caller. p_add_primary false: sun only.
+static void _setup_dot3_units(RasterizerSceneGLFF *p_scene, RasterizerStorageGLFF::Surface *p_surface, RasterizerStorageGLFF::Texture *p_normal_tex, RasterizerStorageGLFF::Texture *p_albedo_tex, const Color &p_sun_albedo, bool p_add_primary, const Vector2 &p_uv_scale, const Vector2 &p_uv_offset, const Vector3 &p_light_obj, float p_normal_scale, const Vector2 *p_client_uvs) {
+	GLuint cube = _normalization_cube(p_scene);
+
+	// Unit 0: tangent-space light vector, normalized by the cube map.
+	_dot3_select_unit(0);
+	glDisable(GL_TEXTURE_2D);
+	glEnable(GL_TEXTURE_CUBE_MAP);
+	glBindTexture(GL_TEXTURE_CUBE_MAP, cube);
+	_dot3_combine(GL_REPLACE, GL_TEXTURE, GL_TEXTURE, GL_REPLACE, GL_PRIMARY_COLOR, GL_PRIMARY_COLOR, 1.0f);
+	_set_tex_matrix_scale(nullptr);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glTexCoordPointer(3, GL_FLOAT, 0, glff_client_ptr(_surface_dot3_light(p_surface, p_light_obj, p_normal_scale)));
+
+	// Unit 1: N.L.
+	_dot3_select_unit(1);
+	glEnable(GL_TEXTURE_2D);
+	glff_bind_texture(p_normal_tex);
+	_dot3_combine(GL_DOT3_RGB, GL_TEXTURE, GL_PREVIOUS, GL_REPLACE, GL_PREVIOUS, GL_PREVIOUS, 1.0f);
+	_set_tex_matrix_uv(p_normal_tex, p_uv_scale, p_uv_offset);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(p_surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, p_client_uvs));
+
+	// Unit 2: * sun colour * albedo colour. Stages clamp to 0..1, so
+	// brighter constants go through RGB_SCALE.
+	_dot3_select_unit(2);
+	glEnable(GL_TEXTURE_2D); // needs a texture to run; it isn't sampled
+	glff_bind_texture(p_normal_tex);
+	float m = MAX(p_sun_albedo.r, MAX(p_sun_albedo.g, p_sun_albedo.b));
+	float scale = m > 2.0f ? 4.0f : (m > 1.0f ? 2.0f : 1.0f);
+	GLfloat constant[4] = { MIN(p_sun_albedo.r / scale, 1.0f), MIN(p_sun_albedo.g / scale, 1.0f), MIN(p_sun_albedo.b / scale, 1.0f), 1.0f };
+	glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, constant);
+	_dot3_combine(GL_MODULATE, GL_PREVIOUS, GL_CONSTANT, GL_REPLACE, GL_PREVIOUS, GL_PREVIOUS, scale);
+	_set_tex_matrix_scale(nullptr);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+
+	int unit = 3;
+	if (p_add_primary) {
+		// Unit 3: + per-vertex lighting (ambient, other lights, emission).
+		_dot3_select_unit(3);
+		glEnable(GL_TEXTURE_2D);
+		glff_bind_texture(p_normal_tex);
+		_dot3_combine(GL_ADD, GL_PREVIOUS, GL_PRIMARY_COLOR, GL_REPLACE, GL_PREVIOUS, GL_PREVIOUS, 1.0f);
+		_set_tex_matrix_scale(nullptr);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		unit = 4;
+	}
+
+	if (p_albedo_tex) {
+		_dot3_select_unit(unit);
+		glEnable(GL_TEXTURE_2D);
+		glff_bind_texture(p_albedo_tex);
+		_dot3_combine(GL_MODULATE, GL_PREVIOUS, GL_TEXTURE, GL_MODULATE, GL_PREVIOUS, GL_TEXTURE, 1.0f);
+		_set_tex_matrix_uv(p_albedo_tex, p_uv_scale, p_uv_offset);
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(p_surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, p_client_uvs));
+	}
+	_dot3_select_unit(0);
+}
+
+// Units back to the single-texture state everything else expects.
+static void _reset_dot3_units() {
+	for (int u = DOT3_UNITS - 1; u >= 0; u--) {
+		_dot3_select_unit(u);
+		glDisable(GL_TEXTURE_CUBE_MAP);
+		if (u > 0) {
+			glDisable(GL_TEXTURE_2D);
+		}
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.0f);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		_set_tex_matrix_scale(nullptr);
+	}
+}
+
+// Object-space direction towards the light, for the tangent frame
+// (inverse, not transpose: scaled objects stay right). Zero if degenerate.
+static Vector3 _dot3_light_object_space(const Transform &p_transform, const Vector3 &p_dir_world) {
+	real_t det = p_transform.basis.determinant();
+	if (Math::is_zero_approx(det)) {
+		return Vector3();
+	}
+	return p_transform.basis.inverse().xform(p_dir_world).normalized();
+}
+
+// The material's normal map texture, if it has a usable one.
+static RasterizerStorageGLFF::Texture *_material_normal_texture(RasterizerStorageGLFF *p_storage, const RasterizerStorageGLFF::Material *p_mat) {
+	const Map<StringName, Variant>::Element *E = p_mat->params.find("texture_normal");
+	if (!E || E->get().get_type() == Variant::NIL) {
+		return nullptr;
+	}
+	RasterizerStorageGLFF::Texture *t = p_storage->texture_owner.getornull(RID(E->get()));
+	return t ? t->get_ptr() : nullptr;
+}
+
+static float _material_normal_scale(const RasterizerStorageGLFF::Material *p_mat) {
+	const Map<StringName, Variant>::Element *E = p_mat->params.find("normal_scale");
+	return E ? (float)E->get() : 1.0f;
+}
 
 static bool _surface_is_translucent(const RasterizerStorageGLFF::Material *p_mat, const RasterizerStorageGLFF::Shader *p_shader, const RasterizerStorageGLFF::Surface *p_surface) {
 	if (p_mat && p_mat->ff_active) {
@@ -2750,6 +2966,18 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 	// applied per instance below. Additive: this light only (the base pass
 	// already drew the others).
 	const int primary_slot = p_gl_light - GL_LIGHT0;
+	// Additive mode draws the sun itself here, so normal-mapped surfaces
+	// get it bumped (Dot3, sun only) instead of per vertex.
+	RasterizerSceneGLFF *scene = p_light_setup->scene;
+	Color sun_color;
+	{
+		const RasterizerSceneGLFF::LightInstance *li = p_light_setup->slot_light[primary_slot];
+		const RasterizerStorageGLFF::Light *light = li ? p_storage->light_owner.getornull(li->light) : nullptr;
+		if (light) {
+			float energy = light->param[VS::LIGHT_PARAM_ENERGY] * (light->negative ? -1.0f : 1.0f);
+			sun_color = Color(light->color.r * energy, light->color.g * energy, light->color.b * energy);
+		}
+	}
 	if (subtractive) {
 		p_light_setup->suppressed_slot = primary_slot;
 		glDisable(GL_BLEND);
@@ -3034,11 +3262,36 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 			glEnableClientState(GL_NORMAL_ARRAY);
 			glNormalPointer(GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_NORMAL, nr.ptr()));
 
+			RasterizerStorageGLFF::Texture *normal_tex = nullptr;
+			Vector3 light_obj;
+			if (!subtractive && scene->normal_maps_enabled && mat && !mat->ff_active && shader && shader->normal_map && !shader->uv1_triplanar && surface->has_tangents && surface->has_uvs) {
+				light_obj = _dot3_light_object_space(instance->transform, p_light_dir_world);
+				if (light_obj != Vector3()) {
+					normal_tex = _material_normal_texture(p_storage, mat);
+				}
+			}
+			if (normal_tex) {
+				glDisable(GL_LIGHTING);
+				glDisable(GL_COLOR_MATERIAL);
+				glDisableClientState(GL_COLOR_ARRAY);
+				glColor4f(1, 1, 1, 1);
+				Vector2 uv_scale, uv_offset;
+				_material_uv_transform(mat, false, uv_scale, uv_offset);
+				PoolVector<Vector2>::Read dur = surface->uvs.read();
+				Color sun_albedo(sun_color.r * albedo.r, sun_color.g * albedo.g, sun_color.b * albedo.b);
+				_setup_dot3_units(scene, surface, normal_tex, textured ? tex : nullptr, sun_albedo, false, uv_scale, uv_offset, light_obj, _material_normal_scale(mat), dur.ptr());
+			}
+
 			PoolVector<uint8_t>::Read ir;
 			if (surface->index_count > 0) {
 				ir = surface->index_array.read();
 			}
 			glff_draw_surface(surface, _primitive_to_gl(surface->primitive), ir.ptr());
+
+			if (normal_tex) {
+				_reset_dot3_units();
+				glEnable(GL_LIGHTING);
+			}
 		}
 		if (matrix_pushed) {
 			_restore_front_face();
@@ -3964,6 +4217,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// directional lights take the first slots for the whole frame.
 	_GLFFLightSetup light_setup(this, storage);
 	const LightInstance *primary_li = light_setup.begin(p_light_cull_result, p_light_cull_count);
+	Color primary_light_color;
 	if (primary_li) {
 		const RasterizerStorageGLFF::Light *light = storage->light_owner.getornull(primary_li->light);
 		has_primary_directional_light = true;
@@ -3973,6 +4227,8 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 		primary_light_relight_subtractive = light->shadow_relight_mode == VS::SHADOW_RELIGHT_MODE_SUBTRACTIVE;
 		primary_light_max_distance_casters = light->shadow_max_distance_casters;
 		primary_light_max_priority_casters = light->shadow_max_priority_casters;
+		float energy = light->param[VS::LIGHT_PARAM_ENERGY] * (light->negative ? -1.0f : 1.0f);
+		primary_light_color = Color(light->color.r * energy, light->color.g * energy, light->color.b * energy);
 	}
 
 	// With an Environment, surfaces are lit by its ambient light even
@@ -4388,12 +4644,32 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				} else if (scene_lit) {
 					glEnable(GL_LIGHTING);
 				}
-				// render_mode shadows_disabled: the stencil-shadowed light
-				// isn't left to the relight pass, it's drawn here.
-				if (light_setup.suppressed_slot >= 0 && !surface_unshaded) {
-					int slot = light_setup.suppressed_slot;
-					bool own_light = shader && !(mat && mat->ff_active) && shader->shadows_disabled;
-					light_setup._set_slot_enabled(slot, own_light && (light_setup.dir_cull_mask[slot] & instance->layer_mask));
+				// Normal map (Dot3): the primary light is drawn per pixel by
+				// the combiners, so its per-vertex GL light is off for this
+				// surface. With additive stencil shadows the sun comes from
+				// the relight pass instead (bumped there), so not here.
+				RasterizerStorageGLFF::Texture *dot3_normal_tex = nullptr;
+				Vector3 dot3_light_obj;
+				bool primary_in_base = !(primary_light_casts_shadow && !primary_light_relight_subtractive);
+				if (normal_maps_enabled && has_primary_directional_light && primary_in_base && scene_lit && !surface_unshaded && mat && !mat->ff_active && shader && shader->normal_map && !shader->uv1_triplanar && surface->has_tangents && surface->has_uvs && (light_setup.dir_cull_mask[0] & instance->layer_mask)) {
+					dot3_light_obj = _dot3_light_object_space(instance->transform, primary_directional_light_dir_world);
+					if (dot3_light_obj != Vector3()) {
+						dot3_normal_tex = _material_normal_texture(storage, mat);
+					}
+				}
+				bool dot3_surface = dot3_normal_tex != nullptr;
+
+				// Per-surface state of the primary light's slot (slot 0):
+				// render_mode shadows_disabled keeps the stencil-shadowed light
+				// here instead of leaving it to the relight pass; Dot3 surfaces
+				// draw it with the combiners.
+				if (has_primary_directional_light && !surface_unshaded) {
+					bool in_mask = light_setup.dir_cull_mask[0] & instance->layer_mask;
+					bool want = in_mask && !dot3_surface;
+					if (light_setup.suppressed_slot == 0) {
+						want = want && shader && !(mat && mat->ff_active) && shader->shadows_disabled;
+					}
+					light_setup._set_slot_enabled(0, want);
 				}
 
 				glEnableClientState(GL_VERTEX_ARRAY);
@@ -4500,6 +4776,12 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 							highest_unit_used = u;
 						}
 					}
+				} else if (dot3_surface) {
+					Vector2 uv_scale, uv_offset;
+					_material_uv_transform(mat, false, uv_scale, uv_offset);
+					ur = surface->uvs.read();
+					Color sun_albedo(primary_light_color.r * albedo.r, primary_light_color.g * albedo.g, primary_light_color.b * albedo.b);
+					_setup_dot3_units(this, surface, dot3_normal_tex, (tex && surface->has_uvs) ? tex : nullptr, sun_albedo, true, uv_scale, uv_offset, dot3_light_obj, _material_normal_scale(mat), ur.ptr());
 				} else if (tex && shader && shader->uv1_triplanar) {
 					glEnable(GL_TEXTURE_2D);
 					glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
@@ -4567,6 +4849,9 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 					}
 
 					glff_draw_surface(surface, gl_primitive, ir.ptr());
+				}
+				if (dot3_surface) {
+					_reset_dot3_units();
 				}
 
 	// godot-ports#23: baked lightmap modulation, a second draw
@@ -4872,6 +5157,18 @@ void RasterizerSceneGLFF::initialize() {
 		glGetIntegerv(GL_MAX_TEXTURE_UNITS, &gl_max_texture_units);
 		max_texture_units = MAX(1, (int)gl_max_texture_units);
 	}
+
+	{
+		const char *ver = (const char *)glGetString(GL_VERSION);
+		int major = 0, minor = 0;
+		if (ver) {
+			sscanf(ver, "%d.%d", &major, &minor);
+		}
+		has_cube_map = (ext && strstr(ext, "GL_ARB_texture_cube_map") != nullptr) || major > 1 || (major == 1 && minor >= 3);
+	}
+	normalization_cube_tex = 0;
+	normal_maps_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/normal_maps", true) && has_multitexture && has_texture_env_combine && has_texture_env_dot3 && has_cube_map && max_texture_units >= DOT3_UNITS;
+	print_verbose(vformat("GLFF: normal maps %s.", normal_maps_enabled ? "on (Dot3)" : "off"));
 
 	// GL_REFLECTION_MAP texgen mode is core since GL 1.3, or available via
 	// GL_NV_texgen_reflection on older hardware -- parse the leading

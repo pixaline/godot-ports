@@ -308,6 +308,11 @@ public:
 	// 1) -- render_scene() never issues a unit beyond this regardless of
 	// what a FixedFunctionMaterial or its project target-GPU tier declare.
 	int max_texture_units;
+	// Normal maps: Dot3 combiners, a normalization cube map and 5 texture
+	// units (see _setup_dot3_units() in rasterizer_scene_glff.cpp).
+	bool has_cube_map;
+	bool normal_maps_enabled;
+	GLuint normalization_cube_tex;
 
 	// GL_REFLECTION_MAP texgen -- core since GL 1.3, also available as
 	// GL_NV_texgen_reflection on older hardware (godot-ports#25/#32

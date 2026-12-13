@@ -432,6 +432,9 @@ public:
 		// blended in the translucent pass whatever the albedo alpha, as
 		// Godot puts every ALPHA-writing material there.
 		bool alpha_blend;
+		// SpatialMaterial normal map (drawn with Dot3, see
+		// RasterizerSceneGLFF::_setup_dot3_units()).
+		bool normal_map;
 		// Canvas render_mode blend_premul_alpha.
 		bool blend_premul_alpha;
 		String code;
@@ -468,6 +471,7 @@ public:
 			emission_op_mul = false;
 			emission_on_uv2 = false;
 			alpha_blend = false;
+			normal_map = false;
 			blend_premul_alpha = false;
 		}
 	};
@@ -543,6 +547,7 @@ public:
 		s->emission_enabled = p_code.find("uniform vec4 emission : hint_color;") != -1;
 		s->grow_enabled = p_code.find("VERTEX+=NORMAL*grow;") != -1;
 		s->emission_texture = p_code.find("uniform sampler2D texture_emission") != -1;
+		s->normal_map = p_code.find("NORMALMAP = texture(texture_normal,base_uv).rgb;") != -1;
 		s->alpha_blend = !s->use_alpha_scissor && p_code.find("ALPHA = albedo.a * albedo_tex.a;") != -1;
 		s->emission_op_mul = p_code.find("EMISSION = (emission.rgb*emission_tex)*emission_energy;") != -1;
 		s->emission_on_uv2 = p_code.find("emission_tex = texture(texture_emission,base_uv2)") != -1 || p_code.find("emission_tex = triplanar_texture(texture_emission,uv2_power_normal") != -1;
@@ -875,6 +880,17 @@ public:
 		PoolVector<Color> colors;
 		PoolVector<Vector2> uvs;
 		PoolVector<Vector2> uv2;
+		// Tangent frame for normal maps (RasterizerSceneGLFF's Dot3 path):
+		// tangent and bitangent (cross(normal, tangent) * tangent.w).
+		Vector<Vector3> tangents;
+		Vector<Vector3> bitangents;
+		bool has_tangents = false;
+		// Per-vertex light vector in tangent space for the normal map
+		// (Dot3) pass, cached for one object-space light direction.
+		Vector<Vector3> dot3_light;
+		Vector3 dot3_light_dir;
+		float dot3_normal_scale = 0.0f;
+		bool dot3_light_valid = false;
 
 		// Vertex buffer copy of the decoded arrays (one buffer, one section
 		// per attribute) and an index buffer, uploaded at the first draw
