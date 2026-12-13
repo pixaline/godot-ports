@@ -15,6 +15,10 @@
 // headers (e.g. the OS X 10.5 SDK's gl.h).
 #define GLFF_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
 #define GLFF_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+// GL_EXT_texture_compression_s3tc tokens.
+#define GLFF_COMPRESSED_RGBA_S3TC_DXT1_EXT 0x83F1
+#define GLFF_COMPRESSED_RGBA_S3TC_DXT3_EXT 0x83F2
+#define GLFF_COMPRESSED_RGBA_S3TC_DXT5_EXT 0x83F3
 
 GLuint RasterizerStorageGLFF::system_fbo = 0;
 RasterizerStorageGLFF::RenderInfo RasterizerStorageGLFF::render_info;
@@ -266,10 +270,75 @@ void RasterizerStorageGLFF::_texture_apply_params(Texture *p_texture) {
 	}
 }
 
+// DXT1/3/5 uploaded as they are, 4-8x smaller in video memory and on the
+// bus than decompressed RGBA. Only when nothing needs the pixels: the
+// image is power-of-two, within the size limit and, for a mipmapped
+// texture, carries its own mip chain (padding, resizing and mip generation
+// work on uncompressed data). Returns false to use the decompressing path.
+bool RasterizerStorageGLFF::_texture_upload_compressed(Texture *p_texture, const Ref<Image> &p_image, int p_level) {
+	if (!texture_config.has_s3tc || p_level != 0 || p_texture->is_render_target) {
+		return false;
+	}
+	GLenum gl_format;
+	switch (p_image->get_format()) {
+		case Image::FORMAT_DXT1:
+			gl_format = GLFF_COMPRESSED_RGBA_S3TC_DXT1_EXT;
+			break;
+		case Image::FORMAT_DXT3:
+			gl_format = GLFF_COMPRESSED_RGBA_S3TC_DXT3_EXT;
+			break;
+		case Image::FORMAT_DXT5:
+			gl_format = GLFF_COMPRESSED_RGBA_S3TC_DXT5_EXT;
+			break;
+		default:
+			return false;
+	}
+	int w = p_image->get_width();
+	int h = p_image->get_height();
+	if ((int)_next_pot(w) != w || (int)_next_pot(h) != h || w > texture_config.max_texture_size || h > texture_config.max_texture_size) {
+		return false;
+	}
+	bool want_mipmaps = p_texture->flags & VS::TEXTURE_FLAG_MIPMAPS;
+	if (want_mipmaps && !p_image->has_mipmaps()) {
+		return false;
+	}
+	int levels = want_mipmaps ? p_image->get_mipmap_count() + 1 : 1;
+
+	glBindTexture(GL_TEXTURE_2D, p_texture->tex_id);
+	for (int i = 0; i < 32 && glGetError() != GL_NO_ERROR; i++) {
+	}
+	PoolVector<uint8_t> data = p_image->get_data();
+	PoolVector<uint8_t>::Read r = data.read();
+	int uploaded = 0;
+	for (int i = 0; i < levels; i++) {
+		int ofs, size, mw, mh;
+		p_image->get_mipmap_offset_size_and_dimensions(i, ofs, size, mw, mh);
+		glCompressedTexImage2D(GL_TEXTURE_2D, i, gl_format, mw, mh, 0, size, r.ptr() + ofs);
+		uploaded += size;
+	}
+	if (glGetError() != GL_NO_ERROR) {
+		return false; // driver refused: decompress instead (re-specifies level 0)
+	}
+
+	p_texture->cached_image = p_image;
+	p_texture->gl_alloc_width = w;
+	p_texture->gl_alloc_height = h;
+	p_texture->gl_resized_pot = false;
+	p_texture->gl_mipmap_levels = levels;
+	p_texture->data_size = data.size();
+	track_texture_mem(p_texture->gl_mem_size, uploaded);
+	_texture_apply_params(p_texture);
+	return true;
+}
+
 void RasterizerStorageGLFF::texture_set_data(RID p_texture, const Ref<Image> &p_image, int p_level) {
 	Texture *texture = texture_owner.getornull(p_texture);
 	ERR_FAIL_COND(!texture);
 	ERR_FAIL_COND(p_image.is_null());
+
+	if (_texture_upload_compressed(texture, p_image, p_level)) {
+		return;
+	}
 
 	Ref<Image> img = p_image->duplicate();
 
@@ -1262,6 +1331,8 @@ void RasterizerStorageGLFF::initialize() {
 		int level = GLOBAL_GET("rendering/quality/filters/anisotropic_filter_level");
 		texture_config.anisotropic_level = MIN((float)MAX(level, 1), max_aniso);
 	}
+	texture_config.has_s3tc = ext && strstr(ext, "GL_EXT_texture_compression_s3tc") != nullptr && (gl_major > 1 || (gl_major == 1 && gl_minor >= 3));
+	print_verbose(vformat("GLFF: S3TC %s.", texture_config.has_s3tc ? "uploaded compressed" : "decompressed on the CPU"));
 	print_verbose(vformat("GLFF: max texture size %d, anisotropic filtering %s.", texture_config.max_texture_size, texture_config.has_anisotropic ? rtos(texture_config.anisotropic_level) + "x" : String("unavailable")));
 }
 

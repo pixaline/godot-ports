@@ -179,16 +179,19 @@ public:
 		bool use_fast_texture_filter; // rendering/quality/filters/use_nearest_mipmap_filter
 		bool has_anisotropic; // GL_EXT_texture_filter_anisotropic
 		float anisotropic_level;
+		bool has_s3tc; // GL_EXT_texture_compression_s3tc + GL 1.3 glCompressedTexImage2D
 
 		TextureConfig() {
 			max_texture_size = 1024; // GL 1.2 minimum is 64; set from GL in initialize()
 			use_fast_texture_filter = false;
 			has_anisotropic = false;
 			anisotropic_level = 1.0f;
+			has_s3tc = false;
 		}
 	} texture_config;
 
 	void _texture_apply_params(Texture *p_texture);
+	bool _texture_upload_compressed(Texture *p_texture, const Ref<Image> &p_image, int p_level);
 
 	virtual RID texture_create();
 	virtual void texture_allocate(RID p_texture, int p_width, int p_height, int p_depth_3d, Image::Format p_format, VS::TextureType p_type, uint32_t p_flags = VS::TEXTURE_FLAGS_DEFAULT);
@@ -2147,10 +2150,11 @@ public:
 		if (p_feature == "skinning_fallback") {
 			return true;
 		}
-		// S3TC textures are decompressed on the CPU before upload (see
-		// _get_gl_format()), so their .s3tc.stex imports can be loaded.
+		// S3TC textures are uploaded compressed where the GPU supports it
+		// (_texture_upload_compressed()), otherwise decompressed on the CPU
+		// (_get_gl_format()), so their .s3tc.stex imports can be loaded.
 		if (p_feature == "s3tc") {
-			return Image::_image_decompress_bc != nullptr;
+			return texture_config.has_s3tc || Image::_image_decompress_bc != nullptr;
 		}
 		return false;
 	}
