@@ -760,6 +760,87 @@ static _FORCE_INLINE_ void _restore_front_face() {
 	glFrontFace(GL_CW);
 }
 
+// Depth fog through GL_FOG (GL_LINEAR on eye depth). Godot's amount is
+// pow(smoothstep(begin, end, d), curve) * density (fog colour alpha); the
+// linear ramp is fitted to reach half of that at the same distance and the
+// full density at `end`. Like GLES2's additive light passes, additive
+// passes fog towards black, and the multiplying lightmap pass towards
+// white, so fog isn't applied twice. Height fog isn't drawn.
+enum _GLFFFogColor {
+	GLFF_FOG_COLOR_ENV,
+	GLFF_FOG_COLOR_BLACK,
+	GLFF_FOG_COLOR_WHITE,
+};
+static bool _fog_active = false;
+static GLfloat _fog_env_color[4] = { 0, 0, 0, 1 };
+
+static void _fog_end() {
+	if (_fog_active) {
+		glDisable(GL_FOG);
+		_fog_active = false;
+	}
+}
+
+static void _fog_begin(const RasterizerSceneGLFF::Environment *p_env, const CameraMatrix &p_cam_projection, const Transform &p_cam_transform, bool p_has_sun, const Vector3 &p_toward_sun) {
+	_fog_active = true; // so _fog_end() always disables
+	_fog_end();
+	if (!p_env || !p_env->fog_enabled || !p_env->fog_depth_enabled) {
+		return;
+	}
+	float density = CLAMP(p_env->fog_color.a, 0.0f, 1.0f);
+	if (density <= 0.0001f) {
+		return;
+	}
+	float begin = p_env->fog_depth_begin;
+	float end = p_env->fog_depth_end > 0.0f ? p_env->fog_depth_end : (float)p_cam_projection.get_z_far();
+	end = MAX(end, begin + 0.001f);
+
+	// Distance where pow(smoothstep(), curve) = 0.5: invert smoothstep.
+	float target = Math::pow(0.5f, 1.0f / MAX(p_env->fog_depth_curve, 0.001f));
+	float lo = 0.0f, hi = 1.0f;
+	for (int i = 0; i < 20; i++) {
+		float t = (lo + hi) * 0.5f;
+		if (t * t * (3.0f - 2.0f * t) < target) {
+			lo = t;
+		} else {
+			hi = t;
+		}
+	}
+	float d_half = begin + (end - begin) * (lo + hi) * 0.5f;
+	float gl_start = 2.0f * d_half - end;
+	float gl_end = gl_start + 2.0f * (end - d_half) / density;
+
+	// Sun scatter, per frame from the view direction (GLES2 does it per
+	// vertex against the light's travel direction).
+	Color c = p_env->fog_color;
+	if (p_has_sun && p_env->fog_sun_amount > 0.0f) {
+		Vector3 view_dir = -p_cam_transform.basis.get_axis(2).normalized();
+		float d = MAX(view_dir.dot(-p_toward_sun), 0.0f);
+		c = c.linear_interpolate(p_env->fog_sun_color, p_env->fog_sun_amount * Math::pow(d, 8.0f));
+	}
+	_fog_env_color[0] = c.r;
+	_fog_env_color[1] = c.g;
+	_fog_env_color[2] = c.b;
+	_fog_env_color[3] = 1.0f;
+
+	glFogi(GL_FOG_MODE, GL_LINEAR);
+	glFogf(GL_FOG_START, gl_start);
+	glFogf(GL_FOG_END, gl_end);
+	glFogfv(GL_FOG_COLOR, _fog_env_color);
+	glHint(GL_FOG_HINT, GL_DONT_CARE);
+	glEnable(GL_FOG);
+	_fog_active = true;
+}
+
+static void _fog_set_color(_GLFFFogColor p_color) {
+	if (!_fog_active) {
+		return;
+	}
+	static const GLfloat black[4] = { 0, 0, 0, 1 };
+	static const GLfloat white[4] = { 1, 1, 1, 1 };
+	glFogfv(GL_FOG_COLOR, p_color == GLFF_FOG_COLOR_BLACK ? black : (p_color == GLFF_FOG_COLOR_WHITE ? white : _fog_env_color));
+}
+
 // SpatialMaterial billboard modes, Billboard Keep Scale and Fixed Size
 // rewrite MODELVIEW_MATRIX in generated vertex code (Material3D::
 // _update_shader()). GLFF has no vertex stage, so the same math runs here
@@ -2560,6 +2641,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 		glLightModelfv(GL_LIGHT_MODEL_AMBIENT, real_amb);
 	} else {
 		p_light_setup->apply_only(primary_slot);
+		_fog_set_color(GLFF_FOG_COLOR_BLACK);
 		glEnable(GL_BLEND);
 		glBlendEquation(GL_FUNC_ADD);
 		glBlendFunc(GL_ONE, GL_ONE);
@@ -2816,6 +2898,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 	glDisable(GL_STENCIL_TEST);
 	p_light_setup->suppressed_slot = -1;
 	p_light_setup->disable_all();
+	_fog_set_color(GLFF_FOG_COLOR_ENV);
 	glDisable(GL_POLYGON_OFFSET_FILL);
 	glDepthFunc(GL_LEQUAL);
 	glDepthMask(GL_TRUE);
@@ -3249,6 +3332,9 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	}
 
 	bool scene_lit = light_setup.has_lights() || env_without_sky;
+
+	// Fog for everything after the sky.
+	_fog_begin(env, p_cam_projection, p_cam_transform, has_primary_directional_light, primary_directional_light_dir_world);
 	if (scene_lit) {
 		glEnable(GL_LIGHTING);
 		glEnable(GL_NORMALIZE);
@@ -3789,6 +3875,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						glEnable(GL_BLEND);
 						glBlendEquation(GL_FUNC_ADD);
 						glBlendFunc(GL_DST_COLOR, GL_ZERO);
+						_fog_set_color(GLFF_FOG_COLOR_WHITE);
 
 						if (surface->index_count > 0) {
 							GLenum index_type = (surface->vertex_count >= (1 << 16)) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
@@ -3798,6 +3885,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 							glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
 						}
 
+						_fog_set_color(GLFF_FOG_COLOR_ENV);
 						glDepthFunc(GL_LEQUAL);
 						glDepthMask(GL_TRUE);
 						if (!surface_unshaded && scene_lit) {
@@ -3905,6 +3993,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// own subset of it) and, being a screen-space post-process, is
 	// correctly placed after every real 3D draw call for this frame and
 	// before the 2D canvas pass that runs after render_scene() returns.
+	_fog_end();
 	if (env && env->glow_enabled) {
 		_draw_glow(_get_glow_amount(env), env->glow_blend_mode);
 	}

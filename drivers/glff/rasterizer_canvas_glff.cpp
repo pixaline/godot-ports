@@ -27,6 +27,7 @@ void RasterizerCanvasGLFF::canvas_begin() {
 	// surface drew last changes with sorting, so a leak shows up in 2D as
 	// items with alpha flickering. Reset everything 2D relies on.
 	glDisable(GL_ALPHA_TEST);
+	glDisable(GL_FOG);
 	glDisable(GL_STENCIL_TEST);
 	glDisable(GL_CULL_FACE);
 	glDisable(GL_COLOR_MATERIAL);
