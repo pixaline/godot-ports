@@ -373,6 +373,8 @@ public:
 		// SpatialMaterial Distance Fade "Pixel Alpha", applied per object
 		// (dither modes generate no code on low-end renderers, GLES2 included).
 		bool distance_fade_alpha;
+		// SpatialMaterial Grow ("VERTEX+=NORMAL*grow;"), applied on the CPU.
+		bool grow_enabled;
 		String code;
 		// Uniform declarations, parsed with the engine's ShaderLanguage
 		// only so ShaderMaterial can list/get/set its params. Never used
@@ -402,6 +404,7 @@ public:
 			depth_draw_mode = DEPTH_DRAW_OPAQUE;
 			shadows_disabled = false;
 			distance_fade_alpha = false;
+			grow_enabled = false;
 		}
 	};
 	mutable RID_Owner<Shader> shader_owner;
@@ -473,6 +476,7 @@ public:
 		s->world_vertex_coords = tokens.find("world_vertex_coords") != -1;
 		s->use_alpha_scissor = p_code.find("ALPHA_SCISSOR=alpha_scissor_threshold;") != -1;
 		s->emission_enabled = p_code.find("uniform vec4 emission : hint_color;") != -1;
+		s->grow_enabled = p_code.find("VERTEX+=NORMAL*grow;") != -1;
 		s->distance_fade_alpha = p_code.find("ALPHA *= clamp(smoothstep(distance_fade_min, distance_fade_max, length(VERTEX)), 0.0, 1.0);") != -1;
 
 		// godot-ports#45: billboard_mode, same body-marker technique --
@@ -614,6 +618,8 @@ public:
 		// SpatialMaterial line_width (material_set_line_width()), for
 		// line primitives.
 		float line_width;
+		// Material::next_pass: drawn again over the same geometry.
+		RID next_pass;
 
 		// Every param as set, so material_get_param() round-trips like
 		// GLES2 (ShaderMaterial get/set_shader_param, shader_param/*).
@@ -757,7 +763,11 @@ public:
 		ERR_FAIL_COND(!m);
 		m->line_width = p_width;
 	}
-	virtual void material_set_next_pass(RID p_material, RID p_next_material) {}
+	virtual void material_set_next_pass(RID p_material, RID p_next_material) {
+		Material *m = material_owner.getornull(p_material);
+		ERR_FAIL_COND(!m);
+		m->next_pass = p_next_material;
+	}
 	virtual bool material_is_animated(RID p_material) { return false; }
 	virtual bool material_casts_shadows(RID p_material) { return false; }
 	virtual void material_add_instance_owner(RID p_material, RasterizerScene::InstanceBase *p_instance) {}
@@ -802,6 +812,11 @@ public:
 		Vector<Color> colors_tinted;
 		Color colors_tint;
 		bool colors_tint_valid = false;
+		// vertices + normals * grow (SpatialMaterial Grow), rebuilt when the
+		// amount or vertex data changes.
+		Vector<Vector3> vertices_grown;
+		float vertices_grow_amount = 0.0f;
+		bool vertices_grown_valid = false;
 		bool has_normals = false;
 		bool has_colors = false;
 		bool has_uvs = false;

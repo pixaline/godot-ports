@@ -1,6 +1,7 @@
 #include "rasterizer_scene_glff.h"
 
 #include "rasterizer_storage_glff.h"
+#include "core/local_vector.h"
 #include "core/map.h"
 #include "core/pair.h"
 #include <stdio.h>
@@ -508,6 +509,35 @@ static bool _surface_writes_depth(const RasterizerStorageGLFF::Shader *p_shader,
 			return !p_translucent;
 	}
 }
+
+// SpatialMaterial Grow: vertices moved along their normals in object
+// space, cached on the surface.
+static const Vector3 *_surface_grown_vertices(RasterizerStorageGLFF::Surface *p_surface, float p_amount) {
+	int n = p_surface->vertices.size();
+	if (!p_surface->vertices_grown_valid || p_surface->vertices_grow_amount != p_amount || p_surface->vertices_grown.size() != n) {
+		p_surface->vertices_grown.resize(n);
+		PoolVector<Vector3>::Read vr = p_surface->vertices.read();
+		PoolVector<Vector3>::Read nr = p_surface->normals.read();
+		Vector3 *w = p_surface->vertices_grown.ptrw();
+		bool has_normals = p_surface->has_normals && p_surface->normals.size() == n;
+		for (int i = 0; i < n; i++) {
+			w[i] = has_normals ? vr[i] + nr[i] * p_amount : vr[i];
+		}
+		p_surface->vertices_grow_amount = p_amount;
+		p_surface->vertices_grown_valid = true;
+	}
+	return p_surface->vertices_grown.ptr();
+}
+
+// One draw of a mesh surface: its material, or one of that material's
+// next_pass chain.
+struct _GLFFSurfaceElement {
+	int surface;
+	RID material;
+	bool base; // false for next_pass materials
+};
+static LocalVector<_GLFFSurfaceElement> _surface_elements;
+static const int MAX_NEXT_PASS_DEPTH = 4;
 
 static bool _surface_is_translucent(const RasterizerStorageGLFF::Material *p_mat, const RasterizerStorageGLFF::Shader *p_shader, const RasterizerStorageGLFF::Surface *p_surface) {
 	if (p_mat && p_mat->ff_active) {
@@ -3734,13 +3764,33 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				instance_dot3_dynamic_dir = inv_rot.xform(primary_directional_light_dir_world).normalized();
 			}
 
+			// Each surface with its material, then the material's
+			// next_pass chain, each drawn as its own element.
+			_surface_elements.clear();
 			for (int s = 0; s < mesh->surfaces.size(); s++) {
-				RasterizerStorageGLFF::Surface *surface = mesh->surfaces[s];
-				if (surface->vertex_count == 0) {
+				if (mesh->surfaces[s]->vertex_count == 0) {
 					continue;
 				}
+				RID m = instance->material_override.is_valid() ? instance->material_override : ((s < instance->materials.size() && instance->materials[s].is_valid()) ? instance->materials[s] : mesh->surfaces[s]->material);
+				for (int depth = 0; depth < MAX_NEXT_PASS_DEPTH; depth++) {
+					_GLFFSurfaceElement el;
+					el.surface = s;
+					el.material = m;
+					el.base = depth == 0;
+					_surface_elements.push_back(el);
+					const RasterizerStorageGLFF::Material *mm = storage->material_owner.getornull(m);
+					if (!mm || !mm->next_pass.is_valid()) {
+						break;
+					}
+					m = mm->next_pass;
+				}
+			}
 
-				RID mat_rid = instance->material_override.is_valid() ? instance->material_override : ((s < instance->materials.size() && instance->materials[s].is_valid()) ? instance->materials[s] : surface->material);
+			for (uint32_t e = 0; e < _surface_elements.size(); e++) {
+				RasterizerStorageGLFF::Surface *surface = mesh->surfaces[_surface_elements[e].surface];
+				const bool base_element = _surface_elements[e].base;
+
+				RID mat_rid = _surface_elements[e].material;
 				RasterizerStorageGLFF::Material *mat = storage->material_owner.getornull(mat_rid);
 				RasterizerStorageGLFF::Shader *shader = (mat && mat->shader.is_valid()) ? storage->shader_owner.getornull(mat->shader) : nullptr;
 
@@ -3960,7 +4010,14 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 
 				glEnableClientState(GL_VERTEX_ARRAY);
 				PoolVector<Vector3>::Read vr = surface->vertices.read();
-				glVertexPointer(3, GL_FLOAT, 0, vr.ptr());
+				bool grown = shader && !(mat && mat->ff_active) && shader->grow_enabled && mat;
+				if (grown) {
+					const Map<StringName, Variant>::Element *G = mat->params.find("grow");
+					float grow = G ? (float)G->get() : 0.0f;
+					glVertexPointer(3, GL_FLOAT, 0, grow != 0.0f ? _surface_grown_vertices(surface, grow) : vr.ptr());
+				} else {
+					glVertexPointer(3, GL_FLOAT, 0, vr.ptr());
+				}
 
 				PoolVector<Vector3>::Read nr;
 				if (surface->has_normals) {
@@ -4144,7 +4201,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				// only, never the on-top/gizmo pass) and !surface_unshaded
 				// (matches GLES2's own gating: an unshaded surface ignores
 				// all lighting, lightmap included).
-				if (pass == 0 && !surface_unshaded && surface->has_uv2 && instance->lightmap.is_valid()) {
+				if (pass == 0 && base_element && !surface_unshaded && surface->has_uv2 && instance->lightmap.is_valid()) {
 					RasterizerStorageGLFF::Texture *lightmap_tex = storage->texture_owner.getornull(instance->lightmap);
 					if (lightmap_tex) {
 						lightmap_tex = lightmap_tex->get_ptr();
