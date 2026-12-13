@@ -196,6 +196,59 @@ static void _material_uv_transform(const RasterizerStorageGLFF::Material *p_mat,
 	}
 }
 
+// Single-pass lightmap and emission texture: instead of drawing the
+// surface again, they go on texture units after the albedo (unit 0):
+//   lightmap  RGB = previous * lightmap
+//   emission  RGB = emission texture * constant + previous (MODULATE_ADD,
+//             ATI_texture_env_combine3; constant = colour x energy <= 1)
+// Alpha is passed through from the previous unit.
+#define GLFF_MODULATE_ADD_ATI 0x8744
+
+static void _fold_unit_begin(int p_unit, RasterizerStorageGLFF::Texture *p_tex, const GLvoid *p_coords) {
+	glActiveTexture(GL_TEXTURE0 + p_unit);
+	glClientActiveTexture(GL_TEXTURE0 + p_unit);
+	glDisable(GL_TEXTURE_GEN_S);
+	glDisable(GL_TEXTURE_GEN_T);
+	glEnable(GL_TEXTURE_2D);
+	glff_bind_texture(p_tex);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glTexCoordPointer(2, GL_FLOAT, 0, p_coords);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+	glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
+	glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR);
+	glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_PREVIOUS);
+	glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_SRC_COLOR);
+	glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_REPLACE);
+	glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_PREVIOUS);
+	glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_ALPHA, GL_SRC_ALPHA);
+	glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.0f);
+	glTexEnvf(GL_TEXTURE_ENV, GL_ALPHA_SCALE, 1.0f);
+}
+
+static void _fold_lightmap_unit(int p_unit, RasterizerStorageGLFF::Texture *p_tex, const GLvoid *p_uv2, const Rect2 &p_uv_rect) {
+	_fold_unit_begin(p_unit, p_tex, p_uv2);
+	glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+	_set_tex_matrix_scale(p_tex);
+	glMatrixMode(GL_TEXTURE);
+	glTranslatef(p_uv_rect.position.x, p_uv_rect.position.y, 0.0f);
+	glScalef(p_uv_rect.size.x, p_uv_rect.size.y, 1.0f);
+	glMatrixMode(GL_MODELVIEW);
+}
+
+// Back to unit 0 only, units 1 .. p_end - 1 off.
+static void _fold_units_end(int p_end) {
+	for (int u = p_end - 1; u >= 1; u--) {
+		glActiveTexture(GL_TEXTURE0 + u);
+		glClientActiveTexture(GL_TEXTURE0 + u);
+		_set_tex_matrix_scale(nullptr);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		glDisable(GL_TEXTURE_2D);
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	}
+	glActiveTexture(GL_TEXTURE0);
+	glClientActiveTexture(GL_TEXTURE0);
+}
+
 // Texture matrix for the active unit: padding scale (outermost), then the
 // material's UV scale and offset.
 static void _set_tex_matrix_uv(const RasterizerStorageGLFF::Texture *p_tex, const Vector2 &p_scale, const Vector2 &p_offset) {
@@ -206,6 +259,16 @@ static void _set_tex_matrix_uv(const RasterizerStorageGLFF::Texture *p_tex, cons
 		glScalef(p_scale.x, p_scale.y, 1.0f);
 		glMatrixMode(GL_MODELVIEW);
 	}
+}
+
+static void _fold_emission_unit(int p_unit, RasterizerStorageGLFF::Texture *p_tex, const GLvoid *p_uvs, const Color &p_color, const Vector2 &p_uv_scale, const Vector2 &p_uv_offset) {
+	_fold_unit_begin(p_unit, p_tex, p_uvs);
+	glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GLFF_MODULATE_ADD_ATI);
+	glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE2_RGB, GL_CONSTANT);
+	glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND2_RGB, GL_SRC_COLOR);
+	GLfloat c[4] = { p_color.r, p_color.g, p_color.b, 1.0f };
+	glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, c);
+	_set_tex_matrix_uv(p_tex, p_uv_scale, p_uv_offset);
 }
 
 static bool _ff_setup_texture_unit(RasterizerSceneGLFF *p_scene, GLenum p_gl_texture_unit, GLenum p_second_operand_source, RasterizerStorageGLFF::Texture *p_tex, int p_env_mode, int p_combine_func, int p_texgen_mode, const Vector3 &p_dot3_light_direction) {
@@ -5117,6 +5180,49 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 					_set_tex_matrix_scale(nullptr); // godot-ports#42: reset GL_TEXTURE0, the unit this branch's sibling above uses
 				}
 
+				// Single-pass lightmap and emission texture (see
+				// _fold_unit_begin()); otherwise they're extra draws below.
+				bool lightmap_folded = false;
+				bool emission_folded = false;
+				int fold_end = 1;
+				PoolVector<Vector2>::Read fold_uv2;
+				PoolVector<Vector2>::Read fold_euv;
+				if (single_pass_combine && !(mat && mat->ff_active) && !dot3_surface) {
+					if (pass == 0 && base_element && !surface_unshaded && surface->has_uv2 && instance->lightmap.is_valid() && fold_end < max_texture_units) {
+						RasterizerStorageGLFF::Texture *lm = storage->texture_owner.getornull(instance->lightmap);
+						if (lm) {
+							lm = lm->get_ptr();
+						}
+						if (lm) {
+							fold_uv2 = surface->uv2.read();
+							_fold_lightmap_unit(fold_end, lm, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV2, fold_uv2.ptr()), instance->lightmap_uv_rect);
+							lightmap_folded = true;
+							fold_end++;
+						}
+					}
+					if (has_texture_env_combine3 && effective_emission_enabled && mat && shader->emission_texture && (shader->emission_on_uv2 ? surface->has_uv2 : surface->has_uvs) && fold_end < max_texture_units) {
+						const Map<StringName, Variant>::Element *ET = mat->params.find("texture_emission");
+						RasterizerStorageGLFF::Texture *etex = ET ? storage->texture_owner.getornull(RID(ET->get())) : nullptr;
+						if (etex) {
+							etex = etex->get_ptr();
+						}
+						float energy = mat->emission_energy;
+						Color c = shader->emission_op_mul ? Color(mat->emission.r * energy, mat->emission.g * energy, mat->emission.b * energy) : Color(energy, energy, energy);
+						if (etex && c.r <= 1.0f && c.g <= 1.0f && c.b <= 1.0f) {
+							Vector2 uv_scale, uv_offset;
+							_material_uv_transform(mat, shader->emission_on_uv2, uv_scale, uv_offset);
+							fold_euv = shader->emission_on_uv2 ? surface->uv2.read() : surface->uvs.read();
+							_fold_emission_unit(fold_end, etex, glff_surface_ptr(surface, shader->emission_on_uv2 ? RasterizerStorageGLFF::GLFF_ARRAY_UV2 : RasterizerStorageGLFF::GLFF_ARRAY_UV, fold_euv.ptr()), c, uv_scale, uv_offset);
+							emission_folded = true;
+							fold_end++;
+						}
+					}
+					if (fold_end > 1) {
+						glActiveTexture(GL_TEXTURE0);
+						glClientActiveTexture(GL_TEXTURE0);
+					}
+				}
+
 				GLenum gl_primitive = _primitive_to_gl(surface->primitive);
 
 				// godot-ports#45: real point-primitive size. A real, core
@@ -5161,6 +5267,9 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				if (dot3_surface) {
 					_reset_dot3_units();
 				}
+				if (fold_end > 1) {
+					_fold_units_end(fold_end);
+				}
 
 	// godot-ports#23: baked lightmap modulation, a second draw
 				// pass over the SAME geometry (not a single-pass multitexture
@@ -5177,7 +5286,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				// only, never the on-top/gizmo pass) and !surface_unshaded
 				// (matches GLES2's own gating: an unshaded surface ignores
 				// all lighting, lightmap included).
-				if (pass == 0 && base_element && !surface_unshaded && surface->has_uv2 && instance->lightmap.is_valid()) {
+				if (!lightmap_folded && pass == 0 && base_element && !surface_unshaded && surface->has_uv2 && instance->lightmap.is_valid()) {
 					RasterizerStorageGLFF::Texture *lightmap_tex = storage->texture_owner.getornull(instance->lightmap);
 					if (lightmap_tex) {
 						lightmap_tex = lightmap_tex->get_ptr();
@@ -5276,7 +5385,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				// albedo. Add operator: the emission colour is already in
 				// GL_EMISSION and this adds texture * energy. Multiply: all
 				// of colour * texture * energy is drawn here.
-				if (effective_emission_enabled && mat && shader->emission_texture && (shader->emission_on_uv2 ? surface->has_uv2 : surface->has_uvs)) {
+				if (!emission_folded && effective_emission_enabled && mat && shader->emission_texture && (shader->emission_on_uv2 ? surface->has_uv2 : surface->has_uvs)) {
 					const Map<StringName, Variant>::Element *ET = mat->params.find("texture_emission");
 					RasterizerStorageGLFF::Texture *etex = ET ? storage->texture_owner.getornull(RID(ET->get())) : nullptr;
 					if (etex) {
@@ -5552,6 +5661,7 @@ void RasterizerSceneGLFF::initialize() {
 	has_multitexture = ext && strstr(ext, "GL_ARB_multitexture") != nullptr;
 	has_texture_env_combine = ext && (strstr(ext, "GL_ARB_texture_env_combine") != nullptr || strstr(ext, "GL_EXT_texture_env_combine") != nullptr);
 	has_texture_env_dot3 = ext && (strstr(ext, "GL_ARB_texture_env_dot3") != nullptr || strstr(ext, "GL_EXT_texture_env_dot3") != nullptr);
+	has_texture_env_combine3 = ext && strstr(ext, "GL_ATI_texture_env_combine3") != nullptr;
 
 	max_texture_units = 1;
 	if (has_multitexture) {
@@ -5573,6 +5683,9 @@ void RasterizerSceneGLFF::initialize() {
 	sky_reflections_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/sky_reflections", true);
 	// Height fog costs a CPU pass over every drawn vertex while enabled.
 	_fog_height_fog_setting = GLOBAL_DEF("rendering/quality/gl_fixed_function/height_fog", true);
+	// Lightmaps and emission textures on extra texture units instead of
+	// extra draws (emission needs ATI_texture_env_combine3).
+	single_pass_combine = GLOBAL_DEF("rendering/quality/gl_fixed_function/single_pass_lightmap_emission", true) && has_multitexture && has_texture_env_combine && max_texture_units >= 2;
 	normal_maps_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/normal_maps", true) && has_multitexture && has_texture_env_combine && has_texture_env_dot3 && has_cube_map && max_texture_units >= DOT3_UNITS;
 	print_verbose(vformat("GLFF: normal maps %s.", normal_maps_enabled ? "on (Dot3)" : "off"));
 

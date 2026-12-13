@@ -332,6 +332,10 @@ public:
 	bool has_multitexture;
 	bool has_texture_env_combine;
 	bool has_texture_env_dot3;
+	// ATI_texture_env_combine3 (MODULATE_ADD) and the single-pass
+	// lightmap / emission texture setting (see render_scene()).
+	bool has_texture_env_combine3;
+	bool single_pass_combine;
 
 	// Real max texture units this GL context actually supports (queried
 	// via glGetIntegerv(GL_MAX_TEXTURE_UNITS) when has_multitexture, else
