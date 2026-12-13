@@ -828,6 +828,19 @@ public:
 		PoolVector<Color> colors;
 		PoolVector<Vector2> uvs;
 		PoolVector<Vector2> uv2;
+
+		// Vertex buffer copy of the decoded arrays (one buffer, one section
+		// per attribute) and an index buffer, uploaded at the first draw
+		// after a change (surface_ensure_vbo()). Surfaces whose data keeps
+		// changing (software skinning, animated Sprite3D) go back to client
+		// arrays for good.
+		GLuint vbo = 0;
+		GLuint ibo = 0;
+		uint32_t vbo_offset[5] = { 0, 0, 0, 0, 0 }; // GLFFArray
+		bool vbo_dirty = true;
+		bool vbo_disabled = false;
+		int vbo_uploads = 0;
+		uint64_t vbo_mem = 0;
 		// colors × material albedo, rebuilt when the albedo changes
 		// (Godot multiplies vertex colour into albedo; GL_COLOR_MATERIAL
 		// and unlit colour arrays would replace it).
@@ -2174,6 +2187,23 @@ public:
 	// capture). Not per-frame, so not part of RenderInfo. Vertex data is
 	// drawn from client-side arrays (no VBOs), so it uses no VRAM.
 	static uint64_t texture_mem_used;
+
+	// Vertex buffers (GL 1.5 / ARB_vertex_buffer_object), see Surface::vbo.
+	// The bound buffers are tracked here and kept at 0 outside mesh
+	// surface draws, so every client-array path works unchanged.
+	enum GLFFArray {
+		GLFF_ARRAY_VERTEX,
+		GLFF_ARRAY_NORMAL,
+		GLFF_ARRAY_COLOR,
+		GLFF_ARRAY_UV,
+		GLFF_ARRAY_UV2,
+	};
+	static bool vbo_enabled;
+	static GLuint bound_array_buffer;
+	static GLuint bound_element_buffer;
+	static uint64_t vertex_mem_used;
+	static bool surface_ensure_vbo(Surface *p_surface);
+	static void surface_free_vbo(Surface *p_surface);
 	// Estimated GL storage size for one allocation; mipmapped adds the
 	// chain (~1/3). Drivers may pad RGB to 4 bytes; this counts 3.
 	static uint64_t estimate_gl_mem(int p_width, int p_height, GLenum p_internal_format, bool p_mipmaps) {
@@ -2221,10 +2251,11 @@ public:
 			case VS::INFO_2D_DRAW_CALLS_IN_FRAME:
 				return render_info_final._2d_draw_call_count;
 			case VS::INFO_VIDEO_MEM_USED:
+				return texture_mem_used + vertex_mem_used;
 			case VS::INFO_TEXTURE_MEM_USED:
 				return texture_mem_used;
 			case VS::INFO_VERTEX_MEM_USED:
-				return 0;
+				return vertex_mem_used;
 			default:
 				return 0;
 		}
@@ -2251,6 +2282,53 @@ static _FORCE_INLINE_ void glff_draw_elements(GLenum p_mode, GLsizei p_count, GL
 	RasterizerStorageGLFF::render_info.draw_call_count++;
 	RasterizerStorageGLFF::render_info.vertices_count += p_count;
 	glDrawElements(p_mode, p_count, p_type, p_indices);
+}
+// Buffer binding, tracked (see RasterizerStorageGLFF::vbo_enabled).
+static _FORCE_INLINE_ void glff_bind_array_buffer(GLuint p_buffer) {
+	if (RasterizerStorageGLFF::vbo_enabled && RasterizerStorageGLFF::bound_array_buffer != p_buffer) {
+		glBindBuffer(GL_ARRAY_BUFFER, p_buffer);
+		RasterizerStorageGLFF::bound_array_buffer = p_buffer;
+	}
+}
+static _FORCE_INLINE_ void glff_bind_element_buffer(GLuint p_buffer) {
+	if (RasterizerStorageGLFF::vbo_enabled && RasterizerStorageGLFF::bound_element_buffer != p_buffer) {
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, p_buffer);
+		RasterizerStorageGLFF::bound_element_buffer = p_buffer;
+	}
+}
+// Pointer for a gl*Pointer() call on client memory.
+static _FORCE_INLINE_ const GLvoid *glff_client_ptr(const void *p_ptr) {
+	glff_bind_array_buffer(0);
+	return p_ptr;
+}
+// Pointer for a gl*Pointer() call on one of a mesh surface's arrays: an
+// offset into its vertex buffer when it has one (bound here), otherwise
+// p_client.
+static _FORCE_INLINE_ const GLvoid *glff_surface_ptr(RasterizerStorageGLFF::Surface *p_surface, RasterizerStorageGLFF::GLFFArray p_array, const void *p_client) {
+	if (RasterizerStorageGLFF::surface_ensure_vbo(p_surface)) {
+		glff_bind_array_buffer(p_surface->vbo);
+		return (const GLvoid *)(uintptr_t)p_surface->vbo_offset[p_array];
+	}
+	glff_bind_array_buffer(0);
+	return p_client;
+}
+// Draws a mesh surface with the pointers set up, from its index buffer
+// when it has one, then unbinds both buffers.
+static _FORCE_INLINE_ void glff_draw_surface(RasterizerStorageGLFF::Surface *p_surface, GLenum p_primitive, const void *p_client_indices) {
+	if (p_surface->index_count > 0) {
+		GLenum index_type = (p_surface->vertex_count >= (1 << 16)) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+		if (RasterizerStorageGLFF::surface_ensure_vbo(p_surface) && p_surface->ibo) {
+			glff_bind_element_buffer(p_surface->ibo);
+			glff_draw_elements(p_primitive, p_surface->index_count, index_type, nullptr);
+		} else {
+			glff_bind_element_buffer(0);
+			glff_draw_elements(p_primitive, p_surface->index_count, index_type, p_client_indices);
+		}
+	} else {
+		glff_draw_arrays(p_primitive, 0, p_surface->vertex_count);
+	}
+	glff_bind_array_buffer(0);
+	glff_bind_element_buffer(0);
 }
 static _FORCE_INLINE_ void glff_canvas_draw_arrays(GLenum p_mode, GLint p_first, GLsizei p_count) {
 	RasterizerStorageGLFF::render_info._2d_draw_call_count++;

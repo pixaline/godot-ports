@@ -417,8 +417,8 @@ static void _draw_skybox(RasterizerStorageGLFF *p_storage, const Transform &p_ca
 
 	glEnableClientState(GL_VERTEX_ARRAY);
 	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-	glVertexPointer(3, GL_FLOAT, sizeof(_SkyboxVertex), &verts->ptr()[0].pos[0]);
-	glTexCoordPointer(2, GL_FLOAT, sizeof(_SkyboxVertex), &verts->ptr()[0].uv[0]);
+	glVertexPointer(3, GL_FLOAT, sizeof(_SkyboxVertex), glff_client_ptr(&verts->ptr()[0].pos[0]));
+	glTexCoordPointer(2, GL_FLOAT, sizeof(_SkyboxVertex), glff_client_ptr(&verts->ptr()[0].uv[0]));
 	glff_draw_arrays(GL_TRIANGLES, 0, verts->size());
 
 	glMatrixMode(GL_TEXTURE);
@@ -808,8 +808,8 @@ void RasterizerSceneGLFF::_draw_glow(float p_amount, VS::EnvironmentGlowBlendMod
 	const GLfloat quad_uv[8] = { 0, 0, u_max, 0, u_max, v_max, 0, v_max };
 	glEnableClientState(GL_VERTEX_ARRAY);
 	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-	glVertexPointer(2, GL_FLOAT, 0, quad_pos);
-	glTexCoordPointer(2, GL_FLOAT, 0, quad_uv);
+	glVertexPointer(2, GL_FLOAT, 0, glff_client_ptr(quad_pos));
+	glTexCoordPointer(2, GL_FLOAT, 0, glff_client_ptr(quad_uv));
 	for (int i = 0; i < passes; i++) {
 		glff_draw_arrays(GL_TRIANGLE_FAN, 0, 4);
 	}
@@ -2636,7 +2636,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 		glMultMatrixf(gl_model);
 		_set_front_face_for(instance->transform.basis);
 
-		glVertexPointer(3, GL_FLOAT, 0, vol_tris.ptr());
+		glVertexPointer(3, GL_FLOAT, 0, glff_client_ptr(vol_tris.ptr()));
 
 		glEnable(GL_CULL_FACE);
 		glCullFace(GL_BACK);
@@ -3001,7 +3001,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 				glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
 				glEnable(GL_COLOR_MATERIAL);
 				glEnableClientState(GL_COLOR_ARRAY);
-				glColorPointer(4, GL_FLOAT, 0, _surface_tinted_colors(surface, Color(albedo.r, albedo.g, albedo.b, 1.0f)));
+				glColorPointer(4, GL_FLOAT, 0, glff_client_ptr(_surface_tinted_colors(surface, Color(albedo.r, albedo.g, albedo.b, 1.0f))));
 			} else {
 				glDisable(GL_COLOR_MATERIAL);
 				glDisableClientState(GL_COLOR_ARRAY);
@@ -3022,7 +3022,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 				_set_tex_matrix_uv(tex, uv_scale, uv_offset);
 				ur = surface->uvs.read();
 				glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-				glTexCoordPointer(2, GL_FLOAT, 0, ur.ptr());
+				glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
 			} else {
 				glDisable(GL_TEXTURE_2D);
 				glDisableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -3030,18 +3030,15 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 
 			PoolVector<Vector3>::Read vr = surface->vertices.read();
 			PoolVector<Vector3>::Read nr = surface->normals.read();
-			glVertexPointer(3, GL_FLOAT, 0, vr.ptr());
+			glVertexPointer(3, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
 			glEnableClientState(GL_NORMAL_ARRAY);
-			glNormalPointer(GL_FLOAT, 0, nr.ptr());
+			glNormalPointer(GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_NORMAL, nr.ptr()));
 
-			GLenum gl_primitive = _primitive_to_gl(surface->primitive);
+			PoolVector<uint8_t>::Read ir;
 			if (surface->index_count > 0) {
-				GLenum index_type = (surface->vertex_count >= (1 << 16)) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-				PoolVector<uint8_t>::Read ir = surface->index_array.read();
-				glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
-			} else {
-				glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
+				ir = surface->index_array.read();
 			}
+			glff_draw_surface(surface, _primitive_to_gl(surface->primitive), ir.ptr());
 		}
 		if (matrix_pushed) {
 			_restore_front_face();
@@ -3124,22 +3121,22 @@ static void _flush_mm_batch(GLenum p_primitive, bool p_normals, bool p_colors, b
 		return;
 	}
 	glEnableClientState(GL_VERTEX_ARRAY);
-	glVertexPointer(3, GL_FLOAT, 0, _mm_vertices.ptr());
+	glVertexPointer(3, GL_FLOAT, 0, glff_client_ptr(_mm_vertices.ptr()));
 	if (p_normals) {
 		glEnableClientState(GL_NORMAL_ARRAY);
-		glNormalPointer(GL_FLOAT, 0, _mm_normals.ptr());
+		glNormalPointer(GL_FLOAT, 0, glff_client_ptr(_mm_normals.ptr()));
 	} else {
 		glDisableClientState(GL_NORMAL_ARRAY);
 	}
 	if (p_colors) {
 		glEnableClientState(GL_COLOR_ARRAY);
-		glColorPointer(4, GL_FLOAT, 0, _mm_colors.ptr());
+		glColorPointer(4, GL_FLOAT, 0, glff_client_ptr(_mm_colors.ptr()));
 	} else {
 		glDisableClientState(GL_COLOR_ARRAY);
 	}
 	if (p_uvs) {
 		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-		glTexCoordPointer(2, GL_FLOAT, 0, _mm_uvs.ptr());
+		glTexCoordPointer(2, GL_FLOAT, 0, glff_client_ptr(_mm_uvs.ptr()));
 	} else {
 		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 	}
@@ -3425,22 +3422,21 @@ static void _render_multimesh_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 		} else {
 			// Per instance, arrays bound once.
 			glEnableClientState(GL_VERTEX_ARRAY);
-			glVertexPointer(3, GL_FLOAT, 0, vr.ptr());
+			glVertexPointer(3, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
 			if (surface->has_normals) {
 				glEnableClientState(GL_NORMAL_ARRAY);
-				glNormalPointer(GL_FLOAT, 0, nr.ptr());
+				glNormalPointer(GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_NORMAL, nr.ptr()));
 			} else {
 				glDisableClientState(GL_NORMAL_ARRAY);
 			}
 			if (textured) {
 				glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-				glTexCoordPointer(2, GL_FLOAT, 0, ur.ptr());
+				glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
 				_set_tex_matrix_uv(tex, uv_scale, uv_offset);
 			} else {
 				glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 			}
 			glDisableClientState(GL_COLOR_ARRAY);
-			GLenum index_type = index32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
 
 			for (int p = 0; p < visible; p++) {
 				const float *d = data + p * stride;
@@ -3462,7 +3458,7 @@ static void _render_multimesh_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 					Color c = albedo * _mm_instance_color(mm, d);
 					if (surface->has_colors) {
 						glEnableClientState(GL_COLOR_ARRAY);
-						glColorPointer(4, GL_FLOAT, 0, _surface_tinted_colors(surface, c));
+						glColorPointer(4, GL_FLOAT, 0, glff_client_ptr(_surface_tinted_colors(surface, c)));
 					} else {
 						glColor4f(c.r, c.g, c.b, c.a);
 					}
@@ -3486,11 +3482,9 @@ static void _render_multimesh_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 				_load_transform_gl(xform, gl_model);
 				glMultMatrixf(gl_model);
 				_set_front_face_for(xform.basis);
-				if (surface->index_count > 0) {
-					glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
-				} else {
-					glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
-				}
+				// The array pointers keep the buffer they were set with, so
+				// they stay valid after the draw helper unbinds it.
+				glff_draw_surface(surface, gl_primitive, ir.ptr());
 				glPopMatrix();
 			}
 			_restore_front_face();
@@ -3627,11 +3621,11 @@ static void _render_immediate_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 		if (count == 0) {
 			continue;
 		}
-		glVertexPointer(3, GL_FLOAT, 0, c.vertices.ptr());
+		glVertexPointer(3, GL_FLOAT, 0, glff_client_ptr(c.vertices.ptr()));
 
 		if (c.normals.size() == count) {
 			glEnableClientState(GL_NORMAL_ARRAY);
-			glNormalPointer(GL_FLOAT, 0, c.normals.ptr());
+			glNormalPointer(GL_FLOAT, 0, glff_client_ptr(c.normals.ptr()));
 		} else {
 			glDisableClientState(GL_NORMAL_ARRAY);
 			glNormal3f(0, 0, 1);
@@ -3646,7 +3640,7 @@ static void _render_immediate_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 			glColorMaterial(GL_FRONT_AND_BACK, (shader && shader->ambient_light_disabled) ? GL_DIFFUSE : GL_AMBIENT_AND_DIFFUSE);
 			glEnable(GL_COLOR_MATERIAL);
 			glEnableClientState(GL_COLOR_ARRAY);
-			glColorPointer(4, GL_FLOAT, 0, tinted.ptr());
+			glColorPointer(4, GL_FLOAT, 0, glff_client_ptr(tinted.ptr()));
 		} else {
 			glDisable(GL_COLOR_MATERIAL);
 			glDisableClientState(GL_COLOR_ARRAY);
@@ -3665,7 +3659,7 @@ static void _render_immediate_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 			_material_uv_transform(c.texture.is_valid() ? nullptr : mat, false, uv_scale, uv_offset);
 			_set_tex_matrix_uv(tex, uv_scale, uv_offset);
 			glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-			glTexCoordPointer(2, GL_FLOAT, 0, c.uvs.ptr());
+			glTexCoordPointer(2, GL_FLOAT, 0, glff_client_ptr(c.uvs.ptr()));
 		} else {
 			glDisable(GL_TEXTURE_2D);
 			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -4226,16 +4220,16 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				if (grown) {
 					const Map<StringName, Variant>::Element *G = mat->params.find("grow");
 					float grow = G ? (float)G->get() : 0.0f;
-					glVertexPointer(3, GL_FLOAT, 0, grow != 0.0f ? _surface_grown_vertices(surface, grow) : vr.ptr());
+					glVertexPointer(3, GL_FLOAT, 0, grow != 0.0f ? glff_client_ptr(_surface_grown_vertices(surface, grow)) : glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
 				} else {
-					glVertexPointer(3, GL_FLOAT, 0, vr.ptr());
+					glVertexPointer(3, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
 				}
 
 				PoolVector<Vector3>::Read nr;
 				if (surface->has_normals) {
 					nr = surface->normals.read();
 					glEnableClientState(GL_NORMAL_ARRAY);
-					glNormalPointer(GL_FLOAT, 0, nr.ptr());
+					glNormalPointer(GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_NORMAL, nr.ptr()));
 				} else {
 					glDisableClientState(GL_NORMAL_ARRAY);
 				}
@@ -4269,7 +4263,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				// AND GL_COLOR_MATERIAL together.
 				if (surface->has_colors && effective_albedo_from_vertex_color) {
 					glEnableClientState(GL_COLOR_ARRAY);
-					glColorPointer(4, GL_FLOAT, 0, _surface_tinted_colors(surface, albedo));
+					glColorPointer(4, GL_FLOAT, 0, glff_client_ptr(_surface_tinted_colors(surface, albedo)));
 				} else {
 					glDisableClientState(GL_COLOR_ARRAY);
 				}
@@ -4316,7 +4310,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						const Vector3 &effective_dot3_dir = (mat->ff_dot3_dynamic_light && has_primary_directional_light) ? instance_dot3_dynamic_dir : mat->ff_dot3_light_direction;
 						bool wants_uv_array = _ff_setup_texture_unit(this, GL_TEXTURE0 + u, second_operand_source, ff_tex, mat->ff_env_mode[u], mat->ff_combine_func[u], mat->ff_texgen_mode[u], effective_dot3_dir);
 						if (ff_tex && wants_uv_array && surface->has_uvs) {
-							glTexCoordPointer(2, GL_FLOAT, 0, ur.ptr());
+							glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
 						} else if (ff_tex && wants_uv_array) {
 							glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 						}
@@ -4332,7 +4326,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 					_build_triplanar_uvs(triplanar_uvs, surface, mat, shader->world_vertex_coords, instance->transform);
 					ur = triplanar_uvs.read();
 					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-					glTexCoordPointer(2, GL_FLOAT, 0, ur.ptr());
+					glTexCoordPointer(2, GL_FLOAT, 0, glff_client_ptr(ur.ptr()));
 				} else if (surface->has_uvs && tex) {
 					glEnable(GL_TEXTURE_2D);
 					glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
@@ -4344,7 +4338,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 					}
 					ur = surface->uvs.read();
 					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-					glTexCoordPointer(2, GL_FLOAT, 0, ur.ptr());
+					glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
 				} else {
 					glDisable(GL_TEXTURE_2D);
 					glDisableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -4368,7 +4362,6 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 
 				{
 					PoolVector<uint8_t>::Read ir;
-					GLenum index_type = (surface->vertex_count >= (1 << 16)) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
 					if (surface->index_count > 0) {
 						ir = surface->index_array.read();
 					}
@@ -4381,11 +4374,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						glDepthMask(GL_TRUE);
 						glEnable(GL_ALPHA_TEST);
 						glAlphaFunc(GL_GEQUAL, 0.99f);
-						if (surface->index_count > 0) {
-							glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
-						} else {
-							glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
-						}
+						glff_draw_surface(surface, gl_primitive, ir.ptr());
 						glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 						glDepthMask(surface_writes_depth ? GL_TRUE : GL_FALSE);
 						if (effective_use_alpha_scissor && mat) {
@@ -4395,11 +4384,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						}
 					}
 
-					if (surface->index_count > 0) {
-						glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
-					} else {
-						glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
-					}
+					glff_draw_surface(surface, gl_primitive, ir.ptr());
 				}
 
 	// godot-ports#23: baked lightmap modulation, a second draw
@@ -4431,7 +4416,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						glBindTexture(GL_TEXTURE_2D, lightmap_tex->tex_id);
 						glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
 						glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-						glTexCoordPointer(2, GL_FLOAT, 0, u2r.ptr());
+						glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV2, u2r.ptr()));
 
 						// lightmap_uv_rect remaps UV2 for atlas-packed
 						// lightmap textures (a plain scale+offset) -- the
@@ -4468,12 +4453,12 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						glBlendFunc(GL_DST_COLOR, GL_ZERO);
 						_fog_set_color(GLFF_FOG_COLOR_WHITE);
 
-						if (surface->index_count > 0) {
-							GLenum index_type = (surface->vertex_count >= (1 << 16)) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-							PoolVector<uint8_t>::Read ir = surface->index_array.read();
-							glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
-						} else {
-							glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
+						{
+							PoolVector<uint8_t>::Read ir;
+							if (surface->index_count > 0) {
+								ir = surface->index_array.read();
+							}
+							glff_draw_surface(surface, gl_primitive, ir.ptr());
 						}
 
 						_fog_set_color(GLFF_FOG_COLOR_ENV);
@@ -4542,7 +4527,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						_set_tex_matrix_uv(etex, uv_scale, uv_offset);
 						PoolVector<Vector2>::Read eur = shader->emission_on_uv2 ? surface->uv2.read() : surface->uvs.read();
 						glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-						glTexCoordPointer(2, GL_FLOAT, 0, eur.ptr());
+						glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, shader->emission_on_uv2 ? RasterizerStorageGLFF::GLFF_ARRAY_UV2 : RasterizerStorageGLFF::GLFF_ARRAY_UV, eur.ptr()));
 
 						glEnable(GL_BLEND);
 						glBlendEquation(GL_FUNC_ADD);
@@ -4550,12 +4535,12 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						glDepthMask(GL_FALSE);
 						glDepthFunc(GL_LEQUAL);
 						_fog_set_color(GLFF_FOG_COLOR_BLACK);
-						if (surface->index_count > 0) {
-							GLenum index_type = (surface->vertex_count >= (1 << 16)) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-							PoolVector<uint8_t>::Read ir = surface->index_array.read();
-							glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
-						} else {
-							glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
+						{
+							PoolVector<uint8_t>::Read ir;
+							if (surface->index_count > 0) {
+								ir = surface->index_array.read();
+							}
+							glff_draw_surface(surface, gl_primitive, ir.ptr());
 						}
 						_fog_set_color(GLFF_FOG_COLOR_ENV);
 						glDepthMask(surface_writes_depth ? GL_TRUE : GL_FALSE);

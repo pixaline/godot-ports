@@ -8,6 +8,7 @@
 #include "servers/visual/visual_server_canvas.h"
 #include "servers/visual/visual_server_globals.h"
 
+#include <stdio.h>
 #include <string.h>
 
 // GL_EXT_texture_filter_anisotropic tokens; not in every platform's GL
@@ -19,6 +20,115 @@ GLuint RasterizerStorageGLFF::system_fbo = 0;
 RasterizerStorageGLFF::RenderInfo RasterizerStorageGLFF::render_info;
 RasterizerStorageGLFF::RenderInfo RasterizerStorageGLFF::render_info_final;
 uint64_t RasterizerStorageGLFF::texture_mem_used = 0;
+bool RasterizerStorageGLFF::vbo_enabled = false;
+GLuint RasterizerStorageGLFF::bound_array_buffer = 0;
+GLuint RasterizerStorageGLFF::bound_element_buffer = 0;
+uint64_t RasterizerStorageGLFF::vertex_mem_used = 0;
+
+/* VERTEX BUFFERS */
+
+// Uploads (or re-uploads) a surface's decoded arrays. Returns whether the
+// surface has a vertex buffer to draw from.
+bool RasterizerStorageGLFF::surface_ensure_vbo(Surface *p_surface) {
+	if (!vbo_enabled || p_surface->vbo_disabled) {
+		return false;
+	}
+	if (!p_surface->vbo_dirty) {
+		return p_surface->vbo != 0;
+	}
+	p_surface->vbo_dirty = false;
+
+	// Data that keeps changing (software skinning, an animated Sprite3D)
+	// gains nothing from a buffer: use client arrays from now on.
+	if (p_surface->vbo_uploads >= 3) {
+		surface_free_vbo(p_surface);
+		p_surface->vbo_disabled = true;
+		return false;
+	}
+	int n = p_surface->vertices.size();
+	if (n == 0) {
+		return false;
+	}
+	p_surface->vbo_uploads++;
+
+	uint32_t sizes[5] = {
+		(uint32_t)(n * sizeof(Vector3)),
+		(uint32_t)(p_surface->normals.size() * sizeof(Vector3)),
+		(uint32_t)(p_surface->colors.size() * sizeof(Color)),
+		(uint32_t)(p_surface->uvs.size() * sizeof(Vector2)),
+		(uint32_t)(p_surface->uv2.size() * sizeof(Vector2)),
+	};
+	uint32_t total = 0;
+	for (int i = 0; i < 5; i++) {
+		p_surface->vbo_offset[i] = total;
+		total += sizes[i];
+	}
+
+	if (!p_surface->vbo) {
+		glGenBuffers(1, &p_surface->vbo);
+	}
+	glff_bind_array_buffer(p_surface->vbo);
+	glBufferData(GL_ARRAY_BUFFER, total, nullptr, GL_STATIC_DRAW);
+	{
+		PoolVector<Vector3>::Read r = p_surface->vertices.read();
+		glBufferSubData(GL_ARRAY_BUFFER, p_surface->vbo_offset[GLFF_ARRAY_VERTEX], sizes[GLFF_ARRAY_VERTEX], r.ptr());
+	}
+	if (sizes[GLFF_ARRAY_NORMAL]) {
+		PoolVector<Vector3>::Read r = p_surface->normals.read();
+		glBufferSubData(GL_ARRAY_BUFFER, p_surface->vbo_offset[GLFF_ARRAY_NORMAL], sizes[GLFF_ARRAY_NORMAL], r.ptr());
+	}
+	if (sizes[GLFF_ARRAY_COLOR]) {
+		PoolVector<Color>::Read r = p_surface->colors.read();
+		glBufferSubData(GL_ARRAY_BUFFER, p_surface->vbo_offset[GLFF_ARRAY_COLOR], sizes[GLFF_ARRAY_COLOR], r.ptr());
+	}
+	if (sizes[GLFF_ARRAY_UV]) {
+		PoolVector<Vector2>::Read r = p_surface->uvs.read();
+		glBufferSubData(GL_ARRAY_BUFFER, p_surface->vbo_offset[GLFF_ARRAY_UV], sizes[GLFF_ARRAY_UV], r.ptr());
+	}
+	if (sizes[GLFF_ARRAY_UV2]) {
+		PoolVector<Vector2>::Read r = p_surface->uv2.read();
+		glBufferSubData(GL_ARRAY_BUFFER, p_surface->vbo_offset[GLFF_ARRAY_UV2], sizes[GLFF_ARRAY_UV2], r.ptr());
+	}
+	glff_bind_array_buffer(0);
+
+	uint64_t mem = total;
+	if (p_surface->index_count > 0 && p_surface->index_array.size() > 0) {
+		if (!p_surface->ibo) {
+			glGenBuffers(1, &p_surface->ibo);
+		}
+		PoolVector<uint8_t>::Read r = p_surface->index_array.read();
+		glff_bind_element_buffer(p_surface->ibo);
+		glBufferData(GL_ELEMENT_ARRAY_BUFFER, p_surface->index_array.size(), r.ptr(), GL_STATIC_DRAW);
+		glff_bind_element_buffer(0);
+		mem += p_surface->index_array.size();
+	}
+	vertex_mem_used -= MIN(p_surface->vbo_mem, vertex_mem_used);
+	vertex_mem_used += mem;
+	p_surface->vbo_mem = mem;
+	return true;
+}
+
+void RasterizerStorageGLFF::surface_free_vbo(Surface *p_surface) {
+	if (!vbo_enabled) {
+		return;
+	}
+	if (p_surface->vbo) {
+		if (bound_array_buffer == p_surface->vbo) {
+			glff_bind_array_buffer(0);
+		}
+		glDeleteBuffers(1, &p_surface->vbo);
+		p_surface->vbo = 0;
+	}
+	if (p_surface->ibo) {
+		if (bound_element_buffer == p_surface->ibo) {
+			glff_bind_element_buffer(0);
+		}
+		glDeleteBuffers(1, &p_surface->ibo);
+		p_surface->ibo = 0;
+	}
+	vertex_mem_used -= MIN(p_surface->vbo_mem, vertex_mem_used);
+	p_surface->vbo_mem = 0;
+}
 
 /* TEXTURE */
 
@@ -547,6 +657,7 @@ void RasterizerStorageGLFF::_decode_surface_arrays(Surface *surface) {
 	surface->has_colors = (p_format & VS::ARRAY_FORMAT_COLOR) != 0;
 	surface->colors_tint_valid = false;
 	surface->vertices_grown_valid = false;
+	surface->vbo_dirty = true;
 	surface->has_uvs = (p_format & VS::ARRAY_FORMAT_TEX_UV) != 0;
 	surface->has_uv2 = (p_format & VS::ARRAY_FORMAT_TEX_UV2) != 0;
 
@@ -815,6 +926,7 @@ void RasterizerStorageGLFF::mesh_remove_surface(RID p_mesh, int p_index) {
 	Mesh *mesh = mesh_owner.getornull(p_mesh);
 	ERR_FAIL_COND(!mesh);
 	ERR_FAIL_INDEX(p_index, mesh->surfaces.size());
+	surface_free_vbo(mesh->surfaces[p_index]);
 	memdelete(mesh->surfaces[p_index]);
 	mesh->surfaces.remove(p_index);
 	mesh->instance_change_notify(true, true);
@@ -863,6 +975,7 @@ void RasterizerStorageGLFF::mesh_clear(RID p_mesh) {
 	Mesh *mesh = mesh_owner.getornull(p_mesh);
 	ERR_FAIL_COND(!mesh);
 	for (int i = 0; i < mesh->surfaces.size(); i++) {
+		surface_free_vbo(mesh->surfaces[i]);
 		memdelete(mesh->surfaces[i]);
 	}
 	mesh->surfaces.clear();
@@ -1123,6 +1236,23 @@ void RasterizerStorageGLFF::initialize() {
 		texture_config.max_texture_size = max_size;
 	}
 	texture_config.use_fast_texture_filter = GLOBAL_GET("rendering/quality/filters/use_nearest_mipmap_filter");
+
+	// Vertex buffers need GL 1.5 (core glGenBuffers etc.). The setting is
+	// there to compare against client arrays on real hardware.
+	bool use_vbo = GLOBAL_DEF("rendering/quality/gl_fixed_function/use_vertex_buffers", true);
+	int gl_major = 0, gl_minor = 0;
+	const char *gl_version = (const char *)glGetString(GL_VERSION);
+	if (gl_version) {
+		sscanf(gl_version, "%d.%d", &gl_major, &gl_minor);
+	}
+	vbo_enabled = use_vbo && (gl_major > 1 || (gl_major == 1 && gl_minor >= 5));
+	if (vbo_enabled) {
+		glBindBuffer(GL_ARRAY_BUFFER, 0);
+		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+	}
+	bound_array_buffer = 0;
+	bound_element_buffer = 0;
+	print_verbose(vformat("GLFF: GL %d.%d, vertex buffers %s.", gl_major, gl_minor, vbo_enabled ? "on" : "off"));
 
 	const char *ext = (const char *)glGetString(GL_EXTENSIONS);
 	texture_config.has_anisotropic = ext && strstr(ext, "GL_EXT_texture_filter_anisotropic") != nullptr;

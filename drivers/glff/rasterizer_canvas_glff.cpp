@@ -22,6 +22,9 @@ void RasterizerCanvasGLFF::canvas_begin() {
 
 	glDisable(GL_DEPTH_TEST);
 	glDisable(GL_LIGHTING);
+	// 2D draws from client memory only.
+	glff_bind_array_buffer(0);
+	glff_bind_element_buffer(0);
 
 	// 3D can leave per-surface state behind (alpha scissor's alpha test,
 	// FixedFunctionMaterial texgen/combiners/extra units, ...). Which
