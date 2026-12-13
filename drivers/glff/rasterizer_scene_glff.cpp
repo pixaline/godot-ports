@@ -581,7 +581,7 @@ static bool _surface_is_translucent(const RasterizerStorageGLFF::Material *p_mat
 	if (p_mat && p_mat->albedo.a < 0.999f) {
 		return true;
 	}
-	if (p_shader && p_shader->distance_fade_alpha) {
+	if (p_shader && (p_shader->distance_fade_alpha || p_shader->alpha_blend)) {
 		return true;
 	}
 	return p_shader && p_shader->alpha_from_vertex_color && p_surface->has_colors;
@@ -3368,7 +3368,7 @@ static void _render_immediate_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 
 	RasterizerStorageGLFF::GLFFBlendMode blend_mode = ff ? mat->ff_blend_mode : (shader ? shader->blend_mode : RasterizerStorageGLFF::GLFF_BLEND_MIX);
 	bool on_top = ff ? mat->ff_depth_test_disabled : (shader && shader->depth_test_disabled);
-	bool alpha_blend = albedo.a < 0.999f || (use_colors && shader->alpha_from_vertex_color && any_colors);
+	bool alpha_blend = albedo.a < 0.999f || (!ff && shader && shader->alpha_blend) || (use_colors && shader->alpha_from_vertex_color && any_colors);
 	bool translucent = blend_mode != RasterizerStorageGLFF::GLFF_BLEND_MIX || alpha_blend;
 	if ((on_top ? 2 : (translucent ? 1 : 0)) != p_pass) {
 		return;
@@ -3981,7 +3981,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 					glEnable(GL_BLEND);
 					glBlendEquation(GL_FUNC_REVERSE_SUBTRACT);
 					glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-				} else if (albedo.a < 0.999f || (shader && shader->alpha_from_vertex_color && surface->has_colors && !(mat && mat->ff_active))) {
+				} else if (albedo.a < 0.999f || (shader && !(mat && mat->ff_active) && (shader->alpha_blend || (shader->alpha_from_vertex_color && surface->has_colors)))) {
 					glEnable(GL_BLEND);
 					glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 				} else {
