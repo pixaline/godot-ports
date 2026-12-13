@@ -667,6 +667,7 @@ void RasterizerStorageGLFF::mesh_add_surface(RID p_mesh, uint32_t p_format, VS::
 	_decode_surface_arrays(surface);
 
 	mesh->surfaces.push_back(surface);
+	mesh->instance_change_notify(true, true);
 }
 
 void RasterizerStorageGLFF::mesh_set_blend_shape_count(RID p_mesh, int p_amount) {
@@ -731,6 +732,7 @@ void RasterizerStorageGLFF::mesh_surface_set_material(RID p_mesh, int p_surface,
 	ERR_FAIL_COND(!mesh);
 	ERR_FAIL_INDEX(p_surface, mesh->surfaces.size());
 	mesh->surfaces[p_surface]->material = p_material;
+	mesh->instance_change_notify(false, true);
 }
 
 RID RasterizerStorageGLFF::mesh_surface_get_material(RID p_mesh, int p_surface) const {
@@ -809,6 +811,7 @@ void RasterizerStorageGLFF::mesh_remove_surface(RID p_mesh, int p_index) {
 	ERR_FAIL_INDEX(p_index, mesh->surfaces.size());
 	memdelete(mesh->surfaces[p_index]);
 	mesh->surfaces.remove(p_index);
+	mesh->instance_change_notify(true, true);
 }
 
 int RasterizerStorageGLFF::mesh_get_surface_count(RID p_mesh) const {
@@ -821,7 +824,8 @@ void RasterizerStorageGLFF::mesh_set_custom_aabb(RID p_mesh, const AABB &p_aabb)
 	Mesh *mesh = mesh_owner.getornull(p_mesh);
 	ERR_FAIL_COND(!mesh);
 	mesh->custom_aabb = p_aabb;
-	mesh->custom_aabb_valid = true;
+	mesh->custom_aabb_valid = p_aabb != AABB();
+	mesh->instance_change_notify(true, false);
 }
 
 AABB RasterizerStorageGLFF::mesh_get_custom_aabb(RID p_mesh) const {
@@ -856,6 +860,7 @@ void RasterizerStorageGLFF::mesh_clear(RID p_mesh) {
 		memdelete(mesh->surfaces[i]);
 	}
 	mesh->surfaces.clear();
+	mesh->instance_change_notify(true, true);
 }
 
 /* GENERIC */
@@ -893,6 +898,7 @@ bool RasterizerStorageGLFF::free(RID p_rid) {
 	} else if (mesh_owner.owns(p_rid)) {
 		mesh_clear(p_rid);
 		Mesh *m = mesh_owner.getornull(p_rid);
+		m->instance_remove_deps();
 		mesh_owner.free(p_rid);
 		memdelete(m);
 		return true;
@@ -944,8 +950,21 @@ bool RasterizerStorageGLFF::free(RID p_rid) {
 		return true;
 	} else if (render_target_owner.owns(p_rid)) {
 		RenderTarget *rt = render_target_owner.getornull(p_rid);
+		if (rt->texture.is_valid()) {
+			free(rt->texture);
+		}
 		render_target_owner.free(p_rid);
 		memdelete(rt);
+		return true;
+	} else if (shader_owner.owns(p_rid)) {
+		Shader *sh = shader_owner.getornull(p_rid);
+		shader_owner.free(p_rid);
+		memdelete(sh);
+		return true;
+	} else if (sky_owner.owns(p_rid)) {
+		Sky *sky = sky_owner.getornull(p_rid);
+		sky_owner.free(p_rid);
+		memdelete(sky);
 		return true;
 	} else if (canvas_light_shadow_owner.owns(p_rid)) {
 		CanvasLightShadow *c = canvas_light_shadow_owner.getornull(p_rid);

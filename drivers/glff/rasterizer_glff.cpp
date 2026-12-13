@@ -60,8 +60,9 @@ bool RasterizerGLFF::is_gles2_unsuitable(String &r_reason) {
 
 	GLint native_alu_instructions = 0;
 	get_program_iv(GLFF_GL_FRAGMENT_PROGRAM_ARB, GLFF_GL_MAX_PROGRAM_NATIVE_ALU_INSTRUCTIONS_ARB, &native_alu_instructions);
-	while (glGetError() != GL_NO_ERROR) {
-		// Clear any error from drivers that don't implement the query.
+	// Clear any error from drivers that don't implement the query. Bounded:
+	// a lost context can report errors forever.
+	for (int i = 0; i < 32 && glGetError() != GL_NO_ERROR; i++) {
 	}
 
 	if (native_alu_instructions > 0 && native_alu_instructions < GLFF_MIN_GLES2_FRAGMENT_ALU_INSTRUCTIONS) {

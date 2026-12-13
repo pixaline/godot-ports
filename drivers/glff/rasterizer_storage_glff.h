@@ -928,7 +928,28 @@ public:
 		Vector<float> shadow_ring_sin_beta_hi;
 	};
 
-	struct Mesh : public RID_Data {
+	struct Instantiable : public RID_Data {
+		SelfList<RasterizerScene::InstanceBase>::List instance_list;
+
+		void instance_change_notify(bool p_aabb, bool p_materials) {
+			SelfList<RasterizerScene::InstanceBase> *instances = instance_list.first();
+			while (instances) {
+				instances->self()->base_changed(p_aabb, p_materials);
+				instances = instances->next();
+			}
+		}
+		void instance_remove_deps() {
+			SelfList<RasterizerScene::InstanceBase> *instances = instance_list.first();
+			while (instances) {
+				SelfList<RasterizerScene::InstanceBase> *next = instances->next();
+				instances->self()->base_removed();
+				instances = next;
+			}
+		}
+		virtual ~Instantiable() {}
+	};
+
+	struct Mesh : public Instantiable {
 		Vector<Surface *> surfaces;
 		int blend_shape_count;
 		VS::BlendShapeMode blend_shape_mode;
@@ -1007,27 +1028,6 @@ public:
 
 	// Mirrors GLES2's Instantiable: lets instances depending on a base be
 	// told when its AABB changes (see instance_add_dependency()).
-	struct Instantiable : public RID_Data {
-		SelfList<RasterizerScene::InstanceBase>::List instance_list;
-
-		void instance_change_notify(bool p_aabb, bool p_materials) {
-			SelfList<RasterizerScene::InstanceBase> *instances = instance_list.first();
-			while (instances) {
-				instances->self()->base_changed(p_aabb, p_materials);
-				instances = instances->next();
-			}
-		}
-		void instance_remove_deps() {
-			SelfList<RasterizerScene::InstanceBase> *instances = instance_list.first();
-			while (instances) {
-				SelfList<RasterizerScene::InstanceBase> *next = instances->next();
-				instances->self()->base_removed();
-				instances = next;
-			}
-		}
-		virtual ~Instantiable() {}
-	};
-
 	struct MultiMesh : public Instantiable {
 		RID mesh;
 		int instance_count;
@@ -1554,18 +1554,28 @@ public:
 	virtual void instance_remove_skeleton(RID p_skeleton, RasterizerScene::InstanceBase *p_instance) {}
 	// Only MultiMesh tracks dependents so far; other bases keep the old
 	// behaviour (AABB read once at instance_set_base()).
+	// Instances are told when their base's AABB or materials change, so
+	// the scene re-reads them (GLES2 does the same for every base type).
+	Instantiable *_get_instantiable(RID p_base, VS::InstanceType p_type) const {
+		switch (p_type) {
+			case VS::INSTANCE_MESH:
+				return mesh_owner.getornull(p_base);
+			case VS::INSTANCE_MULTIMESH:
+				return multimesh_owner.getornull(p_base);
+			default:
+				return nullptr;
+		}
+	}
 	virtual void instance_add_dependency(RID p_base, RasterizerScene::InstanceBase *p_instance) {
-		if (p_instance->base_type == VS::INSTANCE_MULTIMESH) {
-			MultiMesh *mm = multimesh_owner.getornull(p_base);
-			ERR_FAIL_COND(!mm);
-			mm->instance_list.add(&p_instance->dependency_item);
+		Instantiable *inst = _get_instantiable(p_base, p_instance->base_type);
+		if (inst) {
+			inst->instance_list.add(&p_instance->dependency_item);
 		}
 	}
 	virtual void instance_remove_dependency(RID p_base, RasterizerScene::InstanceBase *p_instance) {
-		if (p_instance->base_type == VS::INSTANCE_MULTIMESH) {
-			MultiMesh *mm = multimesh_owner.getornull(p_base);
-			ERR_FAIL_COND(!mm);
-			mm->instance_list.remove(&p_instance->dependency_item);
+		Instantiable *inst = _get_instantiable(p_base, p_instance->base_type);
+		if (inst) {
+			inst->instance_list.remove(&p_instance->dependency_item);
 		}
 	}
 
@@ -1868,7 +1878,8 @@ public:
 		// an error from some earlier, unrelated engine GL call would be
 		// misattributed to this copy (a real gotcha already hit once
 		// earlier this project, see feedback_opengl_graphics_debugging).
-		while (glGetError() != GL_NO_ERROR) {
+		// Bounded: a lost context can report errors forever.
+		for (int i = 0; i < 32 && glGetError() != GL_NO_ERROR; i++) {
 		}
 		glBindTexture(GL_TEXTURE_2D, tex->tex_id);
 		// Only the real (logical, possibly non-POT) width/height is ever
