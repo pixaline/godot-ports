@@ -305,6 +305,12 @@ public:
 		// sky's ambient light (RasterizerSceneGLFF::_sky_average()).
 		Color average;
 		RID average_of; // panorama the average was taken from
+		// Cube map of the panorama for reflections
+		// (RasterizerSceneGLFF::_sky_reflection_cube()).
+		GLuint reflection_cube = 0;
+		RID reflection_cube_of;
+		int reflection_cube_levels = 0;
+		uint64_t reflection_cube_mem = 0;
 	};
 	mutable RID_Owner<Sky> sky_owner;
 

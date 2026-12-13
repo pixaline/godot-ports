@@ -313,6 +313,8 @@ public:
 	bool has_cube_map;
 	bool normal_maps_enabled;
 	GLuint normalization_cube_tex;
+	// Sky reflections (rendering/quality/gl_fixed_function/sky_reflections).
+	bool sky_reflections_enabled;
 
 	// GL_REFLECTION_MAP texgen -- core since GL 1.3, also available as
 	// GL_NV_texgen_reflection on older hardware (godot-ports#25/#32

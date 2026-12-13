@@ -4071,6 +4071,163 @@ void RasterizerSceneGLFF::_draw_adjustments(float p_brightness, float p_contrast
 	glPopMatrix();
 }
 
+// Direction for texel (p_sc, p_tc) in -1..1 on cube face p_face, as GL
+// looks cube maps up (the inverse of its face selection).
+static Vector3 _cube_face_direction(int p_face, float p_sc, float p_tc) {
+	switch (p_face) {
+		case 0:
+			return Vector3(1, -p_tc, -p_sc); // +X
+		case 1:
+			return Vector3(-1, -p_tc, p_sc); // -X
+		case 2:
+			return Vector3(p_sc, 1, p_tc); // +Y
+		case 3:
+			return Vector3(p_sc, -1, -p_tc); // -Y
+		case 4:
+			return Vector3(p_sc, -p_tc, 1); // +Z
+		default:
+			return Vector3(-p_sc, -p_tc, -1); // -Z
+	}
+}
+
+// Sky reflections: the panorama resampled into a 128x128-per-face cube map
+// with mip levels (rougher surfaces read blurrier levels through LOD bias),
+// once per panorama, with the skybox's own mapping (u = atan2(z, x) / 2pi,
+// v = acos(y) / pi). Returns 0 without a usable panorama.
+static GLuint _sky_reflection_cube(RasterizerStorageGLFF *p_storage, RasterizerStorageGLFF::Sky *p_sky) {
+	if (p_sky->reflection_cube_of == p_sky->panorama) {
+		return p_sky->reflection_cube;
+	}
+	p_sky->reflection_cube_of = p_sky->panorama;
+	RasterizerStorageGLFF::Texture *tex = p_storage->texture_owner.getornull(p_sky->panorama);
+	if (tex) {
+		tex = tex->get_ptr();
+	}
+	if (!tex || tex->cached_image.is_null() || tex->cached_image->empty()) {
+		return p_sky->reflection_cube;
+	}
+	Ref<Image> pano = tex->cached_image->duplicate();
+	if (pano->is_compressed()) {
+		pano->decompress();
+		if (pano->is_compressed()) {
+			return p_sky->reflection_cube;
+		}
+	}
+	pano->clear_mipmaps();
+	int pw = pano->get_width();
+	int ph = pano->get_height();
+
+	const int size = 128;
+	if (!p_sky->reflection_cube) {
+		glGenTextures(1, &p_sky->reflection_cube);
+	}
+	glBindTexture(GL_TEXTURE_CUBE_MAP, p_sky->reflection_cube);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	int levels = 0;
+	uint64_t mem = 0;
+	pano->lock();
+	for (int f = 0; f < 6; f++) {
+		PoolVector<uint8_t> data;
+		data.resize(size * size * 3);
+		{
+			PoolVector<uint8_t>::Write w = data.write();
+			for (int y = 0; y < size; y++) {
+				for (int x = 0; x < size; x++) {
+					// 2x2 samples per texel.
+					Color sum(0, 0, 0);
+					for (int sy = 0; sy < 2; sy++) {
+						for (int sx = 0; sx < 2; sx++) {
+							float sc = (x + 0.25f + 0.5f * sx) / size * 2.0f - 1.0f;
+							float tc = (y + 0.25f + 0.5f * sy) / size * 2.0f - 1.0f;
+							Vector3 d = _cube_face_direction(f, sc, tc).normalized();
+							float u = Math::fposmod((float)(Math::atan2(d.z, d.x) / Math_TAU), 1.0f);
+							float v = Math::acos(CLAMP(d.y, -1.0f, 1.0f)) / Math_PI;
+							sum += pano->get_pixel(MIN(pw - 1, (int)(u * pw)), MIN(ph - 1, (int)(v * ph)));
+						}
+					}
+					uint8_t *t = w.ptr() + (y * size + x) * 3;
+					t[0] = (uint8_t)CLAMP(sum.r * 0.25f * 255.0f + 0.5f, 0.0f, 255.0f);
+					t[1] = (uint8_t)CLAMP(sum.g * 0.25f * 255.0f + 0.5f, 0.0f, 255.0f);
+					t[2] = (uint8_t)CLAMP(sum.b * 0.25f * 255.0f + 0.5f, 0.0f, 255.0f);
+				}
+			}
+		}
+		Ref<Image> face;
+		face.instance();
+		face->create(size, size, false, Image::FORMAT_RGB8, data);
+		face->generate_mipmaps();
+		levels = face->get_mipmap_count() + 1;
+		PoolVector<uint8_t> fdata = face->get_data();
+		PoolVector<uint8_t>::Read r = fdata.read();
+		for (int i = 0; i < levels; i++) {
+			int ofs, fsize, w, h;
+			face->get_mipmap_offset_size_and_dimensions(i, ofs, fsize, w, h);
+			glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, i, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, r.ptr() + ofs);
+		}
+		mem += fdata.size();
+	}
+	pano->unlock();
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAX_LEVEL, levels - 1);
+	p_sky->reflection_cube_levels = levels;
+	RasterizerStorageGLFF::track_texture_mem(p_sky->reflection_cube_mem, mem);
+	return p_sky->reflection_cube;
+}
+
+// Reflection of a cube map (sky or reflection probe) as an additive pass
+// over the surface just drawn: GL_REFLECTION_MAP texgen gives eye-space
+// reflection vectors, the texture matrix turns them into world space,
+// roughness picks blurrier mip levels through LOD bias, and the colour is
+// the environment BRDF weight (_env_specular_weight()).
+static void _draw_cube_reflection(RasterizerStorageGLFF::Surface *p_surface, GLenum p_primitive, GLuint p_cube, int p_levels, const Basis &p_view_to_world, const Color &p_weight, float p_alpha, float p_roughness) {
+	glDisable(GL_LIGHTING);
+	glDisable(GL_COLOR_MATERIAL);
+	glDisableClientState(GL_COLOR_ARRAY);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glColor4f(MIN(p_weight.r, 1.0f), MIN(p_weight.g, 1.0f), MIN(p_weight.b, 1.0f), p_alpha);
+	glDisable(GL_ALPHA_TEST);
+	glDisable(GL_TEXTURE_2D);
+	glEnable(GL_TEXTURE_CUBE_MAP);
+	glBindTexture(GL_TEXTURE_CUBE_MAP, p_cube);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+	glTexEnvf(GL_TEXTURE_FILTER_CONTROL, GL_TEXTURE_LOD_BIAS, p_roughness * (p_levels - 1));
+	glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+	glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+	glTexGeni(GL_R, GL_TEXTURE_GEN_MODE, GL_REFLECTION_MAP);
+	glEnable(GL_TEXTURE_GEN_S);
+	glEnable(GL_TEXTURE_GEN_T);
+	glEnable(GL_TEXTURE_GEN_R);
+	GLfloat m[16];
+	_load_transform_gl(Transform(p_view_to_world, Vector3()), m);
+	glMatrixMode(GL_TEXTURE);
+	glLoadMatrixf(m);
+	glMatrixMode(GL_MODELVIEW);
+
+	glEnable(GL_BLEND);
+	glBlendEquation(GL_FUNC_ADD);
+	glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+	glDepthMask(GL_FALSE);
+	glDepthFunc(GL_LEQUAL);
+	_fog_set_color(GLFF_FOG_COLOR_BLACK);
+
+	PoolVector<uint8_t>::Read ir;
+	if (p_surface->index_count > 0) {
+		ir = p_surface->index_array.read();
+	}
+	glff_draw_surface(p_surface, p_primitive, ir.ptr());
+
+	_fog_set_color(GLFF_FOG_COLOR_ENV);
+	glDisable(GL_TEXTURE_GEN_S);
+	glDisable(GL_TEXTURE_GEN_T);
+	glDisable(GL_TEXTURE_GEN_R);
+	glTexEnvf(GL_TEXTURE_FILTER_CONTROL, GL_TEXTURE_LOD_BIAS, 0.0f);
+	glDisable(GL_TEXTURE_CUBE_MAP);
+	_set_tex_matrix_scale(nullptr);
+}
+
 // Phase 3 (godot-ports#14 proposal): real mesh/material rendering, walking
 // p_cull_result instead of Phase 1's hardcoded test triangle. Scope
 // deliberately excludes (see rasterizer_storage_glff.h's Surface/Material
@@ -4108,6 +4265,18 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// apply, as GLES2 does. Sky modes keep the old behaviour (unlit when
 	// there are no lights) until sky ambient is approximated.
 	bool env_without_sky = env && env->bg_mode != VS::ENV_BG_SKY && env->bg_mode != VS::ENV_BG_COLOR_SKY;
+
+	// Sky reflections (cube map of the panorama), where cube maps and
+	// reflection-map texgen exist.
+	GLuint sky_reflection_cube = 0;
+	int sky_reflection_levels = 0;
+	if (env && !env_without_sky && env->sky.is_valid() && has_cube_map && has_texgen_reflection_map && sky_reflections_enabled) {
+		RasterizerStorageGLFF::Sky *sky = storage->sky_owner.getornull(env->sky);
+		if (sky) {
+			sky_reflection_cube = _sky_reflection_cube(storage, sky);
+			sky_reflection_levels = sky->reflection_cube_levels;
+		}
+	}
 	Color env_specular_color(0, 0, 0, 1);
 	if (env_without_sky) {
 		env_specular_color = Color(env->bg_color.r * env->bg_energy, env->bg_color.g * env->bg_energy, env->bg_color.b * env->bg_energy, 1.0);
@@ -5015,6 +5184,20 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 					}
 				}
 
+				// Sky reflection: an additive pass for surfaces whose
+				// reflection is visible (environment BRDF weight above 5%).
+				if (sky_reflection_cube && !surface_unshaded && surface->has_normals && mat && !mat->ff_active && shader && !shader->specular_disabled) {
+					Color weight = _env_specular_weight(mat, albedo) * env->bg_energy;
+					if (MAX(weight.r, MAX(weight.g, weight.b)) > 0.05f) {
+						if (has_multitexture) {
+							glActiveTexture(GL_TEXTURE0);
+							glClientActiveTexture(GL_TEXTURE0);
+						}
+						_draw_cube_reflection(surface, gl_primitive, sky_reflection_cube, sky_reflection_levels, p_cam_transform.basis, weight, albedo.a, mat->roughness);
+						glDepthMask(surface_writes_depth ? GL_TRUE : GL_FALSE);
+					}
+				}
+
 				// Leave texture-unit state back at unit 0 for every other
 				// code path (2D canvas rendering, other materials in this
 				// same pass) that assumes GL_TEXTURE0 is always the active
@@ -5167,6 +5350,7 @@ void RasterizerSceneGLFF::initialize() {
 		has_cube_map = (ext && strstr(ext, "GL_ARB_texture_cube_map") != nullptr) || major > 1 || (major == 1 && minor >= 3);
 	}
 	normalization_cube_tex = 0;
+	sky_reflections_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/sky_reflections", true);
 	normal_maps_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/normal_maps", true) && has_multitexture && has_texture_env_combine && has_texture_env_dot3 && has_cube_map && max_texture_units >= DOT3_UNITS;
 	print_verbose(vformat("GLFF: normal maps %s.", normal_maps_enabled ? "on (Dot3)" : "off"));
 

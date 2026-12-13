@@ -1431,6 +1431,10 @@ bool RasterizerStorageGLFF::free(RID p_rid) {
 		return true;
 	} else if (sky_owner.owns(p_rid)) {
 		Sky *sky = sky_owner.getornull(p_rid);
+		if (sky->reflection_cube) {
+			glDeleteTextures(1, &sky->reflection_cube);
+			track_texture_mem(sky->reflection_cube_mem, 0);
+		}
 		sky_owner.free(p_rid);
 		memdelete(sky);
 		return true;
