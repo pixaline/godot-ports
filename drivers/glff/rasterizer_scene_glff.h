@@ -53,6 +53,11 @@ public:
 		Color ambient_color;
 		float ambient_energy;
 		float ambient_sky_contribution;
+		// Adjustments: brightness and contrast are drawn
+		// (_draw_adjustments()); saturation and the colour ramp are not.
+		bool adjustments_enabled;
+		float adjustments_brightness;
+		float adjustments_contrast;
 		int canvas_max_layer;
 		// godot-ports#30: real panorama-sky RID, drawn as an ordinary
 		// textured skybox (see render_scene()'s _draw_skybox() call) when
@@ -97,6 +102,9 @@ public:
 			bg_energy = 1.0;
 			ambient_energy = 1.0;
 			ambient_sky_contribution = 0.0;
+			adjustments_enabled = false;
+			adjustments_brightness = 1.0;
+			adjustments_contrast = 1.0;
 			canvas_max_layer = 0;
 			glow_enabled = false;
 			glow_intensity = 1.0;
@@ -178,7 +186,13 @@ public:
 	virtual void environment_set_ssr(RID p_env, bool p_enable, int p_max_steps, float p_fade_int, float p_fade_out, float p_depth_tolerance, bool p_roughness) {}
 	virtual void environment_set_ssao(RID p_env, bool p_enable, float p_radius, float p_intensity, float p_radius2, float p_intensity2, float p_bias, float p_light_affect, float p_ao_channel_affect, const Color &p_color, VS::EnvironmentSSAOQuality p_quality, VS::EnvironmentSSAOBlur p_blur, float p_bilateral_sharpness) {}
 	virtual void environment_set_tonemap(RID p_env, VS::EnvironmentToneMapper p_tone_mapper, float p_exposure, float p_white, bool p_auto_exposure, float p_min_luminance, float p_max_luminance, float p_auto_exp_speed, float p_auto_exp_scale) {}
-	virtual void environment_set_adjustment(RID p_env, bool p_enable, float p_brightness, float p_contrast, float p_saturation, RID p_ramp) {}
+	virtual void environment_set_adjustment(RID p_env, bool p_enable, float p_brightness, float p_contrast, float p_saturation, RID p_ramp) {
+		Environment *e = environment_owner.getornull(p_env);
+		ERR_FAIL_COND(!e);
+		e->adjustments_enabled = p_enable;
+		e->adjustments_brightness = p_brightness;
+		e->adjustments_contrast = p_contrast;
+	}
 	virtual void environment_set_fog(RID p_env, bool p_enable, const Color &p_color, const Color &p_sun_color, float p_sun_amount) {
 		Environment *e = environment_owner.getornull(p_env);
 		ERR_FAIL_COND(!e);
@@ -346,6 +360,7 @@ public:
 	// render_scene() returns).
 	static float _get_glow_amount(const Environment *p_env);
 	void _draw_glow(float p_amount, VS::EnvironmentGlowBlendMode p_blend_mode);
+	void _draw_adjustments(float p_brightness, float p_contrast, bool p_keep_alpha);
 
 	void initialize();
 

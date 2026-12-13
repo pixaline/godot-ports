@@ -3730,6 +3730,94 @@ static Color _sky_average(RasterizerStorageGLFF *p_storage, RasterizerStorageGLF
 	return p_sky->average;
 }
 
+// Environment Adjustments brightness and contrast, after glow as in
+// GLES2's tonemap pass (color *= brightness; color = mix(0.5, color,
+// contrast)), as blended full-screen quads over the viewport. Both are
+// per-channel multiply/add, so fixed-function blending can do them;
+// the order of the steps keeps the framebuffer's 0..1 clamping equal to
+// the formula's.
+static void _fullscreen_quad() {
+	static const GLfloat quad[8] = { -1, -1, 1, -1, 1, 1, -1, 1 };
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glVertexPointer(2, GL_FLOAT, 0, glff_client_ptr(quad));
+	glff_draw_arrays(GL_TRIANGLE_FAN, 0, 4);
+}
+
+// dst *= p_factor (any factor >= 0).
+static void _fullscreen_multiply(float p_factor) {
+	glBlendEquation(GL_FUNC_ADD);
+	if (p_factor <= 1.0f) {
+		glBlendFunc(GL_DST_COLOR, GL_ZERO);
+		glColor4f(p_factor, p_factor, p_factor, 1.0f);
+		_fullscreen_quad();
+		return;
+	}
+	// dst * (1 + f) per pass, f <= 1.
+	glBlendFunc(GL_DST_COLOR, GL_ONE);
+	float remaining = p_factor;
+	while (remaining > 1.0001f) {
+		float step = MIN(remaining, 2.0f);
+		glColor4f(step - 1.0f, step - 1.0f, step - 1.0f, 1.0f);
+		_fullscreen_quad();
+		remaining /= step;
+	}
+}
+
+// dst += p_value (negative subtracts).
+static void _fullscreen_add(float p_value) {
+	if (Math::abs(p_value) < 0.0001f) {
+		return;
+	}
+	glBlendEquation(p_value > 0.0f ? GL_FUNC_ADD : GL_FUNC_REVERSE_SUBTRACT);
+	glBlendFunc(GL_ONE, GL_ONE);
+	float v = Math::abs(p_value);
+	glColor4f(v, v, v, 1.0f);
+	_fullscreen_quad();
+	glBlendEquation(GL_FUNC_ADD);
+}
+
+void RasterizerSceneGLFF::_draw_adjustments(float p_brightness, float p_contrast, bool p_keep_alpha) {
+	if (Math::is_equal_approx(p_brightness, 1.0f) && Math::is_equal_approx(p_contrast, 1.0f)) {
+		return;
+	}
+	glMatrixMode(GL_PROJECTION);
+	glPushMatrix();
+	glLoadIdentity();
+	glMatrixMode(GL_MODELVIEW);
+	glPushMatrix();
+	glLoadIdentity();
+	glDisable(GL_DEPTH_TEST);
+	glDepthMask(GL_FALSE);
+	glDisable(GL_LIGHTING);
+	glDisable(GL_TEXTURE_2D);
+	glDisable(GL_CULL_FACE);
+	glDisable(GL_ALPHA_TEST);
+	glDisableClientState(GL_NORMAL_ARRAY);
+	glDisableClientState(GL_COLOR_ARRAY);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, p_keep_alpha ? GL_FALSE : GL_TRUE);
+	glEnable(GL_BLEND);
+
+	_fullscreen_multiply(MAX(p_brightness, 0.0f));
+	float c = MAX(p_contrast, 0.0f);
+	if (c > 1.0f) {
+		_fullscreen_add(-0.5f * (c - 1.0f) / c); // then *c: c*x - 0.5*(c-1)
+		_fullscreen_multiply(c);
+	} else if (c < 1.0f) {
+		_fullscreen_multiply(c);
+		_fullscreen_add(0.5f * (1.0f - c));
+	}
+
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glDisable(GL_BLEND);
+	glEnable(GL_DEPTH_TEST);
+	glDepthMask(GL_TRUE);
+	glMatrixMode(GL_PROJECTION);
+	glPopMatrix();
+	glMatrixMode(GL_MODELVIEW);
+	glPopMatrix();
+}
+
 // Phase 3 (godot-ports#14 proposal): real mesh/material rendering, walking
 // p_cull_result instead of Phase 1's hardcoded test triangle. Scope
 // deliberately excludes (see rasterizer_storage_glff.h's Surface/Material
@@ -4710,6 +4798,9 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	_fog_end();
 	if (env && env->glow_enabled) {
 		_draw_glow(_get_glow_amount(env), env->glow_blend_mode);
+	}
+	if (env && env->adjustments_enabled) {
+		_draw_adjustments(env->adjustments_brightness, env->adjustments_contrast, storage->is_current_target_transparent());
 	}
 
 	glDisableClientState(GL_VERTEX_ARRAY);
