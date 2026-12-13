@@ -891,6 +891,19 @@ public:
 		Vector<Vector3> tangents;
 		Vector<Vector3> bitangents;
 		bool has_tangents = false;
+
+		// Blend shapes, decoded once (same layout as the surface array):
+		// positions, normals and tangents per shape. With shapes, the
+		// decoded arrays above hold the blend of the current weights and
+		// the unblended data is kept in blend_base_*.
+		Vector<Vector<Vector3>> blend_vertices;
+		Vector<Vector<Vector3>> blend_normals;
+		Vector<Vector<Vector3>> blend_tangents;
+		PoolVector<Vector3> blend_base_vertices;
+		PoolVector<Vector3> blend_base_normals;
+		Vector<Vector3> blend_base_tangents;
+		Vector<float> blend_base_tangent_signs;
+		bool blend_applied = false;
 		// Per-vertex light vector in tangent space for the normal map
 		// (Dot3) pass, cached for one object-space light direction.
 		Vector<Vector3> dot3_light;
@@ -1123,8 +1136,12 @@ public:
 		PoolVector<float> blend_shape_values;
 		AABB custom_aabb;
 		bool custom_aabb_valid;
+		// Queued for update_dirty_resources() when its blend shape weights,
+		// mode or base data change.
+		SelfList<Mesh> blend_update_item;
 
-		Mesh() {
+		Mesh() :
+				blend_update_item(this) {
 			blend_shape_count = 0;
 			blend_shape_mode = VS::BLEND_SHAPE_MODE_NORMALIZED;
 			custom_aabb_valid = false;
@@ -2276,7 +2293,15 @@ public:
 		}
 		return false;
 	}
-	virtual void update_dirty_resources() {}
+	// Blend shapes (see Surface::blend_vertices): meshes whose weights
+	// changed are re-blended once per frame, like GLES2's
+	// update_dirty_blend_shapes().
+	SelfList<Mesh>::List blend_update_list;
+	void _mesh_queue_blend_update(Mesh *p_mesh);
+	void _decode_blend_shapes(Surface *p_surface);
+	void _surface_store_blend_base(Surface *p_surface);
+	void _mesh_apply_blend_shapes(Mesh *p_mesh);
+	virtual void update_dirty_resources();
 	virtual void set_debug_generate_wireframes(bool p_generate) {}
 	virtual void render_info_begin_capture() {}
 	virtual void render_info_end_capture() {}

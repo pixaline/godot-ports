@@ -820,31 +820,34 @@ static void _mesh_surface_make_offsets(uint32_t p_format, int p_vertex_len, uint
 	}
 }
 
-void RasterizerStorageGLFF::_decode_surface_arrays(Surface *surface) {
-	uint32_t p_format = surface->format;
-	int p_vertex_count = surface->vertex_count;
-
-	// godot-ports#26 perf fix: vertex/index data (and therefore mesh
-	// topology) may be changing here -- drop the cached shadow-volume
-	// edge-adjacency (see _build_shadow_volume_triangles() in
-	// rasterizer_scene_glff.cpp) so it gets rebuilt from the new data
-	// on next use instead of silently reusing stale topology.
+// godot-ports#26 perf fix: vertex/index data (and therefore mesh
+// topology) may be changing -- drop the cached shadow-volume
+// edge-adjacency (see _build_shadow_volume_triangles() in
+// rasterizer_scene_glff.cpp) so it gets rebuilt from the new data
+// on next use instead of silently reusing stale topology.
+// godot-ports#49/#50: the normal-cone clusters and ring-cull cache are
+// functions of the same triangle/normal data. Also used when blend
+// shapes move the vertices.
+static void _surface_reset_shadow_caches(RasterizerStorageGLFF::Surface *surface) {
 	surface->shadow_topology_built = false;
 	surface->shadow_tri_indices.clear();
 	surface->shadow_edges.clear();
 	surface->shadow_tri_edges.clear();
-	// godot-ports#49: the normal-cone cluster hierarchy is a function of
-	// the same triangle/normal data, so it goes stale at exactly the same
-	// point -- reset it here too rather than only where it's built.
 	surface->shadow_cluster_built = false;
 	surface->shadow_cluster_tri_order.clear();
-	// godot-ports#50: same invalidation point for the ring-cull cache.
 	surface->shadow_ring_built = false;
 	surface->shadow_ring_tri_start.clear();
 	surface->shadow_ring_tri_count.clear();
 	surface->shadow_ring_min_cos_from_y.clear();
 	surface->shadow_ring_max_cos_from_y.clear();
 	surface->shadow_ring_has_degenerate.clear();
+}
+
+void RasterizerStorageGLFF::_decode_surface_arrays(Surface *surface) {
+	uint32_t p_format = surface->format;
+	int p_vertex_count = surface->vertex_count;
+
+	_surface_reset_shadow_caches(surface);
 
 	surface->has_normals = (p_format & VS::ARRAY_FORMAT_NORMAL) != 0;
 	surface->has_colors = (p_format & VS::ARRAY_FORMAT_COLOR) != 0;
@@ -1011,9 +1014,276 @@ void RasterizerStorageGLFF::mesh_add_surface(RID p_mesh, uint32_t p_format, VS::
 	surface->bone_aabbs = p_bone_aabbs;
 
 	_decode_surface_arrays(surface);
+	_decode_blend_shapes(surface);
 
 	mesh->surfaces.push_back(surface);
+	if (surface->blend_vertices.size()) {
+		_mesh_queue_blend_update(mesh);
+	}
 	mesh->instance_change_notify(true, true);
+}
+
+// Blend shapes. Each shape is a full vertex array with the surface's
+// format and layout; only positions, normals and tangents are blended
+// (like GLES2). Weights live on the Mesh, so all instances of one mesh
+// share them, as in GLES2.
+void RasterizerStorageGLFF::_decode_blend_shapes(Surface *surface) {
+	surface->blend_vertices.clear();
+	surface->blend_normals.clear();
+	surface->blend_tangents.clear();
+	surface->blend_applied = false;
+
+	uint32_t p_format = surface->format;
+	int count = surface->vertex_count;
+	if (!surface->blend_shapes.size() || count <= 0 || !(p_format & VS::ARRAY_FORMAT_VERTEX)) {
+		return;
+	}
+
+	uint32_t offsets[VS::ARRAY_MAX];
+	uint32_t strides[VS::ARRAY_MAX];
+	_mesh_surface_make_offsets(p_format, count, offsets, strides);
+
+	bool vertices_2d = (p_format & VS::ARRAY_FLAG_USE_2D_VERTICES) != 0;
+	bool octahedral = (p_format & VS::ARRAY_FLAG_USE_OCTAHEDRAL_COMPRESSION) != 0;
+	bool packed_byte = octahedral && (p_format & VS::ARRAY_COMPRESS_NORMAL) && (p_format & VS::ARRAY_FORMAT_TANGENT) && (p_format & VS::ARRAY_COMPRESS_TANGENT);
+
+	for (int si = 0; si < surface->blend_shapes.size(); si++) {
+		const PoolVector<uint8_t> &data = surface->blend_shapes[si];
+		ERR_CONTINUE(data.size() < surface->array.size());
+		PoolVector<uint8_t>::Read r = data.read();
+		const uint8_t *base = r.ptr();
+
+		Vector<Vector3> v, n, t;
+		v.resize(count);
+		if (surface->has_normals) {
+			n.resize(count);
+		}
+		if (surface->has_tangents) {
+			t.resize(count);
+		}
+
+		for (int i = 0; i < count; i++) {
+			const uint8_t *vptr = base + offsets[VS::ARRAY_VERTEX] + i * strides[VS::ARRAY_VERTEX];
+			if (p_format & VS::ARRAY_COMPRESS_VERTEX) {
+				const uint16_t *h = (const uint16_t *)vptr;
+				v.write[i] = Vector3(Math::half_to_float(h[0]), Math::half_to_float(h[1]), vertices_2d ? 0.0f : Math::half_to_float(h[2]));
+			} else {
+				const float *f = (const float *)vptr;
+				v.write[i] = Vector3(f[0], f[1], vertices_2d ? 0.0f : f[2]);
+			}
+
+			if (surface->has_normals) {
+				const uint8_t *nptr = base + offsets[VS::ARRAY_NORMAL] + i * strides[VS::ARRAY_NORMAL];
+				if (octahedral) {
+					Vector2 oct;
+					if (packed_byte) {
+						const int8_t *b = (const int8_t *)nptr;
+						oct = Vector2(b[0] / 127.0f, b[1] / 127.0f);
+					} else {
+						const int16_t *s16 = (const int16_t *)nptr;
+						oct = Vector2(s16[0] / 32767.0f, s16[1] / 32767.0f);
+					}
+					n.write[i] = VisualServer::oct_to_norm(oct);
+				} else if (p_format & VS::ARRAY_COMPRESS_NORMAL) {
+					const int8_t *b = (const int8_t *)nptr;
+					n.write[i] = Vector3(b[0] / 127.0f, b[1] / 127.0f, b[2] / 127.0f);
+				} else {
+					const float *f = (const float *)nptr;
+					n.write[i] = Vector3(f[0], f[1], f[2]);
+				}
+			}
+
+			if (surface->has_tangents) {
+				const uint8_t *tptr = base + offsets[VS::ARRAY_TANGENT] + i * strides[VS::ARRAY_TANGENT];
+				if (octahedral) {
+					Vector2 oct;
+					if ((p_format & VS::ARRAY_COMPRESS_TANGENT) && packed_byte) {
+						const int8_t *b = (const int8_t *)tptr;
+						oct = Vector2(b[0] / 127.0f, b[1] / 127.0f);
+					} else {
+						const int16_t *s16 = (const int16_t *)tptr;
+						oct = Vector2(s16[0] / 32767.0f, s16[1] / 32767.0f);
+					}
+					float sign;
+					t.write[i] = VisualServer::oct_to_tangent(oct, &sign);
+				} else if (p_format & VS::ARRAY_COMPRESS_TANGENT) {
+					const int8_t *b = (const int8_t *)tptr;
+					t.write[i] = Vector3(b[0] / 127.0f, b[1] / 127.0f, b[2] / 127.0f);
+				} else {
+					const float *f = (const float *)tptr;
+					t.write[i] = Vector3(f[0], f[1], f[2]);
+				}
+			}
+		}
+
+		surface->blend_vertices.push_back(v);
+		surface->blend_normals.push_back(n);
+		surface->blend_tangents.push_back(t);
+	}
+
+	_surface_store_blend_base(surface);
+}
+
+// Keep the unblended decoded arrays; the decoded arrays themselves are
+// overwritten with the blend.
+void RasterizerStorageGLFF::_surface_store_blend_base(Surface *surface) {
+	surface->blend_applied = false;
+	if (!surface->blend_vertices.size()) {
+		surface->blend_base_vertices = PoolVector<Vector3>();
+		surface->blend_base_normals = PoolVector<Vector3>();
+		surface->blend_base_tangents.clear();
+		surface->blend_base_tangent_signs.clear();
+		return;
+	}
+	surface->blend_base_vertices = surface->vertices;
+	surface->blend_base_normals = surface->normals;
+	surface->blend_base_tangents = surface->tangents;
+	surface->blend_base_tangent_signs.resize(surface->tangents.size());
+	if (surface->has_tangents) {
+		PoolVector<Vector3>::Read nr = surface->normals.read();
+		for (int i = 0; i < surface->tangents.size(); i++) {
+			float d = nr[i].cross(surface->tangents[i]).dot(surface->bitangents[i]);
+			surface->blend_base_tangent_signs.write[i] = d < 0 ? -1.0f : 1.0f;
+		}
+	}
+}
+
+void RasterizerStorageGLFF::_mesh_queue_blend_update(Mesh *p_mesh) {
+	if (!p_mesh->blend_update_item.in_list()) {
+		blend_update_list.add(&p_mesh->blend_update_item);
+	}
+}
+
+void RasterizerStorageGLFF::_mesh_apply_blend_shapes(Mesh *p_mesh) {
+	int weight_count = p_mesh->blend_shape_values.size();
+	PoolVector<float>::Read wr = p_mesh->blend_shape_values.read();
+
+	bool any = false;
+	float base_weight = 1.0f;
+	for (int i = 0; i < weight_count; i++) {
+		if (!Math::is_zero_approx(wr[i])) {
+			any = true;
+		}
+		if (p_mesh->blend_shape_mode == VS::BLEND_SHAPE_MODE_NORMALIZED) {
+			base_weight -= wr[i];
+		}
+	}
+
+	for (int si = 0; si < p_mesh->surfaces.size(); si++) {
+		Surface *s = p_mesh->surfaces[si];
+		int count = s->blend_base_vertices.size();
+		if (!s->blend_vertices.size() || count != s->vertex_count) {
+			continue;
+		}
+		if (!any && !s->blend_applied) {
+			continue; // already showing the base
+		}
+
+		{
+			PoolVector<Vector3>::Write vw = s->vertices.write();
+			PoolVector<Vector3>::Read vb = s->blend_base_vertices.read();
+			PoolVector<Vector3>::Write nw;
+			PoolVector<Vector3>::Read nb;
+			if (s->has_normals) {
+				nw = s->normals.write();
+				nb = s->blend_base_normals.read();
+			}
+			int shapes = MIN(weight_count, s->blend_vertices.size());
+
+			if (!any) {
+				for (int i = 0; i < count; i++) {
+					vw[i] = vb[i];
+				}
+				if (s->has_normals) {
+					for (int i = 0; i < count; i++) {
+						nw[i] = nb[i];
+					}
+				}
+				if (s->has_tangents) {
+					s->tangents = s->blend_base_tangents;
+				}
+			} else {
+				for (int i = 0; i < count; i++) {
+					vw[i] = vb[i] * base_weight;
+				}
+				for (int k = 0; k < shapes; k++) {
+					float w = wr[k];
+					if (Math::is_zero_approx(w)) {
+						continue;
+					}
+					const Vector3 *sv = s->blend_vertices[k].ptr();
+					for (int i = 0; i < count; i++) {
+						vw[i] += sv[i] * w;
+					}
+				}
+
+				if (s->has_normals) {
+					for (int i = 0; i < count; i++) {
+						nw[i] = nb[i] * base_weight;
+					}
+					for (int k = 0; k < shapes; k++) {
+						float w = wr[k];
+						if (Math::is_zero_approx(w) || s->blend_normals[k].size() != count) {
+							continue;
+						}
+						const Vector3 *sn = s->blend_normals[k].ptr();
+						for (int i = 0; i < count; i++) {
+							nw[i] += sn[i] * w;
+						}
+					}
+					for (int i = 0; i < count; i++) {
+						nw[i].normalize();
+					}
+				}
+
+				if (s->has_tangents) {
+					Vector3 *tw = s->tangents.ptrw();
+					const Vector3 *tb = s->blend_base_tangents.ptr();
+					for (int i = 0; i < count; i++) {
+						tw[i] = tb[i] * base_weight;
+					}
+					for (int k = 0; k < shapes; k++) {
+						float w = wr[k];
+						if (Math::is_zero_approx(w) || s->blend_tangents[k].size() != count) {
+							continue;
+						}
+						const Vector3 *st = s->blend_tangents[k].ptr();
+						for (int i = 0; i < count; i++) {
+							tw[i] += st[i] * w;
+						}
+					}
+					for (int i = 0; i < count; i++) {
+						tw[i].normalize();
+					}
+				}
+			}
+
+			if (s->has_tangents) {
+				const Vector3 *tr = s->tangents.ptr();
+				const float *sg = s->blend_base_tangent_signs.ptr();
+				Vector3 *bw = s->bitangents.ptrw();
+				for (int i = 0; i < count; i++) {
+					bw[i] = nw[i].cross(tr[i]) * sg[i];
+				}
+			}
+		}
+
+		s->blend_applied = any;
+		// Everything derived from the decoded positions/normals.
+		s->vbo_dirty = true;
+		s->colors_tint_valid = false;
+		s->vertices_grown_valid = false;
+		s->dot3_light_valid = false;
+		_surface_reset_shadow_caches(s);
+	}
+}
+
+void RasterizerStorageGLFF::update_dirty_resources() {
+	while (blend_update_list.first()) {
+		Mesh *mesh = blend_update_list.first()->self();
+		blend_update_list.remove(blend_update_list.first());
+		_mesh_apply_blend_shapes(mesh);
+	}
 }
 
 void RasterizerStorageGLFF::mesh_set_blend_shape_count(RID p_mesh, int p_amount) {
@@ -1032,6 +1302,7 @@ void RasterizerStorageGLFF::mesh_set_blend_shape_mode(RID p_mesh, VS::BlendShape
 	Mesh *mesh = mesh_owner.getornull(p_mesh);
 	ERR_FAIL_COND(!mesh);
 	mesh->blend_shape_mode = p_mode;
+	_mesh_queue_blend_update(mesh);
 }
 
 VS::BlendShapeMode RasterizerStorageGLFF::mesh_get_blend_shape_mode(RID p_mesh) const {
@@ -1044,6 +1315,7 @@ void RasterizerStorageGLFF::mesh_set_blend_shape_values(RID p_mesh, PoolVector<f
 	Mesh *mesh = mesh_owner.getornull(p_mesh);
 	ERR_FAIL_COND(!mesh);
 	mesh->blend_shape_values = p_values;
+	_mesh_queue_blend_update(mesh);
 }
 
 PoolVector<float> RasterizerStorageGLFF::mesh_get_blend_shape_values(RID p_mesh) const {
@@ -1071,6 +1343,10 @@ void RasterizerStorageGLFF::mesh_surface_update_region(RID p_mesh, int p_surface
 	// deform for any later bone pose, a real bug found live (confirmed via
 	// a straight-vs-bent screenshot comparison showing zero difference).
 	_decode_surface_arrays(s);
+	if (s->blend_vertices.size()) {
+		_surface_store_blend_base(s);
+		_mesh_queue_blend_update(mesh);
+	}
 }
 
 void RasterizerStorageGLFF::mesh_surface_set_material(RID p_mesh, int p_surface, RID p_material) {
