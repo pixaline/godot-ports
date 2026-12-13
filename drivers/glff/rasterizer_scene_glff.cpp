@@ -544,6 +544,7 @@ void RasterizerSceneGLFF::_draw_glow(float p_amount, VS::EnvironmentGlowBlendMod
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, pot_w, pot_h, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+		RasterizerStorageGLFF::track_texture_mem(glow_capture_mem, RasterizerStorageGLFF::estimate_gl_mem(pot_w, pot_h, GL_RGB, true));
 	}
 
 	// Capturing into a texture with GL_GENERATE_MIPMAP_SGIS enabled makes
@@ -3621,6 +3622,7 @@ RasterizerSceneGLFF::RasterizerSceneGLFF() {
 	glow_capture_tex = 0;
 	glow_capture_pot_w = 0;
 	glow_capture_pot_h = 0;
+	glow_capture_mem = 0;
 }
 
 RasterizerSceneGLFF::~RasterizerSceneGLFF() {

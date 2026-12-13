@@ -9,6 +9,7 @@
 GLuint RasterizerStorageGLFF::system_fbo = 0;
 RasterizerStorageGLFF::RenderInfo RasterizerStorageGLFF::render_info;
 RasterizerStorageGLFF::RenderInfo RasterizerStorageGLFF::render_info_final;
+uint64_t RasterizerStorageGLFF::texture_mem_used = 0;
 
 /* TEXTURE */
 
@@ -113,6 +114,7 @@ void RasterizerStorageGLFF::texture_allocate(RID p_texture, int p_width, int p_h
 	// §2) -- CPU-side mip generation is deferred to whichever phase needs
 	// filtered minification; base level alone is enough to compile/display.
 	glTexImage2D(GL_TEXTURE_2D, 0, gl_internal_format, texture->gl_alloc_width, texture->gl_alloc_height, 0, gl_format, gl_type, nullptr);
+	track_texture_mem(texture->gl_mem_size, estimate_gl_mem(texture->gl_alloc_width, texture->gl_alloc_height, gl_internal_format, false));
 
 	GLenum wrap = (p_flags & VS::TEXTURE_FLAG_REPEAT) ? GL_REPEAT : GL_CLAMP_TO_EDGE;
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
@@ -149,6 +151,7 @@ void RasterizerStorageGLFF::texture_set_data(RID p_texture, const Ref<Image> &p_
 		texture->gl_alloc_width = MAX(needed_pot_w, texture->gl_alloc_width);
 		texture->gl_alloc_height = MAX(needed_pot_h, texture->gl_alloc_height);
 		glTexImage2D(GL_TEXTURE_2D, p_level, gl_internal_format, texture->gl_alloc_width, texture->gl_alloc_height, 0, gl_format, gl_type, nullptr);
+		track_texture_mem(texture->gl_mem_size, estimate_gl_mem(texture->gl_alloc_width, texture->gl_alloc_height, gl_internal_format, false));
 	}
 
 	PoolVector<uint8_t> data = img->get_data();
@@ -800,6 +803,7 @@ VS::InstanceType RasterizerStorageGLFF::get_base_type(RID p_rid) const {
 bool RasterizerStorageGLFF::free(RID p_rid) {
 	if (texture_owner.owns(p_rid)) {
 		Texture *t = texture_owner.getornull(p_rid);
+		track_texture_mem(t->gl_mem_size, 0);
 		glDeleteTextures(1, &t->tex_id);
 		texture_owner.free(p_rid);
 		memdelete(t);

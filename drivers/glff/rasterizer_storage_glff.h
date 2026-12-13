@@ -69,6 +69,9 @@ public:
 		// flip here, which canceled Godot's own compensation back out and
 		// rendered SubViewport-as-texture content upside down).
 		bool is_render_target;
+		// Bytes of GL storage this texture currently holds (padded POT
+		// size x bytes per texel), for the VRAM monitors.
+		uint64_t gl_mem_size;
 		// Root viewport: rendered straight to the window, never captured
 		// into this texture, so texture_get_data() reads the window.
 		bool rt_direct_to_screen;
@@ -120,6 +123,7 @@ public:
 			data_size = 0;
 			active = false;
 			is_render_target = false;
+			gl_mem_size = 0;
 			rt_direct_to_screen = false;
 			gl_alloc_width = gl_alloc_height = 0;
 			proxy = nullptr;
@@ -1920,6 +1924,38 @@ public:
 	static RenderInfo render_info;
 	static RenderInfo render_info_final;
 
+	// Texture VRAM in use (all textures, render-target copies and the glow
+	// capture). Not per-frame, so not part of RenderInfo. Vertex data is
+	// drawn from client-side arrays (no VBOs), so it uses no VRAM.
+	static uint64_t texture_mem_used;
+	// Estimated GL storage size for one allocation; mipmapped adds the
+	// chain (~1/3). Drivers may pad RGB to 4 bytes; this counts 3.
+	static uint64_t estimate_gl_mem(int p_width, int p_height, GLenum p_internal_format, bool p_mipmaps) {
+		int bpp;
+		switch (p_internal_format) {
+			case GL_ALPHA:
+			case GL_LUMINANCE:
+				bpp = 1;
+				break;
+			case GL_LUMINANCE_ALPHA:
+				bpp = 2;
+				break;
+			case GL_RGB:
+				bpp = 3;
+				break;
+			default:
+				bpp = 4;
+				break;
+		}
+		uint64_t size = (uint64_t)p_width * (uint64_t)p_height * bpp;
+		return p_mipmaps ? size * 4 / 3 : size;
+	}
+	static void track_texture_mem(uint64_t &r_current, uint64_t p_new) {
+		texture_mem_used -= MIN(r_current, texture_mem_used);
+		texture_mem_used += p_new;
+		r_current = p_new;
+	}
+
 	virtual uint64_t get_render_info(VS::RenderInfo p_info) {
 		switch (p_info) {
 			case VS::INFO_OBJECTS_IN_FRAME:
@@ -1938,6 +1974,11 @@ public:
 				return render_info_final._2d_item_count;
 			case VS::INFO_2D_DRAW_CALLS_IN_FRAME:
 				return render_info_final._2d_draw_call_count;
+			case VS::INFO_VIDEO_MEM_USED:
+			case VS::INFO_TEXTURE_MEM_USED:
+				return texture_mem_used;
+			case VS::INFO_VERTEX_MEM_USED:
+				return 0;
 			default:
 				return 0;
 		}

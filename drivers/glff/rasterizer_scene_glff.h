@@ -279,6 +279,7 @@ public:
 	// the real viewport size changes (e.g. window resize).
 	int glow_capture_pot_w;
 	int glow_capture_pot_h;
+	uint64_t glow_capture_mem;
 
 	// Scratch per-vertex UVs for hard triplanar, rebuilt per draw (see
 	// _build_triplanar_uvs() in the .cpp).
