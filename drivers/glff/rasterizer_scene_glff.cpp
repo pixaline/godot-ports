@@ -761,6 +761,101 @@ static _FORCE_INLINE_ void _restore_front_face() {
 	glFrontFace(GL_CW);
 }
 
+// SpatialMaterial billboard modes, Billboard Keep Scale and Fixed Size
+// rewrite MODELVIEW_MATRIX in generated vertex code (Material3D::
+// _update_shader()). GLFF has no vertex stage, so the same math runs here
+// on the CPU and yields the world transform to draw with. p_particle_angle
+// is INSTANCE_CUSTOM.x (BILLBOARD_PARTICLES only).
+static bool _shader_overrides_transform(const RasterizerStorageGLFF::Shader *p_shader) {
+	return p_shader && (p_shader->billboard_mode != RasterizerStorageGLFF::Shader::BILLBOARD_DISABLED || p_shader->fixed_size);
+}
+
+static Transform _billboard_transform(const Transform &p_world, const RasterizerStorageGLFF::Shader *p_shader, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, float p_particle_angle = 0.0f) {
+	if (!_shader_overrides_transform(p_shader)) {
+		return p_world;
+	}
+
+	Transform xform = p_world;
+	Vector3 cam_x = p_cam_transform.basis.get_axis(0).normalized();
+	Vector3 cam_y = p_cam_transform.basis.get_axis(1).normalized();
+	Vector3 cam_z = p_cam_transform.basis.get_axis(2).normalized();
+	Vector3 world_scale(p_world.basis.get_axis(0).length(), p_world.basis.get_axis(1).length(), p_world.basis.get_axis(2).length());
+
+	switch (p_shader->billboard_mode) {
+		case RasterizerStorageGLFF::Shader::BILLBOARD_ENABLED: {
+			// mat4(CAMERA_MATRIX[0], CAMERA_MATRIX[1], CAMERA_MATRIX[2], WORLD_MATRIX[3])
+			xform.basis = p_cam_transform.basis;
+			if (p_shader->billboard_keep_scale) {
+				xform.basis.scale_local(world_scale);
+			}
+		} break;
+		case RasterizerStorageGLFF::Shader::BILLBOARD_FIXED_Y: {
+			// X = normalize(cross(up, CAMERA_MATRIX[2])), Y = up,
+			// Z = normalize(cross(CAMERA_MATRIX[0], up)). Basis' 3-vector
+			// constructor takes rows, so build it column by column.
+			Vector3 up(0, 1, 0);
+			Basis b;
+			b.set_axis(0, up.cross(cam_z).normalized());
+			b.set_axis(1, up);
+			b.set_axis(2, cam_x.cross(up).normalized());
+			xform.basis = b;
+			if (p_shader->billboard_keep_scale) {
+				xform.basis.scale_local(world_scale);
+			}
+		} break;
+		case RasterizerStorageGLFF::Shader::BILLBOARD_PARTICLES: {
+			// Camera axes, X/Y scaled by length(WORLD_MATRIX[0]) and Z by
+			// length(WORLD_MATRIX[2]), then the shader post-multiplies a
+			// local rotation by -angle around Z.
+			Basis b;
+			b.set_axis(0, cam_x * world_scale.x);
+			b.set_axis(1, cam_y * world_scale.x);
+			b.set_axis(2, cam_z * world_scale.z);
+			xform.basis = b.rotated(cam_z, -p_particle_angle);
+		} break;
+		default:
+			break;
+	}
+
+	if (p_shader->fixed_size) {
+		// Orthogonal: scale by the view height. Perspective: scale by the
+		// view-space depth, so the object keeps its on-screen size.
+		float sc;
+		if (p_cam_projection.matrix[3][3] != 0.0) {
+			sc = Math::abs(1.0f / (2.0f * p_cam_projection.matrix[1][1])) * 2.0f;
+		} else {
+			sc = -p_cam_transform.affine_inverse().xform(xform.origin).z;
+		}
+		xform.basis.scale_local(Vector3(sc, sc, sc));
+	}
+
+	return xform;
+}
+
+// Billboard state as a small key, so a surface only reloads the modelview
+// matrix when its transform rule differs from the previous surface's.
+static int _transform_override_key(const RasterizerStorageGLFF::Shader *p_shader) {
+	if (!_shader_overrides_transform(p_shader)) {
+		return 0;
+	}
+	return 1 + (int)p_shader->billboard_mode + (p_shader->billboard_keep_scale ? 8 : 0) + (p_shader->fixed_size ? 16 : 0);
+}
+
+// Material of a mesh instance's first surface, as the draw passes resolve
+// it (override, then per-instance, then the mesh's own).
+static RasterizerStorageGLFF::Shader *_instance_first_shader(RasterizerStorageGLFF *p_storage, RasterizerScene::InstanceBase *p_instance, RasterizerStorageGLFF::Mesh *p_mesh) {
+	RID mat_rid;
+	if (p_instance->material_override.is_valid()) {
+		mat_rid = p_instance->material_override;
+	} else if (p_instance->materials.size() > 0 && p_instance->materials[0].is_valid()) {
+		mat_rid = p_instance->materials[0];
+	} else if (p_mesh && p_mesh->surfaces.size() > 0) {
+		mat_rid = p_mesh->surfaces[0]->material;
+	}
+	RasterizerStorageGLFF::Material *mat = p_storage->material_owner.getornull(mat_rid);
+	return (mat && mat->shader.is_valid()) ? p_storage->shader_owner.getornull(mat->shader) : nullptr;
+}
+
 static void _build_shadow_topology_if_needed(RasterizerStorageGLFF::Surface *p_surface) {
 	if (p_surface->shadow_topology_built) {
 		return;
@@ -1806,7 +1901,7 @@ static const int SHADOW_VOLUME_CACHE_MAX_ENTRIES = 256;
 // hitting real geometry. p_light_dir_world is GL's own light-position
 // convention already used elsewhere in this file: the direction FROM a
 // surface TOWARD the light, not the direction the light travels.
-static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage, GLenum p_gl_light, const Vector3 &p_light_dir_world, const Transform &p_cam_transform, RasterizerScene::InstanceBase **p_cull_result, int p_cull_count, bool p_subtractive, const Color &p_ambient_color, int p_max_distance_casters, int p_max_priority_casters) {
+static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage, GLenum p_gl_light, const Vector3 &p_light_dir_world, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, RasterizerScene::InstanceBase **p_cull_result, int p_cull_count, bool p_subtractive, const Color &p_ambient_color, int p_max_distance_casters, int p_max_priority_casters) {
 	if (shadow_volume_cache.size() > SHADOW_VOLUME_CACHE_MAX_ENTRIES) {
 		shadow_volume_cache.clear();
 	}
@@ -1873,6 +1968,12 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 			continue;
 		}
 		if (instance->cast_shadows == VS::SHADOW_CASTING_SETTING_OFF) {
+			continue;
+		}
+		// Billboarded / fixed-size meshes are drawn with a camera-dependent
+		// transform, so a volume built from instance->transform wouldn't
+		// match them. The billboard-disc source doesn't depend on it.
+		if (instance->shadow_geometry_source != VS::SHADOW_GEOMETRY_SOURCE_BILLBOARD_DISC && _shader_overrides_transform(_instance_first_shader(p_storage, instance, p_storage->mesh_owner.getornull(instance->base)))) {
 			continue;
 		}
 		if ((instance->layer_mask & PRIORITY_SHADOW_LAYER_BIT) && priority_count < MAX_PRIORITY_CASTERS) {
@@ -2320,6 +2421,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 		}
 
 		bool matrix_pushed = false;
+		int matrix_key = 0;
 		for (int s = 0; s < mesh->surfaces.size(); s++) {
 			RasterizerStorageGLFF::Surface *surface = mesh->surfaces[s];
 			if (surface->vertex_count == 0 || !surface->has_normals) {
@@ -2365,13 +2467,21 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 				glCullFace(GL_BACK);
 			}
 
+			// Same transform as the base pass, billboards included.
+			int xform_key = _transform_override_key(shader);
+			if (matrix_pushed && xform_key != matrix_key) {
+				glPopMatrix();
+				matrix_pushed = false;
+			}
 			if (!matrix_pushed) {
+				Transform draw_xform = _billboard_transform(instance->transform, shader, p_cam_transform, p_cam_projection);
 				glPushMatrix();
 				GLfloat gl_model[16];
-				_load_transform_gl(instance->transform, gl_model);
+				_load_transform_gl(draw_xform, gl_model);
 				glMultMatrixf(gl_model);
-				_set_front_face_for(instance->transform.basis);
+				_set_front_face_for(draw_xform.basis);
 				matrix_pushed = true;
+				matrix_key = xform_key;
 			}
 
 			Color albedo = mat ? mat->albedo : Color(1, 1, 1, 1);
@@ -2529,7 +2639,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 // receive the #26 shadow-volume pass or the #23 baked-lightmap pass
 // (both scoped to INSTANCE_MESH only, and neither is a common particle
 // use case).
-static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, const Transform &p_cam_transform, RasterizerScene::InstanceBase **p_cull_result, int p_cull_count, int p_max_lights) {
+static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, RasterizerScene::InstanceBase **p_cull_result, int p_cull_count, int p_max_lights) {
 	for (int i = 0; i < p_cull_count; i++) {
 		RasterizerScene::InstanceBase *instance = p_cull_result[i];
 		if (!instance->visible || instance->base_type != VS::INSTANCE_MULTIMESH) {
@@ -2633,9 +2743,6 @@ static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, const 
 		int visible = (mm->visible_instances >= 0) ? MIN(mm->visible_instances, mm->instance_count) : mm->instance_count;
 		int stride = mm->stride();
 		const float *data = mm->data.ptr();
-		Vector3 cam_x = p_cam_transform.basis.get_axis(0).normalized();
-		Vector3 cam_y = p_cam_transform.basis.get_axis(1).normalized();
-		Vector3 cam_z = p_cam_transform.basis.get_axis(2).normalized();
 
 		for (int p = 0; p < visible; p++) {
 			const float *d = data + p * stride;
@@ -2651,44 +2758,9 @@ static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, const 
 
 			Transform world_xform = instance->transform * Transform(inst_basis, inst_origin);
 
-			switch (billboard) {
-				case RasterizerStorageGLFF::Shader::BILLBOARD_ENABLED: {
-					// GLSL: MODELVIEW_MATRIX = INV_CAMERA_MATRIX * mat4(CAMERA_MATRIX[0],CAMERA_MATRIX[1],CAMERA_MATRIX[2],WORLD_MATRIX[3]);
-					// i.e. full billboard: copy the camera's own world basis outright, keep the real world origin.
-					world_xform.basis = p_cam_transform.basis;
-				} break;
-				case RasterizerStorageGLFF::Shader::BILLBOARD_FIXED_Y: {
-					// GLSL: right = normalize(cross(vec3(0,1,0), CAMERA_MATRIX[2].xyz)); fwd = normalize(cross(CAMERA_MATRIX[0].xyz, vec3(0,1,0))); Y fixed.
-					// NOTE: Basis's own 3-Vector3 constructor takes ROWS, not columns (confirmed
-					// via core/math/basis.h) -- built via set_axis() (confirmed COLUMN-setter)
-					// instead, to avoid silently building the transpose of the intended basis.
-					Vector3 up(0, 1, 0);
-					Vector3 right = up.cross(cam_z).normalized();
-					Vector3 fwd = cam_x.cross(up).normalized();
-					Basis fixed_y_basis;
-					fixed_y_basis.set_axis(0, right);
-					fixed_y_basis.set_axis(1, up);
-					fixed_y_basis.set_axis(2, fwd);
-					world_xform.basis = fixed_y_basis;
-				} break;
-				case RasterizerStorageGLFF::Shader::BILLBOARD_PARTICLES: {
-					// GLSL: mat_world's basis columns = camera's own X/Y/Z axes, X&Y scaled by
-					// length(WORLD_MATRIX[0]), Z scaled by length(WORLD_MATRIX[2]); then rotated
-					// around the resulting local Z by INSTANCE_CUSTOM.x (the per-particle angle).
-					// Same set_axis()-based construction as BILLBOARD_FIXED_Y above, same reason.
-					float scale_xy = world_xform.basis.get_axis(0).length();
-					float scale_z = world_xform.basis.get_axis(2).length();
-					Basis b;
-					b.set_axis(0, cam_x * scale_xy);
-					b.set_axis(1, cam_y * scale_xy);
-					b.set_axis(2, cam_z * scale_z);
-					// Shader post-multiplies mat4(cos,-sin / sin,cos), i.e. a
-					// local rotation by -angle around Z.
-					float angle = (mm->custom_data_floats == 4) ? d[stride - mm->custom_data_floats] : 0.0f;
-					world_xform.basis = b.rotated(cam_z, -angle);
-				} break;
-				default:
-					break;
+			if (billboard != RasterizerStorageGLFF::Shader::BILLBOARD_DISABLED || (shader && shader->fixed_size)) {
+				float angle = (mm->custom_data_floats == 4) ? d[stride - mm->custom_data_floats] : 0.0f;
+				world_xform = _billboard_transform(world_xform, shader, p_cam_transform, p_cam_projection, angle);
 			}
 
 			glPushMatrix();
@@ -3075,6 +3147,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 			}
 
 			bool matrix_pushed = false;
+			int matrix_key = 0;
 
 			// godot-ports#34: real LightmapCapture ambient. lightmap_capture_data
 			// is 12 real captured colors (one per fixed cone-trace direction,
@@ -3138,13 +3211,23 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 					continue;
 				}
 
+				// Billboard / fixed-size surfaces get a camera-dependent
+				// transform; reload only when the rule changes between
+				// surfaces of the same instance.
+				int xform_key = _transform_override_key(shader);
+				if (matrix_pushed && xform_key != matrix_key) {
+					glPopMatrix();
+					matrix_pushed = false;
+				}
 				if (!matrix_pushed) {
+					Transform draw_xform = _billboard_transform(instance->transform, shader, p_cam_transform, p_cam_projection);
 					glPushMatrix();
 					GLfloat gl_model[16];
-					_load_transform_gl(instance->transform, gl_model);
+					_load_transform_gl(draw_xform, gl_model);
 					glMultMatrixf(gl_model);
-					_set_front_face_for(instance->transform.basis);
+					_set_front_face_for(draw_xform.basis);
 					matrix_pushed = true;
+					matrix_key = xform_key;
 
 					GLfloat inst_amb[4] = { instance_ambient.r, instance_ambient.g, instance_ambient.b, 1.0f };
 					glLightModelfv(GL_LIGHT_MODEL_AMBIENT, inst_amb);
@@ -3611,7 +3694,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// full account. Placed alongside the main opaque/on-top passes (same
 	// ambient/ambient-restore state already active), before the shadow and
 	// glow passes so particles are visible in a glow capture too.
-	_render_multimesh_instances(storage, p_cam_transform, p_cull_result, p_cull_count, scene_lit ? MAX(max_lights, 1) : 0);
+	_render_multimesh_instances(storage, p_cam_transform, p_cam_projection, p_cull_result, p_cull_count, scene_lit ? MAX(max_lights, 1) : 0);
 
 	// godot-ports#26: real stencil-shadow-volume pass + additive relight
 	// for the one primary shadow-casting DirectionalLight, if any. Must
@@ -3624,7 +3707,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	glDepthMask(GL_TRUE);
 
 	if (primary_light_casts_shadow) {
-		_render_primary_shadow_and_relight(storage, primary_shadow_gl_light, primary_directional_light_dir_world, p_cam_transform, p_cull_result, p_cull_count, primary_light_relight_subtractive, ambient_color, primary_light_max_distance_casters, primary_light_max_priority_casters);
+		_render_primary_shadow_and_relight(storage, primary_shadow_gl_light, primary_directional_light_dir_world, p_cam_transform, p_cam_projection, p_cull_result, p_cull_count, primary_light_relight_subtractive, ambient_color, primary_light_max_distance_casters, primary_light_max_priority_casters);
 	}
 
 	// godot-ports#31: capture+blur+blend the fully-composited opaque/

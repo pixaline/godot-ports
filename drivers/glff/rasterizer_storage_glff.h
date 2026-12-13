@@ -304,8 +304,9 @@ public:
 		// via the same exact-literal-substring technique, each mode's own
 		// distinguishing fragment of that fork's deterministic generated
 		// code. GLFF's own real substitute (a CPU-computed equivalent
-		// MODELVIEW_MATRIX, applied per-instance at draw time) lives in
-		// RasterizerSceneGLFF::render_scene()'s MULTIMESH block.
+		// MODELVIEW_MATRIX, applied per-instance at draw time) is
+		// _billboard_transform() in rasterizer_scene_glff.cpp, used by the
+		// mesh, relight and MultiMesh paths.
 		enum BillboardMode {
 			BILLBOARD_DISABLED,
 			BILLBOARD_ENABLED,
@@ -313,6 +314,11 @@ public:
 			BILLBOARD_PARTICLES,
 		};
 		BillboardMode billboard_mode;
+		// SpatialMaterial "Billboard Keep Scale" and "Fixed Size", also
+		// baked into the generated vertex code. Applied on the CPU by
+		// RasterizerSceneGLFF's _billboard_transform().
+		bool billboard_keep_scale;
+		bool fixed_size;
 		String code;
 		// Uniform declarations, parsed with the engine's ShaderLanguage
 		// only so ShaderMaterial can list/get/set its params. Never used
@@ -333,6 +339,8 @@ public:
 			use_alpha_scissor = false;
 			emission_enabled = false;
 			billboard_mode = BILLBOARD_DISABLED;
+			billboard_keep_scale = false;
+			fixed_size = false;
 		}
 	};
 	mutable RID_Owner<Shader> shader_owner;
@@ -404,6 +412,8 @@ public:
 		} else {
 			s->billboard_mode = Shader::BILLBOARD_DISABLED;
 		}
+		s->billboard_keep_scale = p_code.find("MODELVIEW_MATRIX = MODELVIEW_MATRIX * mat4(vec4(length(WORLD_MATRIX[0].xyz), 0.0, 0.0, 0.0)") != -1;
+		s->fixed_size = p_code.find("float sc = -(MODELVIEW_MATRIX)[3].z;") != -1;
 	}
 	virtual String shader_get_code(RID p_shader) const {
 		Shader *s = shader_owner.getornull(p_shader);
