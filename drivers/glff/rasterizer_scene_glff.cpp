@@ -454,6 +454,50 @@ static void _build_triplanar_uvs(PoolVector<Vector2> &triplanar_uvs, const Raste
 	}
 }
 
+// GLES2 reflects the environment background into every shaded surface:
+// without a sky, specular_light = bg_color * bg_energy, scaled by its
+// environment-BRDF curve (scene.glsl, "environment BRDF approximation").
+// This returns that scale for a material, evaluated at ndotv = 0.5 since
+// GLFF has no per-pixel view angle. Added via GL_EMISSION, so it isn't
+// multiplied by albedo again (GLES2's F already includes albedo for metals).
+static Color _env_specular_weight(const RasterizerStorageGLFF::Material *p_mat, const Color &p_albedo) {
+	float roughness = 1.0f;
+	float specular = 0.5f;
+	float metallic = 0.0f;
+	if (p_mat) {
+		roughness = p_mat->roughness;
+		specular = p_mat->specular;
+		const Map<StringName, Variant>::Element *E = p_mat->params.find("metallic");
+		if (E) {
+			metallic = E->get();
+		}
+	}
+	const float ndotv = 0.5f;
+	const float fresnel = 0.03125f; // pow(1 - ndotv, 5)
+	float dielectric = 0.16f * specular * specular;
+	float f0[3] = {
+		Math::lerp(dielectric, p_albedo.r, metallic),
+		Math::lerp(dielectric, p_albedo.g, metallic),
+		Math::lerp(dielectric, p_albedo.b, metallic)
+	};
+
+	// c0 = (-1.0, -0.0275, -0.572, 0.022), c1 = (1.0, 0.0425, 1.04, -0.04)
+	float rx = roughness * -1.0f + 1.0f;
+	float ry = roughness * -0.0275f + 0.0425f;
+	float rz = roughness * -0.572f + 1.04f;
+	float rw = roughness * 0.022f - 0.04f;
+	float a004 = MIN(rx * rx, Math::pow(2.0f, -9.28f * ndotv)) * rx + ry;
+	float env_x = -1.04f * a004 + rz;
+	float env_y = 1.04f * a004 + rw;
+
+	float w[3];
+	for (int i = 0; i < 3; i++) {
+		float F = f0[i] + (MAX(1.0f - roughness, f0[i]) - f0[i]) * fresnel;
+		w[i] = MAX(env_x * F + env_y, 0.0f);
+	}
+	return Color(w[0], w[1], w[2], 1.0f);
+}
+
 // godot-ports#31: whole-framebuffer glow/bloom. Fixed-function GL 1.2 has no
 // shaders and no framebuffer objects, so this can't be a real HDR threshold
 // pass -- it's the classic "capture the frame, force-sample a blurry small
@@ -2755,6 +2799,17 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 		ambient_color = Color(env->ambient_color.r * env->ambient_energy, env->ambient_color.g * env->ambient_energy, env->ambient_color.b * env->ambient_energy, 1.0);
 	}
 
+	// GLES2 without a sky (no radiance map): ambient is exactly
+	// ambient_color, and the background colour is reflected as specular.
+	// Shade with GL lighting even when the scene has no lights so both
+	// apply, as GLES2 does. Sky modes keep the old behaviour (unlit when
+	// there are no lights) until sky ambient is approximated.
+	bool env_without_sky = env && env->bg_mode != VS::ENV_BG_SKY && env->bg_mode != VS::ENV_BG_COLOR_SKY;
+	Color env_specular_color(0, 0, 0, 1);
+	if (env_without_sky) {
+		env_specular_color = Color(env->bg_color.r * env->bg_energy, env->bg_color.g * env->bg_energy, env->bg_color.b * env->bg_energy, 1.0);
+	}
+
 	// Only explicitly re-clear the color buffer here when a real Environment
 	// requests a specific solid background (ENV_BG_COLOR/CANVAS/COLOR_SKY).
 	// Every other case (no Environment at all -- true for the editor's own
@@ -2856,7 +2911,8 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	int primary_light_max_priority_casters = 8;
 
 	int max_lights = MIN(p_light_cull_count, 8);
-	if (max_lights > 0) {
+	bool scene_lit = max_lights > 0 || env_without_sky;
+	if (scene_lit) {
 		glEnable(GL_LIGHTING);
 		glEnable(GL_NORMALIZE);
 		GLfloat amb[4] = { ambient_color.r, ambient_color.g, ambient_color.b, 1.0f };
@@ -3083,13 +3139,19 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				// GL_EMISSION is sticky material state that would otherwise
 				// leak into a following surface with no emission at all.
 				bool effective_emission_enabled = (mat && mat->ff_active) ? false : (shader && shader->emission_enabled);
+				Color total_emission(0, 0, 0, 1);
 				if (effective_emission_enabled && mat) {
-					GLfloat mat_emission[4] = { mat->emission.r * mat->emission_energy, mat->emission.g * mat->emission_energy, mat->emission.b * mat->emission_energy, 1.0f };
-					glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, mat_emission);
-				} else {
-					GLfloat zero_emission[4] = { 0, 0, 0, 1 };
-					glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, zero_emission);
+					total_emission = Color(mat->emission.r * mat->emission_energy, mat->emission.g * mat->emission_energy, mat->emission.b * mat->emission_energy, 1.0f);
 				}
+				// Background colour reflection (see _env_specular_weight()).
+				if (env_without_sky && !(mat && mat->ff_active) && !(shader && shader->specular_disabled)) {
+					Color w = _env_specular_weight(mat, albedo);
+					total_emission.r += env_specular_color.r * w.r;
+					total_emission.g += env_specular_color.g * w.g;
+					total_emission.b += env_specular_color.b * w.b;
+				}
+				GLfloat mat_emission[4] = { total_emission.r, total_emission.g, total_emission.b, 1.0f };
+				glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, mat_emission);
 
 				// godot-ports#24: SPECULAR_PHONG approximation. Fixed-function
 				// GL_LIGHTING's built-in specular term is itself a Blinn-Phong
@@ -3199,7 +3261,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				bool surface_unshaded = (mat && mat->ff_active) ? mat->ff_unshaded : (shader && shader->unshaded);
 				if (surface_unshaded) {
 					glDisable(GL_LIGHTING);
-				} else if (max_lights > 0) {
+				} else if (scene_lit) {
 					glEnable(GL_LIGHTING);
 				}
 
@@ -3419,7 +3481,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 
 						glDepthFunc(GL_LEQUAL);
 						glDepthMask(GL_TRUE);
-						if (!surface_unshaded && max_lights > 0) {
+						if (!surface_unshaded && scene_lit) {
 							glEnable(GL_LIGHTING);
 						}
 						glMatrixMode(GL_TEXTURE);
@@ -3501,7 +3563,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// full account. Placed alongside the main opaque/on-top passes (same
 	// ambient/ambient-restore state already active), before the shadow and
 	// glow passes so particles are visible in a glow capture too.
-	_render_multimesh_instances(storage, p_cam_transform, p_cull_result, p_cull_count, max_lights);
+	_render_multimesh_instances(storage, p_cam_transform, p_cull_result, p_cull_count, scene_lit ? MAX(max_lights, 1) : 0);
 
 	// godot-ports#26: real stencil-shadow-volume pass + additive relight
 	// for the one primary shadow-casting DirectionalLight, if any. Must
