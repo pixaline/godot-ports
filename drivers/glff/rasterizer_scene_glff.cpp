@@ -150,9 +150,8 @@ static GLenum _ff_texgen_mode_to_gl(int p_mode) {
 static void _get_tex_uv_scale_3d(const RasterizerStorageGLFF::Texture *p_tex, float &r_scale_u, float &r_scale_v) {
 	r_scale_u = 1.0f;
 	r_scale_v = 1.0f;
-	if (p_tex && p_tex->gl_alloc_width > 0 && p_tex->gl_alloc_height > 0) {
-		r_scale_u = (float)p_tex->width / (float)p_tex->gl_alloc_width;
-		r_scale_v = (float)p_tex->height / (float)p_tex->gl_alloc_height;
+	if (p_tex) {
+		p_tex->get_uv_scale(r_scale_u, r_scale_v);
 	}
 }
 

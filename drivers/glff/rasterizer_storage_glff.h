@@ -100,6 +100,28 @@ public:
 		// setup. Zero means "no padding" (any texture whose size already
 		// happens to be POT).
 		uint32_t gl_alloc_width, gl_alloc_height;
+		// Repeating or mipmapped non-POT textures (and textures above
+		// GL_MAX_TEXTURE_SIZE) are not padded: the image is resized to the
+		// GL storage size instead, as GLES2 does without NPOT support, so
+		// wrapping and mip levels cover the whole image. UVs then need no
+		// scale.
+		bool gl_resized_pot;
+		// Mip levels uploaded (1 = base only). The mipmap min filter is
+		// only used when the full chain is present.
+		int gl_mipmap_levels;
+
+		// Logical pixels spanned by UV 0..1 in the GL storage.
+		_ALWAYS_INLINE_ float uv_span_width() const {
+			return (gl_resized_pot || gl_alloc_width == 0) ? (float)MAX(width, 1) : (float)gl_alloc_width;
+		}
+		_ALWAYS_INLINE_ float uv_span_height() const {
+			return (gl_resized_pot || gl_alloc_height == 0) ? (float)MAX(height, 1) : (float)gl_alloc_height;
+		}
+		// Scale that maps logical UV 0..1 onto the populated storage.
+		_ALWAYS_INLINE_ void get_uv_scale(float &r_u, float &r_v) const {
+			r_u = width > 0 ? (float)width / uv_span_width() : 1.0f;
+			r_v = height > 0 ? (float)height / uv_span_height() : 1.0f;
+		}
 
 		// ViewportTexture (scene/main/viewport.cpp) never samples the
 		// render target's own Texture directly -- it hands out a separate,
@@ -126,6 +148,8 @@ public:
 			gl_mem_size = 0;
 			rt_direct_to_screen = false;
 			gl_alloc_width = gl_alloc_height = 0;
+			gl_resized_pot = false;
+			gl_mipmap_levels = 1;
 			proxy = nullptr;
 		}
 
@@ -147,6 +171,23 @@ public:
 	};
 
 	mutable RID_Owner<Texture> texture_owner;
+
+	// Texture sampling settings, read in initialize().
+	struct TextureConfig {
+		int max_texture_size;
+		bool use_fast_texture_filter; // rendering/quality/filters/use_nearest_mipmap_filter
+		bool has_anisotropic; // GL_EXT_texture_filter_anisotropic
+		float anisotropic_level;
+
+		TextureConfig() {
+			max_texture_size = 1024; // GL 1.2 minimum is 64; set from GL in initialize()
+			use_fast_texture_filter = false;
+			has_anisotropic = false;
+			anisotropic_level = 1.0f;
+		}
+	} texture_config;
+
+	void _texture_apply_params(Texture *p_texture);
 
 	virtual RID texture_create();
 	virtual void texture_allocate(RID p_texture, int p_width, int p_height, int p_depth_3d, Image::Format p_format, VS::TextureType p_type, uint32_t p_flags = VS::TEXTURE_FLAGS_DEFAULT);

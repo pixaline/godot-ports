@@ -203,10 +203,7 @@ void RasterizerGLFF::set_boot_image(const Ref<Image> &p_image, const Color &p_co
 
 	if (t) {
 		float u = 1.0f, v = 1.0f;
-		if (t->gl_alloc_width > 0 && t->gl_alloc_height > 0) {
-			u = (float)t->width / (float)t->gl_alloc_width;
-			v = (float)t->height / (float)t->gl_alloc_height;
-		}
+		t->get_uv_scale(u, v);
 
 		glMatrixMode(GL_PROJECTION);
 		glLoadIdentity();

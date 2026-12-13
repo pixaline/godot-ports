@@ -6,6 +6,13 @@
 #include "servers/visual_server.h"
 #include "servers/visual/shader_types.h"
 
+#include <string.h>
+
+// GL_EXT_texture_filter_anisotropic tokens; not in every platform's GL
+// headers (e.g. the OS X 10.5 SDK's gl.h).
+#define GLFF_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#define GLFF_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+
 GLuint RasterizerStorageGLFF::system_fbo = 0;
 RasterizerStorageGLFF::RenderInfo RasterizerStorageGLFF::render_info;
 RasterizerStorageGLFF::RenderInfo RasterizerStorageGLFF::render_info_final;
@@ -109,19 +116,42 @@ void RasterizerStorageGLFF::texture_allocate(RID p_texture, int p_width, int p_h
 	texture->gl_alloc_height = _next_pot(p_height);
 
 	// Allocate storage now with no data -- texture_set_data uploads the
-	// real pixels later. No mipmap auto-generation exists under strict GL
-	// 1.2 (no SGIS_generate_mipmap/glGenerateMipmap assumed, see proposal
-	// §2) -- CPU-side mip generation is deferred to whichever phase needs
-	// filtered minification; base level alone is enough to compile/display.
+	// real pixels later, and decides between padded and resized storage.
+	// Mip levels are generated on the CPU there (strict GL 1.2 has no
+	// SGIS_generate_mipmap/glGenerateMipmap).
 	glTexImage2D(GL_TEXTURE_2D, 0, gl_internal_format, texture->gl_alloc_width, texture->gl_alloc_height, 0, gl_format, gl_type, nullptr);
 	track_texture_mem(texture->gl_mem_size, estimate_gl_mem(texture->gl_alloc_width, texture->gl_alloc_height, gl_internal_format, false));
+	texture->gl_resized_pot = false;
+	texture->gl_mipmap_levels = 1;
 
-	GLenum wrap = (p_flags & VS::TEXTURE_FLAG_REPEAT) ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+	_texture_apply_params(texture);
+}
+
+// Wrap, filter and anisotropy for the currently bound texture. The mipmap
+// min filter is only used once the full mip chain has been uploaded, since
+// an incomplete texture samples as white.
+void RasterizerStorageGLFF::_texture_apply_params(Texture *p_texture) {
+	uint32_t flags = p_texture->flags;
+	GLenum wrap = (flags & VS::TEXTURE_FLAG_REPEAT) ? GL_REPEAT : GL_CLAMP_TO_EDGE;
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
-	GLenum filter = (p_flags & VS::TEXTURE_FLAG_FILTER) ? GL_LINEAR : GL_NEAREST;
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+
+	bool filter = flags & VS::TEXTURE_FLAG_FILTER;
+	GLenum min_filter = filter ? GL_LINEAR : GL_NEAREST;
+	if ((flags & VS::TEXTURE_FLAG_MIPMAPS) && p_texture->gl_mipmap_levels > 1) {
+		if (filter) {
+			min_filter = texture_config.use_fast_texture_filter ? GL_LINEAR_MIPMAP_NEAREST : GL_LINEAR_MIPMAP_LINEAR;
+		} else {
+			min_filter = texture_config.use_fast_texture_filter ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_LINEAR;
+		}
+	}
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter ? GL_LINEAR : GL_NEAREST);
+
+	if (texture_config.has_anisotropic) {
+		float level = ((flags & VS::TEXTURE_FLAG_ANISOTROPIC_FILTER) && p_texture->gl_mipmap_levels > 1) ? texture_config.anisotropic_level : 1.0f;
+		glTexParameterf(GL_TEXTURE_2D, GLFF_TEXTURE_MAX_ANISOTROPY_EXT, level);
+	}
 }
 
 void RasterizerStorageGLFF::texture_set_data(RID p_texture, const Ref<Image> &p_image, int p_level) {
@@ -137,35 +167,73 @@ void RasterizerStorageGLFF::texture_set_data(RID p_texture, const Ref<Image> &p_
 	glBindTexture(GL_TEXTURE_2D, texture->tex_id);
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
-	// godot-ports#40: fill the already-POT-allocated storage's top-left
-	// sub-rect via glTexSubImage2D (texture_allocate() already did the
-	// real glTexImage2D at gl_alloc_width/height) -- a fresh glTexImage2D
-	// at the image's own (possibly non-POT) size here would fail outright
-	// on this driver for most real icons/textures. If this image is
-	// somehow larger than what texture_allocate() sized for (a caller
-	// bug, not something this fix should paper over), re-allocate at a
-	// new POT size that actually fits before filling it.
-	uint32_t needed_pot_w = _next_pot(img->get_width());
-	uint32_t needed_pot_h = _next_pot(img->get_height());
-	if (needed_pot_w > texture->gl_alloc_width || needed_pot_h > texture->gl_alloc_height) {
-		texture->gl_alloc_width = MAX(needed_pot_w, texture->gl_alloc_width);
-		texture->gl_alloc_height = MAX(needed_pot_h, texture->gl_alloc_height);
-		glTexImage2D(GL_TEXTURE_2D, p_level, gl_internal_format, texture->gl_alloc_width, texture->gl_alloc_height, 0, gl_format, gl_type, nullptr);
+	// Cache the uploaded image (logical size) so texture_get_data() (called
+	// by e.g. default_theme.cpp's flip_icon()) has something real to hand
+	// back, and so a flags change or partial update can re-upload it.
+	texture->cached_image = img;
+
+	int img_w = img->get_width();
+	int img_h = img->get_height();
+	uint32_t pot_w = _next_pot(img_w);
+	uint32_t pot_h = _next_pot(img_h);
+	int max_size = texture_config.max_texture_size;
+	bool want_mipmaps = (texture->flags & VS::TEXTURE_FLAG_MIPMAPS) && p_level == 0;
+	bool npot = (int)pot_w != img_w || (int)pot_h != img_h;
+	bool too_big = (int)pot_w > max_size || (int)pot_h > max_size;
+	// Padding (below) only works for clamped, single-level textures:
+	// repeating would show the padding and mip levels would blend it in.
+	bool resize = too_big || (npot && (texture->flags & (VS::TEXTURE_FLAG_REPEAT | VS::TEXTURE_FLAG_MIPMAPS)));
+
+	if (!resize && npot) {
+		// godot-ports#40: fill the POT-allocated storage's top-left
+		// sub-rect; a glTexImage2D at a non-POT size fails outright on
+		// GL 1.2 drivers without GL_ARB_texture_non_power_of_two.
+		if (pot_w > texture->gl_alloc_width || pot_h > texture->gl_alloc_height || texture->gl_resized_pot || texture->gl_mipmap_levels > 1) {
+			texture->gl_alloc_width = pot_w;
+			texture->gl_alloc_height = pot_h;
+			glTexImage2D(GL_TEXTURE_2D, p_level, gl_internal_format, texture->gl_alloc_width, texture->gl_alloc_height, 0, gl_format, gl_type, nullptr);
+		}
+		PoolVector<uint8_t> data = img->get_data();
+		PoolVector<uint8_t>::Read r = data.read();
+		glTexSubImage2D(GL_TEXTURE_2D, p_level, 0, 0, img_w, img_h, gl_format, gl_type, r.ptr());
+		texture->gl_resized_pot = false;
+		texture->gl_mipmap_levels = 1;
+		texture->data_size = data.size();
 		track_texture_mem(texture->gl_mem_size, estimate_gl_mem(texture->gl_alloc_width, texture->gl_alloc_height, gl_internal_format, false));
+		_texture_apply_params(texture);
+		return;
 	}
 
-	PoolVector<uint8_t> data = img->get_data();
-	PoolVector<uint8_t>::Read r = data.read();
-	glTexSubImage2D(GL_TEXTURE_2D, p_level, 0, 0, img->get_width(), img->get_height(), gl_format, gl_type, r.ptr());
+	// Exact-size storage: the image is POT already, or gets resized to it.
+	Ref<Image> up = img;
+	bool has_mipmaps = img->has_mipmaps();
+	if (resize || (want_mipmaps && !has_mipmaps)) {
+		up = img->duplicate();
+		if (resize) {
+			up->clear_mipmaps();
+			up->resize(MIN((int)pot_w, max_size), MIN((int)pot_h, max_size), Image::INTERPOLATE_BILINEAR);
+		}
+		if (want_mipmaps && !up->has_mipmaps()) {
+			up->generate_mipmaps();
+		}
+	}
 
+	int levels = want_mipmaps ? up->get_mipmap_count() + 1 : 1;
+	PoolVector<uint8_t> data = up->get_data();
+	PoolVector<uint8_t>::Read r = data.read();
+	for (int i = 0; i < levels; i++) {
+		int ofs, size, w, h;
+		up->get_mipmap_offset_size_and_dimensions(i, ofs, size, w, h);
+		glTexImage2D(GL_TEXTURE_2D, p_level + i, gl_internal_format, w, h, 0, gl_format, gl_type, r.ptr() + ofs);
+	}
+
+	texture->gl_alloc_width = up->get_width();
+	texture->gl_alloc_height = up->get_height();
+	texture->gl_resized_pot = resize;
+	texture->gl_mipmap_levels = levels;
 	texture->data_size = data.size();
-	// Cache the uploaded image so texture_get_data() (called by e.g.
-	// default_theme.cpp's flip_icon()) has something real to hand back --
-	// this backend has no glReadPixels-based readback path (and wouldn't
-	// want one for a plain upload-only texture anyway), so the last
-	// image actually given to texture_set_data is exactly what a caller
-	// asking "what does this texture contain" should get.
-	texture->cached_image = img;
+	track_texture_mem(texture->gl_mem_size, estimate_gl_mem(texture->gl_alloc_width, texture->gl_alloc_height, gl_internal_format, levels > 1));
+	_texture_apply_params(texture);
 }
 
 void RasterizerStorageGLFF::texture_set_data_partial(RID p_texture, const Ref<Image> &p_image, int src_x, int src_y, int src_w, int src_h, int dst_x, int dst_y, int p_dst_mip, int p_level) {
@@ -176,6 +244,16 @@ void RasterizerStorageGLFF::texture_set_data_partial(RID p_texture, const Ref<Im
 	Ref<Image> img = p_image->duplicate();
 	GLenum gl_format, gl_internal_format, gl_type;
 	_get_gl_format(texture->format, img, gl_format, gl_internal_format, gl_type);
+
+	// Resized or mipmapped storage doesn't map 1:1 onto the image: update
+	// the cached copy and upload it again.
+	if ((texture->gl_resized_pot || texture->gl_mipmap_levels > 1) && texture->cached_image.is_valid() && texture->cached_image->get_format() == img->get_format()) {
+		Ref<Image> full = texture->cached_image->duplicate();
+		full->clear_mipmaps();
+		full->blit_rect(img, Rect2(src_x, src_y, src_w, src_h), Point2(dst_x, dst_y));
+		texture_set_data(p_texture, full, p_level);
+		return;
+	}
 
 	Ref<Image> region = img->get_rect(Rect2(src_x, src_y, src_w, src_h));
 	glBindTexture(GL_TEXTURE_2D, texture->tex_id);
@@ -246,15 +324,19 @@ Ref<Image> RasterizerStorageGLFF::texture_get_data(RID p_texture, int p_level) c
 void RasterizerStorageGLFF::texture_set_flags(RID p_texture, uint32_t p_flags) {
 	Texture *texture = texture_owner.getornull(p_texture);
 	ERR_FAIL_COND(!texture);
+	uint32_t old_flags = texture->flags;
 	texture->flags = p_flags;
 
+	// Repeat and mipmaps decide between padded and resized storage, and
+	// whether mip levels exist, so re-upload when they change.
+	const uint32_t layout_flags = VS::TEXTURE_FLAG_REPEAT | VS::TEXTURE_FLAG_MIPMAPS;
+	if (((old_flags ^ p_flags) & layout_flags) && !texture->is_render_target && texture->cached_image.is_valid()) {
+		texture_set_data(p_texture, texture->cached_image);
+		return;
+	}
+
 	glBindTexture(GL_TEXTURE_2D, texture->tex_id);
-	GLenum wrap = (p_flags & VS::TEXTURE_FLAG_REPEAT) ? GL_REPEAT : GL_CLAMP_TO_EDGE;
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
-	GLenum filter = (p_flags & VS::TEXTURE_FLAG_FILTER) ? GL_LINEAR : GL_NEAREST;
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+	_texture_apply_params(texture);
 }
 
 uint32_t RasterizerStorageGLFF::texture_get_flags(RID p_texture) const {
@@ -889,6 +971,23 @@ String RasterizerStorageGLFF::get_video_adapter_vendor() const {
 
 void RasterizerStorageGLFF::initialize() {
 	print_verbose("Using GLFF (OpenGL 1.2 fixed-function) video driver");
+
+	GLint max_size = 0;
+	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
+	if (max_size >= 64) {
+		texture_config.max_texture_size = max_size;
+	}
+	texture_config.use_fast_texture_filter = GLOBAL_GET("rendering/quality/filters/use_nearest_mipmap_filter");
+
+	const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+	texture_config.has_anisotropic = ext && strstr(ext, "GL_EXT_texture_filter_anisotropic") != nullptr;
+	if (texture_config.has_anisotropic) {
+		GLfloat max_aniso = 1.0f;
+		glGetFloatv(GLFF_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &max_aniso);
+		int level = GLOBAL_GET("rendering/quality/filters/anisotropic_filter_level");
+		texture_config.anisotropic_level = MIN((float)MAX(level, 1), max_aniso);
+	}
+	print_verbose(vformat("GLFF: max texture size %d, anisotropic filtering %s.", texture_config.max_texture_size, texture_config.has_anisotropic ? rtos(texture_config.anisotropic_level) + "x" : String("unavailable")));
 }
 
 void RasterizerStorageGLFF::finalize() {

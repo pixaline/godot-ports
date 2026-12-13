@@ -120,9 +120,8 @@ static void _load_transform2d_gl(const Transform2D &p_transform) {
 static void _get_tex_uv_scale(const RasterizerStorageGLFF::Texture *p_tex, float &r_scale_u, float &r_scale_v) {
 	r_scale_u = 1.0f;
 	r_scale_v = 1.0f;
-	if (p_tex && p_tex->gl_alloc_width > 0 && p_tex->gl_alloc_height > 0) {
-		r_scale_u = (float)p_tex->width / (float)p_tex->gl_alloc_width;
-		r_scale_v = (float)p_tex->height / (float)p_tex->gl_alloc_height;
+	if (p_tex) {
+		p_tex->get_uv_scale(r_scale_u, r_scale_v);
 	}
 }
 
@@ -481,8 +480,8 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 						if (src.size == Size2()) {
 							src = Rect2(0, 0, tex->width, tex->height);
 						}
-						alloc_w = tex->gl_alloc_width > 0 ? tex->gl_alloc_width : MAX(tex->width, 1);
-						alloc_h = tex->gl_alloc_height > 0 ? tex->gl_alloc_height : MAX(tex->height, 1);
+						alloc_w = tex->uv_span_width();
+						alloc_h = tex->uv_span_height();
 					}
 					float m_l = np->margin[MARGIN_LEFT];
 					float m_t = np->margin[MARGIN_TOP];
