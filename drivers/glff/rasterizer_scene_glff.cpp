@@ -4539,11 +4539,15 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// Rendering one face of a reflection probe: into the window's corner,
 	// scissored, copied into the probe's cube map at the end.
 	ReflectionProbeInstance *probe_render = nullptr;
+	GLuint probe_prev_fbo = 0;
 	if (p_reflection_probe.is_valid()) {
 		probe_render = reflection_probe_instance_owner.getornull(p_reflection_probe);
 		if (!probe_render || !probe_render->cube || p_reflection_probe_pass < 0 || p_reflection_probe_pass >= 6) {
 			return;
 		}
+		// The probe size is capped to the window, so render in the window.
+		probe_prev_fbo = RasterizerStorageGLFF::bound_framebuffer;
+		RasterizerStorageGLFF::bind_framebuffer(0);
 		glViewport(0, 0, probe_render->size, probe_render->size);
 		glEnable(GL_SCISSOR_TEST);
 		glScissor(0, 0, probe_render->size, probe_render->size);
@@ -4707,7 +4711,9 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 		has_primary_directional_light = true;
 		primary_directional_light_dir_world = primary_li->transform.basis.xform(Vector3(0, 0, 1)).normalized();
 		primary_shadow_gl_light = GL_LIGHT0; // begin() puts it in slot 0
-		primary_light_casts_shadow = light->shadow_enabled;
+		// A Viewport framebuffer object without stencil can't take
+		// stencil shadows.
+		primary_light_casts_shadow = light->shadow_enabled && (probe_render || storage->current_target_has_stencil());
 		primary_light_relight_subtractive = light->shadow_relight_mode == VS::SHADOW_RELIGHT_MODE_SUBTRACTIVE;
 		primary_light_max_distance_casters = light->shadow_max_distance_casters;
 		primary_light_max_priority_casters = light->shadow_max_priority_casters;
@@ -5671,6 +5677,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 		glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
 		probe_render->faces_done |= 1 << p_reflection_probe_pass;
 		glDisable(GL_SCISSOR_TEST);
+		RasterizerStorageGLFF::bind_framebuffer(probe_prev_fbo);
 	}
 
 	glDisableClientState(GL_VERTEX_ARRAY);

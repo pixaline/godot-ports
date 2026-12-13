@@ -131,12 +131,16 @@ void RasterizerGLFF::set_current_render_target(RID p_render_target) {
 	current_render_target = p_render_target;
 	storage->current_render_target = p_render_target;
 
+	// With a framebuffer object the target draws into its texture
+	// directly (no copy needed; see RenderTarget::fbo).
 	if (p_render_target.is_valid()) {
 		RasterizerStorageGLFF::RenderTarget *rt = storage->render_target_owner.getornull(p_render_target);
+		RasterizerStorageGLFF::bind_framebuffer(rt ? rt->fbo : 0);
 		if (rt) {
 			glViewport(0, 0, rt->width, rt->height);
 		}
 	} else {
+		RasterizerStorageGLFF::bind_framebuffer(0);
 		Size2 window_size = OS::get_singleton()->get_window_size();
 		glViewport(0, 0, window_size.width, window_size.height);
 	}
@@ -247,6 +251,7 @@ void RasterizerGLFF::set_boot_image(const Ref<Image> &p_image, const Color &p_co
 }
 
 void RasterizerGLFF::end_frame(bool p_swap_buffers) {
+	RasterizerStorageGLFF::bind_framebuffer(0);
 	// GLFF draws straight into the window backbuffer and GL 1.2 has no
 	// glBlendFuncSeparate, so every alpha-blended draw also lowers the
 	// destination alpha. On an alpha-capable visual (per-pixel transparency

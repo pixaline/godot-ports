@@ -104,6 +104,9 @@ RasterizerStorageGLFF *RasterizerStorageGLFF::singleton = nullptr;
 bool RasterizerStorageGLFF::npot_supported = false;
 bool RasterizerStorageGLFF::blend_func_separate_supported = false;
 bool RasterizerStorageGLFF::fog_coord_supported = false;
+bool RasterizerStorageGLFF::fbo_supported = false;
+bool RasterizerStorageGLFF::fbo_packed_depth_stencil = false;
+GLuint RasterizerStorageGLFF::bound_framebuffer = 0;
 GLuint RasterizerStorageGLFF::bound_array_buffer = 0;
 GLuint RasterizerStorageGLFF::bound_element_buffer = 0;
 uint64_t RasterizerStorageGLFF::vertex_mem_used = 0;
@@ -1771,6 +1774,7 @@ bool RasterizerStorageGLFF::free(RID p_rid) {
 		return true;
 	} else if (render_target_owner.owns(p_rid)) {
 		RenderTarget *rt = render_target_owner.getornull(p_rid);
+		_render_target_free_fbo(rt);
 		if (rt->texture.is_valid()) {
 			free(rt->texture);
 		}
@@ -1855,6 +1859,16 @@ void RasterizerStorageGLFF::initialize() {
 	print_verbose(vformat("GLFF: GL %d.%d, vertex buffers %s.", gl_major, gl_minor, vbo_enabled ? "on" : "off"));
 
 	const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+
+	// Viewports render into framebuffer objects where they exist.
+	fbo_supported = GLOBAL_DEF("rendering/quality/gl_fixed_function/use_framebuffer_objects", true) && _glff_has_ext(ext, "GL_EXT_framebuffer_object");
+#ifdef glGenFramebuffersEXT
+	fbo_supported = fbo_supported && glad_glGenFramebuffersEXT && glad_glBindFramebufferEXT && glad_glFramebufferTexture2DEXT && glad_glGenRenderbuffersEXT && glad_glRenderbufferStorageEXT && glad_glFramebufferRenderbufferEXT && glad_glCheckFramebufferStatusEXT;
+#endif
+	fbo_packed_depth_stencil = _glff_has_ext(ext, "GL_EXT_packed_depth_stencil");
+	bound_framebuffer = 0;
+	print_verbose(vformat("GLFF: Viewports %s.", fbo_supported ? (fbo_packed_depth_stencil ? "in framebuffer objects (depth + stencil)" : "in framebuffer objects (depth only)") : "copied from the window"));
+
 	texture_config.has_anisotropic = ext && strstr(ext, "GL_EXT_texture_filter_anisotropic") != nullptr;
 	if (texture_config.has_anisotropic) {
 		GLfloat max_aniso = 1.0f;
@@ -1867,6 +1881,80 @@ void RasterizerStorageGLFF::initialize() {
 	texture_config.has_s3tc = ext && strstr(ext, "GL_EXT_texture_compression_s3tc") != nullptr && (gl_major > 1 || (gl_major == 1 && gl_minor >= 3));
 	print_verbose(vformat("GLFF: S3TC %s.", texture_config.has_s3tc ? "uploaded compressed" : "decompressed on the CPU"));
 	print_verbose(vformat("GLFF: max texture size %d, anisotropic filtering %s.", texture_config.max_texture_size, texture_config.has_anisotropic ? rtos(texture_config.anisotropic_level) + "x" : String("unavailable")));
+}
+
+/* FRAMEBUFFER OBJECTS */
+
+#define GLFF_DEPTH24_STENCIL8 0x88F0
+#define GLFF_DEPTH_COMPONENT24 0x81A6
+
+void RasterizerStorageGLFF::bind_framebuffer(GLuint p_fbo) {
+	if (fbo_supported && bound_framebuffer != p_fbo) {
+		glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, p_fbo);
+		bound_framebuffer = p_fbo;
+	}
+}
+
+void RasterizerStorageGLFF::_render_target_free_fbo(RenderTarget *p_rt) {
+	if (p_rt->fbo) {
+		if (bound_framebuffer == p_rt->fbo) {
+			bind_framebuffer(0);
+		}
+		glDeleteFramebuffersEXT(1, &p_rt->fbo);
+		p_rt->fbo = 0;
+	}
+	if (p_rt->depth_rb) {
+		glDeleteRenderbuffersEXT(1, &p_rt->depth_rb);
+		p_rt->depth_rb = 0;
+	}
+	p_rt->fbo_stencil = false;
+}
+
+// (Re)creates the target's FBO for its current size: colour = the target
+// texture (its whole padded allocation), depth (+ stencil when packed
+// depth-stencil exists) = one renderbuffer of the same size. Falls back
+// to the window-corner copy when the driver rejects it.
+void RasterizerStorageGLFF::_render_target_update_fbo(RenderTarget *p_rt) {
+	_render_target_free_fbo(p_rt);
+	if (!fbo_supported || p_rt->direct_to_screen || p_rt->width <= 0 || p_rt->height <= 0) {
+		return;
+	}
+	Texture *tex = texture_owner.getornull(p_rt->texture);
+	if (!tex || !tex->tex_id || !tex->gl_storage_allocated) {
+		return;
+	}
+	int aw = tex->gl_alloc_width;
+	int ah = tex->gl_alloc_height;
+	GLuint prev = bound_framebuffer;
+
+	glGenFramebuffersEXT(1, &p_rt->fbo);
+	bind_framebuffer(p_rt->fbo);
+	glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, tex->tex_id, 0);
+	glGenRenderbuffersEXT(1, &p_rt->depth_rb);
+	glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, p_rt->depth_rb);
+
+	GLenum status = 0;
+	if (fbo_packed_depth_stencil) {
+		glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GLFF_DEPTH24_STENCIL8, aw, ah);
+		glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, p_rt->depth_rb);
+		glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_STENCIL_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, p_rt->depth_rb);
+		status = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
+		p_rt->fbo_stencil = status == GL_FRAMEBUFFER_COMPLETE_EXT;
+		if (!p_rt->fbo_stencil) {
+			glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_STENCIL_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, 0);
+		}
+	}
+	if (status != GL_FRAMEBUFFER_COMPLETE_EXT) {
+		glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GLFF_DEPTH_COMPONENT24, aw, ah);
+		glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, p_rt->depth_rb);
+		status = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
+	}
+	glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, 0);
+	bind_framebuffer(prev);
+	if (status != GL_FRAMEBUFFER_COMPLETE_EXT) {
+		print_verbose(vformat("GLFF: framebuffer object for a %dx%d Viewport incomplete (0x%x), using window copies.", p_rt->width, p_rt->height, (int)status));
+		_render_target_free_fbo(p_rt);
+	}
 }
 
 void RasterizerStorageGLFF::finalize() {

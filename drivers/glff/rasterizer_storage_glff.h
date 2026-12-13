@@ -2147,6 +2147,12 @@ public:
 		// Viewport::transparent_bg. 3D must not paint an opaque background
 		// (environment colour, sky) over the transparent clear.
 		bool transparent;
+		// Framebuffer object (EXT_framebuffer_object): renders straight
+		// into the texture instead of the window corner + copy. 0 when
+		// unsupported, direct to screen, or incomplete.
+		GLuint fbo = 0;
+		GLuint depth_rb = 0;
+		bool fbo_stencil = false;
 		RenderTarget() {
 			width = height = 0;
 			direct_to_screen = false;
@@ -2205,7 +2211,21 @@ public:
 				tex->gl_alloc_height = pot_h;
 			}
 		}
+		_render_target_update_fbo(rt);
 	}
+	// Framebuffer objects (see RenderTarget::fbo).
+	static bool fbo_supported;
+	static bool fbo_packed_depth_stencil;
+	static GLuint bound_framebuffer;
+	static void bind_framebuffer(GLuint p_fbo);
+	void _render_target_update_fbo(RenderTarget *p_rt);
+	void _render_target_free_fbo(RenderTarget *p_rt);
+	// Stencil shadows need a stencil buffer in the current target.
+	bool current_target_has_stencil() const {
+		RenderTarget *rt = render_target_owner.getornull(current_render_target);
+		return !rt || !rt->fbo || rt->fbo_stencil;
+	}
+
 	// Called by RasterizerGLFF::set_current_render_target() right before
 	// this target's shared backbuffer region gets overwritten by whatever
 	// renders next -- see the RenderTarget comment above for why this is
@@ -2213,7 +2233,7 @@ public:
 	// no-FBO floor.
 	void render_target_copy_to_texture(RID p_render_target) {
 		RenderTarget *rt = render_target_owner.getornull(p_render_target);
-		if (!rt || rt->width <= 0 || rt->height <= 0 || rt->direct_to_screen) {
+		if (!rt || rt->width <= 0 || rt->height <= 0 || rt->direct_to_screen || rt->fbo) {
 			return;
 		}
 		Texture *tex = texture_owner.getornull(rt->texture);
@@ -2250,6 +2270,7 @@ public:
 			if (tex) {
 				tex->rt_direct_to_screen = p_value;
 			}
+			_render_target_update_fbo(rt);
 		} else if (p_flag == RENDER_TARGET_TRANSPARENT) {
 			rt->transparent = p_value;
 		}
