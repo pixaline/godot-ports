@@ -2,6 +2,7 @@
 
 #include "rasterizer_storage_glff.h"
 #include "core/map.h"
+#include "core/pair.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -452,6 +453,23 @@ static void _build_triplanar_uvs(PoolVector<Vector2> &triplanar_uvs, const Raste
 			w[i] = Vector2(pos.x, pos.y);
 		}
 	}
+}
+
+// Surfaces Godot puts in its transparent list: any non-mix blend mode, or
+// translucent albedo / vertex alpha. These are drawn after all opaque
+// geometry, back to front, without depth writes (GLES2's default
+// depth_draw_opaque), and are not relit by the stencil-shadow pass.
+static bool _surface_is_translucent(const RasterizerStorageGLFF::Material *p_mat, const RasterizerStorageGLFF::Shader *p_shader, const RasterizerStorageGLFF::Surface *p_surface) {
+	if (p_mat && p_mat->ff_active) {
+		return p_mat->ff_blend_mode != RasterizerStorageGLFF::GLFF_BLEND_MIX || p_mat->albedo.a < 0.999f;
+	}
+	if (p_shader && p_shader->blend_mode != RasterizerStorageGLFF::GLFF_BLEND_MIX) {
+		return true;
+	}
+	if (p_mat && p_mat->albedo.a < 0.999f) {
+		return true;
+	}
+	return p_shader && p_shader->alpha_from_vertex_color && p_surface->has_colors;
 }
 
 // GLES2 reflects the environment background into every shaded surface:
@@ -2313,7 +2331,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 			RasterizerStorageGLFF::Shader *shader = (mat && mat->shader.is_valid()) ? p_storage->shader_owner.getornull(mat->shader) : nullptr;
 			bool surface_on_top = shader && shader->depth_test_disabled;
 			bool surface_unshaded = (mat && mat->ff_active) ? mat->ff_unshaded : (shader && shader->unshaded);
-			if (surface_on_top || surface_unshaded) {
+			if (surface_on_top || surface_unshaded || _surface_is_translucent(mat, shader, surface)) {
 				continue; // matches the base pass's own pass==0/!surface_unshaded gating
 			}
 
@@ -3017,9 +3035,36 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	const RasterizerStorageGLFF::Material *info_last_material = nullptr;
 	const RasterizerStorageGLFF::Surface *info_last_surface = nullptr;
 
-	for (int pass = 0; pass < 2; pass++) {
+	// Pass 0: opaque. Pass 1: translucent (see _surface_is_translucent()),
+	// instances sorted back to front. Pass 2: depth-test-disabled
+	// ("on top") surfaces. Drawing blended surfaces in octree order with
+	// depth writes on made the result depend on traversal order, which
+	// changes with the camera -- visible as flickering geometry.
+	Vector<int> back_to_front;
+	{
+		Vector<Pair<float, int>> by_depth;
+		Vector3 cam_pos = p_cam_transform.origin;
+		Vector3 cam_fwd = -p_cam_transform.basis.get_axis(2);
 		for (int i = 0; i < p_cull_count; i++) {
-			InstanceBase *instance = p_cull_result[i];
+			const InstanceBase *inst = p_cull_result[i];
+			Vector3 center = inst->transform.origin;
+			if (inst->base_type == VS::INSTANCE_MESH) {
+				AABB aabb = storage->mesh_get_aabb(inst->base, RID());
+				center = inst->transform.xform(aabb.position + aabb.size * 0.5f);
+			}
+			// Negated so ascending sort = farthest first.
+			by_depth.push_back(Pair<float, int>(-cam_fwd.dot(center - cam_pos), i));
+		}
+		by_depth.sort_custom<PairSort<float, int>>();
+		back_to_front.resize(p_cull_count);
+		for (int i = 0; i < p_cull_count; i++) {
+			back_to_front.write[i] = by_depth[i].second;
+		}
+	}
+
+	for (int pass = 0; pass < 3; pass++) {
+		for (int i = 0; i < p_cull_count; i++) {
+			InstanceBase *instance = p_cull_result[pass == 1 ? back_to_front[i] : i];
 			if (!instance->visible || instance->base_type != VS::INSTANCE_MESH) {
 				continue;
 			}
@@ -3077,7 +3122,9 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				RasterizerStorageGLFF::Shader *shader = (mat && mat->shader.is_valid()) ? storage->shader_owner.getornull(mat->shader) : nullptr;
 
 				bool surface_on_top = shader && shader->depth_test_disabled;
-				if (surface_on_top == (pass == 1)) {
+				bool surface_translucent = _surface_is_translucent(mat, shader, surface);
+				int surface_pass = surface_on_top ? 2 : (surface_translucent ? 1 : 0);
+				if (surface_pass == pass) {
 					if (mat != info_last_material) {
 						RasterizerStorageGLFF::render_info.material_switch_count++;
 						info_last_material = mat;
@@ -3087,7 +3134,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						info_last_surface = surface;
 					}
 				}
-				if (surface_on_top != (pass == 1)) {
+				if (surface_pass != pass) {
 					continue;
 				}
 
@@ -3215,6 +3262,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				} else {
 					glDisable(GL_BLEND);
 				}
+				glDepthMask(surface_translucent ? GL_FALSE : GL_TRUE);
 
 				// Per-material cull mode override (default is the GL_BACK set
 				// once per-frame above). Unshaded surfaces (editor gizmos,
@@ -3572,6 +3620,9 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// the glow capture below (glow should see the fully shadow-relit
 	// scene, matching how it already sees the lightmap pass's own
 	// contribution from inside the loop above).
+	// Translucent surfaces leave depth writes off.
+	glDepthMask(GL_TRUE);
+
 	if (primary_light_casts_shadow) {
 		_render_primary_shadow_and_relight(storage, primary_shadow_gl_light, primary_directional_light_dir_world, p_cam_transform, p_cull_result, p_cull_count, primary_light_relight_subtractive, ambient_color, primary_light_max_distance_casters, primary_light_max_priority_casters);
 	}
