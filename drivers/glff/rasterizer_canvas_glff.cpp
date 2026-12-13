@@ -1,5 +1,6 @@
 #include "rasterizer_canvas_glff.h"
 
+#include "core/local_vector.h"
 #include "core/os/os.h"
 #include "rasterizer_scene_glff.h"
 #include "rasterizer_storage_glff.h"
@@ -244,7 +245,31 @@ void RasterizerCanvasGLFF::canvas_render_items_implementation(Item *p_item_list,
 				}
 			}
 
-			_legacy_canvas_item_render_commands(ci, current_clip, reclip, nullptr);
+			// CanvasItemMaterial / canvas shader blend mode (render_mode
+			// blend_*), from the item's material or its material owner's.
+			Item *material_owner = ci->material_owner ? ci->material_owner : ci;
+			RasterizerStorageGLFF::Material *material = storage->material_owner.getornull(material_owner->material);
+			RasterizerStorageGLFF::Shader *shader = (material && material->shader.is_valid()) ? storage->shader_owner.getornull(material->shader) : nullptr;
+			bool custom_blend = shader && (shader->blend_mode != RasterizerStorageGLFF::GLFF_BLEND_MIX || shader->blend_premul_alpha);
+			if (custom_blend) {
+				if (shader->blend_premul_alpha) {
+					glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+				} else if (shader->blend_mode == RasterizerStorageGLFF::GLFF_BLEND_ADD) {
+					glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+				} else if (shader->blend_mode == RasterizerStorageGLFF::GLFF_BLEND_SUB) {
+					glBlendEquation(GL_FUNC_REVERSE_SUBTRACT);
+					glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+				} else if (shader->blend_mode == RasterizerStorageGLFF::GLFF_BLEND_MUL) {
+					glBlendFunc(GL_DST_COLOR, GL_ZERO);
+				}
+			}
+
+			_legacy_canvas_item_render_commands(ci, current_clip, reclip, material);
+
+			if (custom_blend) {
+				glBlendEquation(GL_FUNC_ADD);
+				glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+			}
 		}
 
 		p_item_list = p_item_list->next;
@@ -322,6 +347,274 @@ static bool _skin_polygon_vertices(RasterizerStorageGLFF *p_storage, const Raste
 		r_verts.write[p * 2 + 1] = world_deformed.y;
 	}
 	return true;
+}
+
+// 2D meshes and MultiMeshes (MeshInstance2D, MultiMeshInstance2D,
+// CPUParticles2D). Mesh surface materials are ignored, as in GLES2's canvas
+// renderer: the item's texture, modulate and material apply. Padded
+// textures are rescaled through the texture matrix, reset after the draw.
+static LocalVector<GLfloat> _c_vertices;
+static LocalVector<GLfloat> _c_colors;
+static LocalVector<GLfloat> _c_uvs;
+static LocalVector<GLuint> _c_indices;
+static LocalVector<GLfloat> _c_mesh_colors; // _canvas_draw_mesh() only
+static const int CANVAS_MM_BATCH_MAX_MESH_VERTICES = 64;
+static const int CANVAS_MM_BATCH_MAX_VERTICES = 16384;
+
+static void _canvas_bind_mesh_texture(RasterizerStorageGLFF::Texture *p_tex) {
+	glMatrixMode(GL_TEXTURE);
+	glLoadIdentity();
+	if (p_tex) {
+		glEnable(GL_TEXTURE_2D);
+		glBindTexture(GL_TEXTURE_2D, p_tex->tex_id);
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		float su, sv;
+		p_tex->get_uv_scale(su, sv);
+		if (su != 1.0f || sv != 1.0f) {
+			glScalef(su, sv, 1.0f);
+		}
+	} else {
+		glDisable(GL_TEXTURE_2D);
+	}
+	glMatrixMode(GL_MODELVIEW);
+}
+
+static void _canvas_reset_texture_matrix() {
+	glMatrixMode(GL_TEXTURE);
+	glLoadIdentity();
+	glMatrixMode(GL_MODELVIEW);
+}
+
+// Every surface of p_mesh with the current modelview, coloured by
+// p_modulate (times vertex colours).
+static void _canvas_draw_mesh(RasterizerStorageGLFF::Mesh *p_mesh, RasterizerStorageGLFF::Texture *p_tex, const Color &p_modulate) {
+	for (int s = 0; s < p_mesh->surfaces.size(); s++) {
+		RasterizerStorageGLFF::Surface *surface = p_mesh->surfaces[s];
+		if (surface->vertex_count == 0) {
+			continue;
+		}
+		PoolVector<Vector3>::Read vr = surface->vertices.read();
+		glEnableClientState(GL_VERTEX_ARRAY);
+		glVertexPointer(3, GL_FLOAT, 0, vr.ptr());
+
+		PoolVector<Vector2>::Read ur;
+		if (p_tex && surface->has_uvs) {
+			ur = surface->uvs.read();
+			glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+			glTexCoordPointer(2, GL_FLOAT, 0, ur.ptr());
+		} else {
+			glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		}
+
+		if (surface->has_colors) {
+			PoolVector<Color>::Read cr = surface->colors.read();
+			_c_mesh_colors.resize(surface->vertex_count * 4);
+			for (int i = 0; i < surface->vertex_count; i++) {
+				Color c = cr[i] * p_modulate;
+				_c_mesh_colors[i * 4 + 0] = c.r;
+				_c_mesh_colors[i * 4 + 1] = c.g;
+				_c_mesh_colors[i * 4 + 2] = c.b;
+				_c_mesh_colors[i * 4 + 3] = c.a;
+			}
+			glEnableClientState(GL_COLOR_ARRAY);
+			glColorPointer(4, GL_FLOAT, 0, _c_mesh_colors.ptr());
+		} else {
+			glDisableClientState(GL_COLOR_ARRAY);
+			glColor4f(p_modulate.r, p_modulate.g, p_modulate.b, p_modulate.a);
+		}
+
+		GLenum primitive = surface->primitive == VS::PRIMITIVE_POINTS ? GL_POINTS : (surface->primitive == VS::PRIMITIVE_LINES ? GL_LINES : (surface->primitive == VS::PRIMITIVE_LINE_STRIP ? GL_LINE_STRIP : (surface->primitive == VS::PRIMITIVE_LINE_LOOP ? GL_LINE_LOOP : (surface->primitive == VS::PRIMITIVE_TRIANGLE_STRIP ? GL_TRIANGLE_STRIP : (surface->primitive == VS::PRIMITIVE_TRIANGLE_FAN ? GL_TRIANGLE_FAN : GL_TRIANGLES)))));
+		if (surface->index_count > 0) {
+			PoolVector<uint8_t>::Read ir = surface->index_array.read();
+			glff_canvas_draw_elements(primitive, surface->index_count, surface->vertex_count >= (1 << 16) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, ir.ptr());
+		} else {
+			glff_canvas_draw_arrays(primitive, 0, surface->vertex_count);
+		}
+	}
+	glDisableClientState(GL_COLOR_ARRAY);
+}
+
+static void _canvas_flush_mm_batch() {
+	if (_c_indices.size() == 0) {
+		return;
+	}
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glVertexPointer(2, GL_FLOAT, 0, _c_vertices.ptr());
+	glEnableClientState(GL_COLOR_ARRAY);
+	glColorPointer(4, GL_FLOAT, 0, _c_colors.ptr());
+	if (_c_uvs.size() > 0) {
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glTexCoordPointer(2, GL_FLOAT, 0, _c_uvs.ptr());
+	} else {
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	}
+	glff_canvas_draw_elements(GL_TRIANGLES, _c_indices.size(), GL_UNSIGNED_INT, _c_indices.ptr());
+	glDisableClientState(GL_COLOR_ARRAY);
+	_c_vertices.clear();
+	_c_colors.clear();
+	_c_uvs.clear();
+	_c_indices.clear();
+}
+
+// 2D MultiMesh: instance transform, instance colour (always multiplied in,
+// as in the canvas shader) and, with CanvasItemMaterial particle animation,
+// the flipbook frame from INSTANCE_CUSTOM.z. Small triangle meshes are
+// transformed on the CPU and drawn in batches; others per instance.
+static void _canvas_draw_multimesh(RasterizerStorageGLFF *p_storage, RasterizerStorageGLFF::MultiMesh *p_mm, const Transform2D &p_item_xform, RasterizerStorageGLFF::Texture *p_tex, const Color &p_modulate, RasterizerStorageGLFF::Material *p_material) {
+	RasterizerStorageGLFF::Mesh *mesh = p_storage->mesh_owner.getornull(p_mm->mesh);
+	if (!mesh || p_mm->transform_format != VS::MULTIMESH_TRANSFORM_2D) {
+		return;
+	}
+	int visible = (p_mm->visible_instances >= 0) ? MIN(p_mm->visible_instances, p_mm->instance_count) : p_mm->instance_count;
+	int stride = p_mm->stride();
+	const float *data = p_mm->data.ptr();
+
+	int anim_h = 1, anim_v = 1;
+	bool anim_loop = false;
+	RasterizerStorageGLFF::Shader *shader = (p_material && p_material->shader.is_valid()) ? p_storage->shader_owner.getornull(p_material->shader) : nullptr;
+	if (shader && shader->code.find("uniform int particles_anim_h_frames;") != -1) {
+		const Map<StringName, Variant>::Element *E = p_material->params.find("particles_anim_h_frames");
+		if (E) {
+			anim_h = MAX(1, (int)E->get());
+		}
+		E = p_material->params.find("particles_anim_v_frames");
+		if (E) {
+			anim_v = MAX(1, (int)E->get());
+		}
+		E = p_material->params.find("particles_anim_loop");
+		if (E) {
+			anim_loop = E->get();
+		}
+	}
+	bool use_anim = p_tex && (anim_h > 1 || anim_v > 1) && p_mm->custom_data_floats > 0;
+
+	_canvas_bind_mesh_texture(p_tex);
+
+	for (int s = 0; s < mesh->surfaces.size(); s++) {
+		RasterizerStorageGLFF::Surface *surface = mesh->surfaces[s];
+		if (surface->vertex_count == 0) {
+			continue;
+		}
+		PoolVector<Vector3>::Read vr = surface->vertices.read();
+		PoolVector<Vector2>::Read ur;
+		bool textured = p_tex && surface->has_uvs;
+		if (textured) {
+			ur = surface->uvs.read();
+		}
+		PoolVector<Color>::Read cr;
+		if (surface->has_colors) {
+			cr = surface->colors.read();
+		}
+		PoolVector<uint8_t>::Read ir;
+		if (surface->index_count > 0) {
+			ir = surface->index_array.read();
+		}
+		bool index32 = surface->vertex_count >= (1 << 16);
+		int vcount = surface->vertex_count;
+		int icount = surface->index_count > 0 ? surface->index_count : vcount;
+		bool batch = surface->primitive == VS::PRIMITIVE_TRIANGLES && vcount <= CANVAS_MM_BATCH_MAX_MESH_VERTICES;
+
+		if (batch) {
+			glMatrixMode(GL_MODELVIEW);
+			glLoadIdentity(); // vertices go out in canvas space
+		} else {
+			glEnableClientState(GL_VERTEX_ARRAY);
+			glVertexPointer(3, GL_FLOAT, 0, vr.ptr());
+			if (textured) {
+				glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+				glTexCoordPointer(2, GL_FLOAT, 0, ur.ptr());
+			} else {
+				glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+			}
+			glDisableClientState(GL_COLOR_ARRAY);
+		}
+
+		for (int p = 0; p < visible; p++) {
+			const float *d = data + p * stride;
+			if (d[0] == 0 && d[1] == 0 && d[4] == 0 && d[5] == 0) {
+				continue; // zeroed slot: inactive particle
+			}
+			Transform2D xform = p_item_xform * RasterizerStorageGLFF::multimesh_decode_transform_2d(d);
+
+			Color inst_color = p_modulate;
+			if (p_mm->color_floats > 0) {
+				const float *cd = d + p_mm->xform_floats;
+				if (p_mm->color_format == VS::MULTIMESH_COLOR_8BIT) {
+					const uint8_t *c8 = (const uint8_t *)cd;
+					inst_color = inst_color * Color(c8[0] / 255.0f, c8[1] / 255.0f, c8[2] / 255.0f, c8[3] / 255.0f);
+				} else {
+					inst_color = inst_color * Color(cd[0], cd[1], cd[2], cd[3]);
+				}
+			}
+
+			Vector2 cell_scale(1, 1), cell_ofs;
+			if (use_anim) {
+				const float *cd = d + p_mm->xform_floats + p_mm->color_floats;
+				float frame_t = (p_mm->custom_data_format == VS::MULTIMESH_CUSTOM_DATA_8BIT) ? ((const uint8_t *)cd)[2] / 255.0f : cd[2];
+				float total = (float)(anim_h * anim_v);
+				float frame = Math::floor(frame_t * total);
+				frame = anim_loop ? Math::fposmod(frame, total) : CLAMP(frame, 0.0f, total - 1.0f);
+				cell_scale = Vector2(1.0f / anim_h, 1.0f / anim_v);
+				cell_ofs = Vector2(Math::fposmod(frame, (float)anim_h) / anim_h, Math::floor((frame + 0.5f) / anim_h) / anim_v);
+			}
+
+			if (batch) {
+				if ((int)(_c_vertices.size() / 2) + vcount > CANVAS_MM_BATCH_MAX_VERTICES) {
+					_canvas_flush_mm_batch();
+				}
+				uint32_t base = _c_vertices.size() / 2;
+				for (int v = 0; v < vcount; v++) {
+					Vector2 pos = xform.xform(Vector2(vr[v].x, vr[v].y));
+					_c_vertices.push_back(pos.x);
+					_c_vertices.push_back(pos.y);
+					Color c = surface->has_colors ? cr[v] * inst_color : inst_color;
+					_c_colors.push_back(c.r);
+					_c_colors.push_back(c.g);
+					_c_colors.push_back(c.b);
+					_c_colors.push_back(c.a);
+					if (textured) {
+						Vector2 uv = ur[v] * cell_scale + cell_ofs;
+						_c_uvs.push_back(uv.x);
+						_c_uvs.push_back(uv.y);
+					}
+				}
+				for (int k = 0; k < icount; k++) {
+					uint32_t idx = k;
+					if (surface->index_count > 0) {
+						idx = index32 ? ((const uint32_t *)ir.ptr())[k] : ((const uint16_t *)ir.ptr())[k];
+					}
+					_c_indices.push_back(base + idx);
+				}
+			} else {
+				GLfloat gl[16] = {
+					xform.elements[0].x, xform.elements[0].y, 0, 0,
+					xform.elements[1].x, xform.elements[1].y, 0, 0,
+					0, 0, 1, 0,
+					xform.elements[2].x, xform.elements[2].y, 0, 1
+				};
+				glMatrixMode(GL_MODELVIEW);
+				glLoadMatrixf(gl);
+				glColor4f(inst_color.r, inst_color.g, inst_color.b, inst_color.a);
+				if (use_anim) {
+					_canvas_bind_mesh_texture(p_tex);
+					glMatrixMode(GL_TEXTURE);
+					glTranslatef(cell_ofs.x, cell_ofs.y, 0.0f);
+					glScalef(cell_scale.x, cell_scale.y, 1.0f);
+					glMatrixMode(GL_MODELVIEW);
+				}
+				GLenum primitive = surface->primitive == VS::PRIMITIVE_TRIANGLE_STRIP ? GL_TRIANGLE_STRIP : (surface->primitive == VS::PRIMITIVE_TRIANGLE_FAN ? GL_TRIANGLE_FAN : (surface->primitive == VS::PRIMITIVE_LINES ? GL_LINES : (surface->primitive == VS::PRIMITIVE_POINTS ? GL_POINTS : GL_TRIANGLES)));
+				if (surface->index_count > 0) {
+					glff_canvas_draw_elements(primitive, surface->index_count, index32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, ir.ptr());
+				} else {
+					glff_canvas_draw_arrays(primitive, 0, surface->vertex_count);
+				}
+			}
+		}
+		if (batch) {
+			_canvas_flush_mm_batch();
+		}
+	}
+	_canvas_reset_texture_matrix();
 }
 
 void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, RasterizerStorageGLFF::Material *p_material) {
@@ -804,10 +1097,38 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 					glff_canvas_draw_arrays(GL_TRIANGLE_FAN, 0, segments + 2);
 				} break;
 
+				case Item::Command::TYPE_MESH: {
+					Item::CommandMesh *mesh_cmd = static_cast<Item::CommandMesh *>(command);
+					RasterizerStorageGLFF::Mesh *mesh = storage->mesh_owner.getornull(mesh_cmd->mesh);
+					if (!mesh) {
+						break;
+					}
+					_load_transform2d_gl(batch.item->final_transform * extra_matrix * mesh_cmd->transform);
+					RasterizerStorageGLFF::Texture *tex = mesh_cmd->texture.is_valid() ? storage->texture_owner.getornull(mesh_cmd->texture) : nullptr;
+					if (tex) {
+						tex = tex->get_ptr();
+					}
+					_canvas_bind_mesh_texture(tex);
+					_canvas_draw_mesh(mesh, tex, mesh_cmd->modulate * batch.item->final_modulate);
+					_canvas_reset_texture_matrix();
+				} break;
+
+				case Item::Command::TYPE_MULTIMESH: {
+					Item::CommandMultiMesh *mm_cmd = static_cast<Item::CommandMultiMesh *>(command);
+					RasterizerStorageGLFF::MultiMesh *mm = storage->multimesh_owner.getornull(mm_cmd->multimesh);
+					if (!mm) {
+						break;
+					}
+					RasterizerStorageGLFF::Texture *tex = mm_cmd->texture.is_valid() ? storage->texture_owner.getornull(mm_cmd->texture) : nullptr;
+					if (tex) {
+						tex = tex->get_ptr();
+					}
+					_canvas_draw_multimesh(storage, mm, batch.item->final_transform * extra_matrix, tex, batch.item->final_modulate, p_material);
+				} break;
+
 				default: {
-					// TYPE_MESH, TYPE_MULTIMESH, TYPE_PARTICLES: not
-					// implemented in this pass (see class comment) --
-					// silently skipped, not drawn.
+					// TYPE_PARTICLES (GPU Particles2D): no fixed-function
+					// path, not drawn. CPUParticles2D is TYPE_MULTIMESH.
 				} break;
 			}
 		}

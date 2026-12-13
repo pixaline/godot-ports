@@ -5,6 +5,8 @@
 #include "core/project_settings.h"
 #include "servers/visual_server.h"
 #include "servers/visual/shader_types.h"
+#include "servers/visual/visual_server_canvas.h"
+#include "servers/visual/visual_server_globals.h"
 
 #include <string.h>
 
@@ -588,12 +590,14 @@ void RasterizerStorageGLFF::_decode_surface_arrays(Surface *surface) {
 
 	for (int i = 0; i < p_vertex_count; i++) {
 		const uint8_t *vptr = base + offsets[VS::ARRAY_VERTEX] + i * strides[VS::ARRAY_VERTEX];
+		// 2D meshes (MeshInstance2D, CPUParticles2D) store only x and y.
+		bool vertices_2d = (p_format & VS::ARRAY_FLAG_USE_2D_VERTICES) != 0;
 		if (p_format & VS::ARRAY_COMPRESS_VERTEX) {
 			const uint16_t *h = (const uint16_t *)vptr;
-			vw[i] = Vector3(Math::half_to_float(h[0]), Math::half_to_float(h[1]), Math::half_to_float(h[2]));
+			vw[i] = Vector3(Math::half_to_float(h[0]), Math::half_to_float(h[1]), vertices_2d ? 0.0f : Math::half_to_float(h[2]));
 		} else {
 			const float *f = (const float *)vptr;
-			vw[i] = Vector3(f[0], f[1], f[2]);
+			vw[i] = Vector3(f[0], f[1], vertices_2d ? 0.0f : f[2]);
 		}
 
 		if (surface->has_normals) {
@@ -863,6 +867,12 @@ void RasterizerStorageGLFF::mesh_clear(RID p_mesh) {
 	}
 	mesh->surfaces.clear();
 	mesh->instance_change_notify(true, true);
+}
+
+void RasterizerStorageGLFF::_multimesh_invalidate_canvas_items(MultiMesh *mm) {
+	for (uint32_t i = 0; i < mm->linked_canvas_items.size(); i++) {
+		VSG::canvas->_canvas_item_invalidate_local_bound(mm->linked_canvas_items[i]);
+	}
 }
 
 /* IMMEDIATE */

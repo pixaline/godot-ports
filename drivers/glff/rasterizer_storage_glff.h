@@ -1,6 +1,7 @@
 #ifndef RASTERIZER_STORAGE_GLFF_H
 #define RASTERIZER_STORAGE_GLFF_H
 
+#include "core/local_vector.h"
 #include "core/os/os.h"
 #include "core/rid.h"
 #include "servers/visual/rasterizer.h"
@@ -384,6 +385,8 @@ public:
 		// blended in the translucent pass whatever the albedo alpha, as
 		// Godot puts every ALPHA-writing material there.
 		bool alpha_blend;
+		// Canvas render_mode blend_premul_alpha.
+		bool blend_premul_alpha;
 		String code;
 		// Uniform declarations, parsed with the engine's ShaderLanguage
 		// only so ShaderMaterial can list/get/set its params. Never used
@@ -418,6 +421,7 @@ public:
 			emission_op_mul = false;
 			emission_on_uv2 = false;
 			alpha_blend = false;
+			blend_premul_alpha = false;
 		}
 	};
 	mutable RID_Owner<Shader> shader_owner;
@@ -464,6 +468,7 @@ public:
 		}
 
 		s->unshaded = tokens.find("unshaded") != -1;
+		s->blend_premul_alpha = tokens.find("blend_premul_alpha") != -1;
 		s->depth_test_disabled = tokens.find("depth_test_disable") != -1;
 		s->ambient_light_disabled = tokens.find("ambient_light_disabled") != -1;
 		s->specular_disabled = tokens.find("specular_disabled") != -1;
@@ -1121,6 +1126,9 @@ public:
 		AABB aabb;
 		bool aabb_dirty;
 		int visible_instances;
+		// Canvas items drawing this MultiMesh (MultiMeshInstance2D,
+		// CPUParticles2D): their bounds are invalidated when it changes.
+		LocalVector<RID> linked_canvas_items;
 
 		int stride() const { return xform_floats + color_floats + custom_data_floats; }
 
@@ -1138,7 +1146,18 @@ public:
 	};
 	mutable RID_Owner<MultiMesh> multimesh_owner;
 
-	virtual void multimesh_attach_canvas_item(RID p_multimesh, RID p_canvas_item, bool p_attach) {}
+	virtual void multimesh_attach_canvas_item(RID p_multimesh, RID p_canvas_item, bool p_attach) {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_NULL(mm);
+		ERR_FAIL_COND(!p_canvas_item.is_valid());
+		int64_t found = mm->linked_canvas_items.find(p_canvas_item);
+		if (p_attach && found == -1) {
+			mm->linked_canvas_items.push_back(p_canvas_item);
+		} else if (!p_attach && found != -1) {
+			mm->linked_canvas_items.remove_unordered(found);
+		}
+	}
+	void _multimesh_invalidate_canvas_items(MultiMesh *mm);
 	virtual RID _multimesh_create() {
 		MultiMesh *mm = memnew(MultiMesh);
 		return multimesh_owner.make_rid(mm);
@@ -1195,7 +1214,33 @@ public:
 	// CPUParticles2D's own 2D transform/render path is out of scope for
 	// this pass (godot-ports#45 scoped to 3D CPUParticles + the shared
 	// billboard-mode gap) -- real, explicit no-op, not silently missing.
-	virtual void _multimesh_instance_set_transform_2d(RID p_multimesh, int p_index, const Transform2D &p_transform) {}
+	// 2D layout as GLES2 (and CPUParticles2D's bulk array):
+	// [xx, yx, 0, ox, xy, yy, 0, oy].
+	virtual void _multimesh_instance_set_transform_2d(RID p_multimesh, int p_index, const Transform2D &p_transform) {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND(!mm);
+		ERR_FAIL_INDEX(p_index, mm->instance_count);
+		if (mm->transform_format != VS::MULTIMESH_TRANSFORM_2D) {
+			return;
+		}
+		float *d = mm->data.ptrw() + p_index * mm->stride();
+		d[0] = p_transform.elements[0][0];
+		d[1] = p_transform.elements[1][0];
+		d[2] = 0;
+		d[3] = p_transform.elements[2][0];
+		d[4] = p_transform.elements[0][1];
+		d[5] = p_transform.elements[1][1];
+		d[6] = 0;
+		d[7] = p_transform.elements[2][1];
+		_multimesh_mark_changed(mm);
+	}
+	static _FORCE_INLINE_ Transform2D multimesh_decode_transform_2d(const float *p_data) {
+		Transform2D t;
+		t.elements[0] = Vector2(p_data[0], p_data[4]);
+		t.elements[1] = Vector2(p_data[1], p_data[5]);
+		t.elements[2] = Vector2(p_data[3], p_data[7]);
+		return t;
+	}
 	virtual void _multimesh_instance_set_color(RID p_multimesh, int p_index, const Color &p_color) {
 		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
 		ERR_FAIL_COND(!mm);
@@ -1257,7 +1302,15 @@ public:
 		}
 		return t;
 	}
-	virtual Transform2D _multimesh_instance_get_transform_2d(RID p_multimesh, int p_index) const { return Transform2D(); }
+	virtual Transform2D _multimesh_instance_get_transform_2d(RID p_multimesh, int p_index) const {
+		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
+		ERR_FAIL_COND_V(!mm, Transform2D());
+		ERR_FAIL_INDEX_V(p_index, mm->instance_count, Transform2D());
+		if (mm->transform_format != VS::MULTIMESH_TRANSFORM_2D) {
+			return Transform2D();
+		}
+		return multimesh_decode_transform_2d(mm->data.ptr() + p_index * mm->stride());
+	}
 	virtual Color _multimesh_instance_get_color(RID p_multimesh, int p_index) const {
 		MultiMesh *mm = multimesh_owner.getornull(p_multimesh);
 		ERR_FAIL_COND_V(!mm, Color());
@@ -1303,6 +1356,9 @@ public:
 	void _multimesh_mark_changed(MultiMesh *mm) {
 		mm->aabb_dirty = true;
 		mm->instance_change_notify(true, false);
+		if (mm->linked_canvas_items.size()) {
+			_multimesh_invalidate_canvas_items(mm);
+		}
 	}
 	void _multimesh_update_aabb(MultiMesh *mm) const {
 		mm->aabb_dirty = false;
@@ -1335,6 +1391,27 @@ public:
 					mm->aabb.merge_with(xformed);
 				}
 			}
+		} else if (mm->transform_format == VS::MULTIMESH_TRANSFORM_2D && mesh_owner.owns(mm->mesh)) {
+			// 2D: the canvas item's rect comes from this, so an empty AABB
+			// would cull the item.
+			AABB mesh_aabb = mesh_get_aabb(mm->mesh, RID());
+			Rect2 mesh_rect(mesh_aabb.position.x, mesh_aabb.position.y, mesh_aabb.size.x, mesh_aabb.size.y);
+			Rect2 rect;
+			int stride = mm->stride();
+			for (int i = 0; i < mm->instance_count; i++) {
+				const float *d = mm->data.ptr() + i * stride;
+				if (d[0] == 0 && d[1] == 0 && d[4] == 0 && d[5] == 0) {
+					continue; // zeroed/inactive slot
+				}
+				Rect2 xformed = multimesh_decode_transform_2d(d).xform(mesh_rect);
+				if (first) {
+					rect = xformed;
+					first = false;
+				} else {
+					rect = rect.merge(xformed);
+				}
+			}
+			mm->aabb = AABB(Vector3(rect.position.x, rect.position.y, 0), Vector3(rect.size.x, rect.size.y, 0));
 		}
 	}
 	virtual void _multimesh_set_visible_instances(RID p_multimesh, int p_visible) {
