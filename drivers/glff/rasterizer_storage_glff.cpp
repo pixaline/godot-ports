@@ -26,6 +26,8 @@ RasterizerStorageGLFF::RenderInfo RasterizerStorageGLFF::render_info_final;
 uint64_t RasterizerStorageGLFF::texture_mem_used = 0;
 bool RasterizerStorageGLFF::vbo_enabled = false;
 RasterizerStorageGLFF *RasterizerStorageGLFF::singleton = nullptr;
+bool RasterizerStorageGLFF::npot_supported = false;
+bool RasterizerStorageGLFF::blend_func_separate_supported = false;
 GLuint RasterizerStorageGLFF::bound_array_buffer = 0;
 GLuint RasterizerStorageGLFF::bound_element_buffer = 0;
 uint64_t RasterizerStorageGLFF::vertex_mem_used = 0;
@@ -229,8 +231,8 @@ void RasterizerStorageGLFF::texture_allocate(RID p_texture, int p_width, int p_h
 	// sampling site must scale its UVs by (width/gl_alloc_width,
 	// height/gl_alloc_height), same convention already established for
 	// render targets.
-	texture->gl_alloc_width = _next_pot(p_width);
-	texture->gl_alloc_height = _next_pot(p_height);
+	texture->gl_alloc_width = storage_size(p_width);
+	texture->gl_alloc_height = storage_size(p_height);
 
 	// Allocate storage now with no data -- texture_set_data uploads the
 	// real pixels later, and decides between padded and resized storage.
@@ -425,8 +427,8 @@ void RasterizerStorageGLFF::_texture_upload(Texture *texture, const Ref<Image> &
 
 	int img_w = img->get_width();
 	int img_h = img->get_height();
-	uint32_t pot_w = _next_pot(img_w);
-	uint32_t pot_h = _next_pot(img_h);
+	uint32_t pot_w = storage_size(img_w);
+	uint32_t pot_h = storage_size(img_h);
 	int max_size = texture_config.max_size();
 	bool npot = (int)pot_w != img_w || (int)pot_h != img_h;
 
@@ -1426,6 +1428,7 @@ void RasterizerStorageGLFF::initialize() {
 		sscanf(gl_version, "%d.%d", &gl_major, &gl_minor);
 	}
 	vbo_enabled = use_vbo && (gl_major > 1 || (gl_major == 1 && gl_minor >= 5));
+	blend_func_separate_supported = gl_major > 1 || (gl_major == 1 && gl_minor >= 4);
 	if (vbo_enabled) {
 		glBindBuffer(GL_ARRAY_BUFFER, 0);
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
@@ -1442,6 +1445,8 @@ void RasterizerStorageGLFF::initialize() {
 		int level = GLOBAL_GET("rendering/quality/filters/anisotropic_filter_level");
 		texture_config.anisotropic_level = MIN((float)MAX(level, 1), max_aniso);
 	}
+	npot_supported = GLOBAL_DEF("rendering/quality/gl_fixed_function/use_npot_textures", true) && ext && strstr(ext, "GL_ARB_texture_non_power_of_two") != nullptr;
+	print_verbose(vformat("GLFF: non-power-of-two textures %s.", npot_supported ? "native" : "padded or resized"));
 	texture_config.has_s3tc = ext && strstr(ext, "GL_EXT_texture_compression_s3tc") != nullptr && (gl_major > 1 || (gl_major == 1 && gl_minor >= 3));
 	print_verbose(vformat("GLFF: S3TC %s.", texture_config.has_s3tc ? "uploaded compressed" : "decompressed on the CPU"));
 	print_verbose(vformat("GLFF: max texture size %d, anisotropic filtering %s.", texture_config.max_texture_size, texture_config.has_anisotropic ? rtos(texture_config.anisotropic_level) + "x" : String("unavailable")));

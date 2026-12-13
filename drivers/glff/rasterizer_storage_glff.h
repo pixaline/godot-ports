@@ -212,6 +212,23 @@ public:
 	bool _texture_upload_compressed(Texture *p_texture, const Ref<Image> &p_image, int p_level);
 	void _texture_upload(Texture *p_texture, const Ref<Image> &p_image, int p_level);
 	static RasterizerStorageGLFF *singleton;
+	// GL_ARB_texture_non_power_of_two: textures and render targets are
+	// stored at their real size, no padding or resizing.
+	static bool npot_supported;
+	// GL 1.4 glBlendFuncSeparate.
+	static bool blend_func_separate_supported;
+	// GL storage size for a texture dimension: the size itself with NPOT
+	// support, else the next power of two.
+	static uint32_t storage_size(uint32_t p_value) {
+		if (npot_supported) {
+			return MAX(p_value, 1u);
+		}
+		uint32_t p = 1;
+		while (p < p_value) {
+			p <<= 1;
+		}
+		return p;
+	}
 	// Called by glff_bind_texture() for a texture with upload_pending.
 	void texture_upload_pending(Texture *p_texture);
 
@@ -2063,14 +2080,8 @@ public:
 		rt->width = p_width;
 		rt->height = p_height;
 		if (p_width > 0 && p_height > 0) {
-			int pot_w = 1;
-			while (pot_w < p_width) {
-				pot_w <<= 1;
-			}
-			int pot_h = 1;
-			while (pot_h < p_height) {
-				pot_h <<= 1;
-			}
+			int pot_w = storage_size(p_width);
+			int pot_h = storage_size(p_height);
 			texture_allocate(rt->texture, pot_w, pot_h, 0, Image::FORMAT_RGBA8, VS::TEXTURE_TYPE_2D, VS::TEXTURE_FLAG_FILTER);
 			Texture *tex = texture_owner.getornull(rt->texture);
 			if (tex) {

@@ -5,6 +5,18 @@
 #include "rasterizer_scene_glff.h"
 #include "rasterizer_storage_glff.h"
 
+// Normal (mix) 2D blending. In a transparent Viewport the destination
+// alpha must accumulate coverage (GLES2: alpha blended with ONE,
+// ONE_MINUS_SRC_ALPHA), or semi-transparent 2D comes out too transparent;
+// that needs glBlendFuncSeparate (GL 1.4).
+static void _canvas_set_mix_blend(RasterizerStorageGLFF *p_storage) {
+	if (RasterizerStorageGLFF::blend_func_separate_supported && p_storage->is_current_target_transparent()) {
+		glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+	} else {
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	}
+}
+
 void RasterizerCanvasGLFF::canvas_begin() {
 	// A plain glLoadIdentity() here left the projection matrix mapping only
 	// NDC [-1,1] -- real CanvasItem geometry is in pixel coordinates (e.g.
@@ -60,7 +72,7 @@ void RasterizerCanvasGLFF::canvas_begin() {
 	glMatrixMode(GL_MODELVIEW);
 
 	glEnable(GL_BLEND);
-	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	_canvas_set_mix_blend(storage);
 	glEnable(GL_TEXTURE_2D);
 }
 
@@ -220,7 +232,7 @@ static void _draw_canvas_lights(RasterizerStorageGLFF *p_storage, RasterizerCanv
 	// active) and identity modelview (a light's own xform_curr, just
 	// loaded above, must not leak into whatever draws next).
 	glBlendEquation(GL_FUNC_ADD);
-	glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+	_canvas_set_mix_blend(p_storage);
 	glLoadIdentity();
 }
 
@@ -271,7 +283,7 @@ void RasterizerCanvasGLFF::canvas_render_items_implementation(Item *p_item_list,
 
 			if (custom_blend) {
 				glBlendEquation(GL_FUNC_ADD);
-				glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+				_canvas_set_mix_blend(storage);
 			}
 		}
 
