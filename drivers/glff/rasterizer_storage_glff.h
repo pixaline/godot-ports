@@ -216,6 +216,8 @@ public:
 	// stored at their real size, no padding or resizing.
 	static bool npot_supported;
 	// GL 1.4 glBlendFuncSeparate.
+	// GL 1.4 or EXT_fog_coord glFogCoordPointer (height fog).
+	static bool fog_coord_supported;
 	static bool blend_func_separate_supported;
 	// GL storage size for a texture dimension: the size itself with NPOT
 	// support, else the next power of two.

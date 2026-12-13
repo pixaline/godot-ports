@@ -11,6 +11,81 @@
 #include <stdio.h>
 #include <string.h>
 
+// glad loads GL 1.4/1.5 entry points only when GL_VERSION says so, and
+// wasn't generated with the ARB/EXT variants. Old drivers (Radeon 9200 on
+// OS X 10.4: GL 1.3) still offer VBOs, separate blending and fog
+// coordinates as extensions with the same enums, so the core pointers are
+// filled from the extension functions when they're missing.
+#if defined(glGenBuffers) && !defined(_WIN32)
+#include <dlfcn.h>
+#define GLFF_ALIAS_EXTENSIONS
+static void *_glff_get_proc(const char *p_name) {
+#ifdef __APPLE__
+	return dlsym(RTLD_DEFAULT, p_name);
+#else
+	typedef void *(*GetProcFunc)(const unsigned char *);
+	static GetProcFunc get_proc = (GetProcFunc)dlsym(RTLD_DEFAULT, "glXGetProcAddressARB");
+	void *f = get_proc ? get_proc((const unsigned char *)p_name) : nullptr;
+	return f ? f : dlsym(RTLD_DEFAULT, p_name);
+#endif
+}
+#define GLFF_ALIAS(m_core, m_ext)                                   \
+	if (!glad_##m_core) {                                           \
+		glad_##m_core = (decltype(glad_##m_core))_glff_get_proc(#m_ext); \
+	}
+#endif
+
+static bool _glff_has_ext(const char *p_ext_list, const char *p_name) {
+	if (!p_ext_list) {
+		return false;
+	}
+	size_t len = strlen(p_name);
+	const char *at = p_ext_list;
+	while ((at = strstr(at, p_name)) != nullptr) {
+		if ((at == p_ext_list || at[-1] == ' ') && (at[len] == ' ' || at[len] == '\0')) {
+			return true;
+		}
+		at += len;
+	}
+	return false;
+}
+
+// Extension fallbacks for missing core 1.4/1.5 functions; returns whether
+// VBOs, separate blending and fog coordinates are usable.
+static void _glff_load_extension_aliases(const char *p_ext, int p_major, int p_minor, bool &r_vbo, bool &r_blend_separate, bool &r_fog_coord) {
+	bool gl14 = p_major > 1 || (p_major == 1 && p_minor >= 4);
+	bool gl15 = p_major > 1 || (p_major == 1 && p_minor >= 5);
+	r_vbo = gl15 || _glff_has_ext(p_ext, "GL_ARB_vertex_buffer_object");
+	r_blend_separate = gl14 || _glff_has_ext(p_ext, "GL_EXT_blend_func_separate");
+	r_fog_coord = gl14 || _glff_has_ext(p_ext, "GL_EXT_fog_coord");
+#ifdef GLFF_ALIAS_EXTENSIONS
+	if (r_vbo && !gl15) {
+		GLFF_ALIAS(glGenBuffers, glGenBuffersARB);
+		GLFF_ALIAS(glDeleteBuffers, glDeleteBuffersARB);
+		GLFF_ALIAS(glBindBuffer, glBindBufferARB);
+		GLFF_ALIAS(glBufferData, glBufferDataARB);
+		GLFF_ALIAS(glBufferSubData, glBufferSubDataARB);
+	}
+	if (r_blend_separate && !gl14) {
+		GLFF_ALIAS(glBlendFuncSeparate, glBlendFuncSeparateEXT);
+	}
+	if (r_fog_coord && !gl14) {
+		GLFF_ALIAS(glFogCoordPointer, glFogCoordPointerEXT);
+	}
+	r_vbo = r_vbo && glad_glGenBuffers && glad_glDeleteBuffers && glad_glBindBuffer && glad_glBufferData && glad_glBufferSubData;
+	r_blend_separate = r_blend_separate && glad_glBlendFuncSeparate;
+	r_fog_coord = r_fog_coord && glad_glFogCoordPointer;
+#else
+	// Linked directly (OS X SDK headers, Windows): only trust core versions,
+	// except on Apple where core and extension names share one dispatch.
+#ifndef __APPLE__
+	r_vbo = gl15;
+	r_blend_separate = gl14;
+	r_fog_coord = gl14;
+#endif
+#endif
+}
+
 // GL_EXT_texture_filter_anisotropic tokens; not in every platform's GL
 // headers (e.g. the OS X 10.5 SDK's gl.h).
 #define GLFF_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
@@ -28,6 +103,7 @@ bool RasterizerStorageGLFF::vbo_enabled = false;
 RasterizerStorageGLFF *RasterizerStorageGLFF::singleton = nullptr;
 bool RasterizerStorageGLFF::npot_supported = false;
 bool RasterizerStorageGLFF::blend_func_separate_supported = false;
+bool RasterizerStorageGLFF::fog_coord_supported = false;
 GLuint RasterizerStorageGLFF::bound_array_buffer = 0;
 GLuint RasterizerStorageGLFF::bound_element_buffer = 0;
 uint64_t RasterizerStorageGLFF::vertex_mem_used = 0;
@@ -1755,16 +1831,17 @@ void RasterizerStorageGLFF::initialize() {
 	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/max_texture_size", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/max_texture_size", PROPERTY_HINT_ENUM, "GPU Limit:0,256:256,512:512,1024:1024,2048:2048"));
 	texture_config.use_16bit = GLOBAL_DEF("rendering/quality/gl_fixed_function/16_bit_textures", false);
 
-	// Vertex buffers need GL 1.5 (core glGenBuffers etc.). The setting is
-	// there to compare against client arrays on real hardware.
+	// Vertex buffers need GL 1.5 or ARB_vertex_buffer_object. The setting
+	// is there to compare against client arrays on real hardware.
 	bool use_vbo = GLOBAL_DEF("rendering/quality/gl_fixed_function/use_vertex_buffers", true);
 	int gl_major = 0, gl_minor = 0;
 	const char *gl_version = (const char *)glGetString(GL_VERSION);
 	if (gl_version) {
 		sscanf(gl_version, "%d.%d", &gl_major, &gl_minor);
 	}
-	vbo_enabled = use_vbo && (gl_major > 1 || (gl_major == 1 && gl_minor >= 5));
-	blend_func_separate_supported = gl_major > 1 || (gl_major == 1 && gl_minor >= 4);
+	bool has_vbo = false;
+	_glff_load_extension_aliases((const char *)glGetString(GL_EXTENSIONS), gl_major, gl_minor, has_vbo, blend_func_separate_supported, fog_coord_supported);
+	vbo_enabled = use_vbo && has_vbo;
 	if (vbo_enabled) {
 		glBindBuffer(GL_ARRAY_BUFFER, 0);
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
