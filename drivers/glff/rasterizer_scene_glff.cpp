@@ -3877,37 +3877,68 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// ("on top") surfaces. Drawing blended surfaces in octree order with
 	// depth writes on made the result depend on traversal order, which
 	// changes with the camera -- visible as flickering geometry.
+	// Pass 0 (opaque) order: by the material of the instance's first
+	// surface, so consecutive draws share material and texture state, then
+	// front to back within a material, so early depth testing rejects
+	// hidden pixels. Pass 1 (translucent): back to front.
 	Vector<int> back_to_front;
+	Vector<int> opaque_order;
 	{
+		struct OpaqueKey {
+			uint64_t material;
+			float depth;
+			int index;
+			bool operator<(const OpaqueKey &p_other) const {
+				return material != p_other.material ? material < p_other.material : depth < p_other.depth;
+			}
+		};
 		Vector<Pair<float, int>> by_depth;
+		Vector<OpaqueKey> opaque_keys;
 		Vector3 cam_pos = p_cam_transform.origin;
 		Vector3 cam_fwd = -p_cam_transform.basis.get_axis(2);
 		for (int i = 0; i < p_cull_count; i++) {
 			const InstanceBase *inst = p_cull_result[i];
 			Vector3 center = inst->transform.origin;
+			RID first_material = inst->material_override;
 			if (inst->base_type == VS::INSTANCE_MESH) {
 				AABB aabb = storage->mesh_get_aabb(inst->base, RID());
 				center = inst->transform.xform(aabb.position + aabb.size * 0.5f);
+				if (!first_material.is_valid()) {
+					const RasterizerStorageGLFF::Mesh *m = storage->mesh_owner.getornull(inst->base);
+					first_material = (inst->materials.size() > 0 && inst->materials[0].is_valid()) ? inst->materials[0] : ((m && m->surfaces.size() > 0) ? m->surfaces[0]->material : RID());
+				}
 			} else if (inst->base_type == VS::INSTANCE_IMMEDIATE) {
 				AABB aabb = storage->immediate_get_aabb(inst->base);
 				center = inst->transform.xform(aabb.position + aabb.size * 0.5f);
+				if (!first_material.is_valid()) {
+					first_material = storage->immediate_get_material(inst->base);
+				}
 			} else if (inst->base_type == VS::INSTANCE_MULTIMESH) {
 				AABB aabb = storage->multimesh_get_aabb(inst->base);
 				center = inst->transform.xform(aabb.position + aabb.size * 0.5f);
 			}
+			float depth = cam_fwd.dot(center - cam_pos);
 			// Negated so ascending sort = farthest first.
-			by_depth.push_back(Pair<float, int>(-cam_fwd.dot(center - cam_pos), i));
+			by_depth.push_back(Pair<float, int>(-depth, i));
+			OpaqueKey key;
+			key.material = first_material.get_id();
+			key.depth = depth;
+			key.index = i;
+			opaque_keys.push_back(key);
 		}
 		by_depth.sort_custom<PairSort<float, int>>();
+		opaque_keys.sort();
 		back_to_front.resize(p_cull_count);
+		opaque_order.resize(p_cull_count);
 		for (int i = 0; i < p_cull_count; i++) {
 			back_to_front.write[i] = by_depth[i].second;
+			opaque_order.write[i] = opaque_keys[i].index;
 		}
 	}
 
 	for (int pass = 0; pass < 3; pass++) {
 		for (int i = 0; i < p_cull_count; i++) {
-			InstanceBase *instance = p_cull_result[pass == 1 ? back_to_front[i] : i];
+			InstanceBase *instance = p_cull_result[pass == 0 ? opaque_order[i] : (pass == 1 ? back_to_front[i] : i)];
 			if (instance->visible && instance->base_type == VS::INSTANCE_IMMEDIATE) {
 				_render_immediate_instance(storage, &light_setup, p_cam_transform, p_cam_projection, instance, pass, scene_lit);
 				continue;
