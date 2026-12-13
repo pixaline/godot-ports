@@ -3072,86 +3072,220 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 	glDisableClientState(GL_NORMAL_ARRAY);
 }
 
-// godot-ports#45: real per-instance CPU-side rendering for
-// VS::INSTANCE_MULTIMESH (CPUParticles/CPUParticles3D's own backing
-// instance type -- confirmed by reading scene/3d/cpu_particles.cpp/.h
-// directly, not assumed: it allocates a real MultiMesh, packs per-particle
-// state via CPUParticles::_fill_particle_data() into the exact layout
-// RasterizerStorageGLFF::MultiMesh now stores for real, and pushes it via
-// multimesh_set_as_bulk_array() every frame). No real GPU instancing
-// exists on GL 1.2 -- one real glDrawElements/glDrawArrays per active
-// instance, matching this project's own already-established "GLES2 also
-// does CPU-side per-instance MultiMesh draws" precedent (#16's design
-// audit).
+// MultiMesh (MultiMeshInstance, CPUParticles): drawn from the pass loop like
+// a mesh, per surface and in the pass of that surface's material (opaque,
+// translucent or on top), so additive and transparent particles don't
+// write depth. Material state follows the mesh path; billboard modes and
+// the particle flipbook (INSTANCE_CUSTOM) are done on the CPU. As in
+// Godot, the instance colour (and mesh vertex colour) only reaches the
+// albedo when the material uses vertex colour as albedo.
 //
-// Real root cause this issue actually chases: Material3D's billboard
-// modes (BILLBOARD_ENABLED/BILLBOARD_FIXED_Y/BILLBOARD_PARTICLES -- the
-// latter is what a real ParticlesMaterial-driven CPUParticles node's own
-// SpatialMaterial sets) are implemented by overwriting MODELVIEW_MATRIX in
-// generated vertex-shader code, computed live from CAMERA_MATRIX/
-// INV_CAMERA_MATRIX/WORLD_MATRIX every frame (scene/resources/material.cpp,
-// confirmed by direct read, not inferred from the #39 gizmo precedent
-// alone) -- a real per-frame camera-relative computation GLFF (no vertex
-// shader stage at all) can never execute. This function computes the SAME
-// real math on the CPU instead, per active particle instance, replacing
-// the instance's own world-space basis before it reaches
-// glMultMatrixf() -- see each BillboardMode case below for the literal
-// GLSL formula it mirrors.
+// Small triangle meshes (particle quads, foliage cards) are batched: every
+// instance is transformed on the CPU into one set of world-space arrays,
+// drawn with one call per MM_BATCH_MAX_VERTICES. Larger meshes are drawn
+// per instance with the arrays bound once per surface.
 //
-// Real, explicit scope cuts (not oversights): only the plain-SpatialMaterial
-// albedo/texture/lighting path is supported for multimesh instances --
-// FixedFunctionMaterial's own multi-texture-unit combiner state
-// (godot-ports#35) is NOT replicated here, since every real
-// ParticlesMaterial-driven particle system this project has needed so far
-// authors a plain SpatialMaterial with a billboard mode, never
-// FixedFunctionMaterial. BILLBOARD_PARTICLES' own animation-frame UV
-// sub-feature (particles_anim_h_frames/v_frames spritesheet flipbook) is
-// also NOT implemented this pass -- particles render with the material's
-// whole texture/UV as authored, no flipbook animation; a real, flagged
-// remainder, not silently dropped. Multimesh instances neither cast nor
-// receive the #26 shadow-volume pass or the #23 baked-lightmap pass
-// (both scoped to INSTANCE_MESH only, and neither is a common particle
-// use case).
-static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, _GLFFLightSetup *p_light_setup, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, RasterizerScene::InstanceBase **p_cull_result, int p_cull_count, int p_max_lights) {
-	for (int i = 0; i < p_cull_count; i++) {
-		RasterizerScene::InstanceBase *instance = p_cull_result[i];
-		if (!instance->visible || instance->base_type != VS::INSTANCE_MULTIMESH) {
-			continue;
-		}
-		RasterizerStorageGLFF::MultiMesh *mm = p_storage->multimesh_owner.getornull(instance->base);
-		if (!mm || !mm->mesh.is_valid() || mm->transform_format != VS::MULTIMESH_TRANSFORM_3D) {
-			continue;
-		}
-		RasterizerStorageGLFF::Mesh *mesh = p_storage->mesh_owner.getornull(mm->mesh);
-		if (!mesh) {
+// Not applied to MultiMesh: FixedFunctionMaterial combiners, next_pass,
+// Grow, emission textures, lightmaps and stencil shadows.
+static const int MM_BATCH_MAX_MESH_VERTICES = 64;
+static const int MM_BATCH_MAX_VERTICES = 16384;
+static LocalVector<Vector3> _mm_vertices;
+static LocalVector<Vector3> _mm_normals;
+static LocalVector<Color> _mm_colors;
+static LocalVector<Vector2> _mm_uvs;
+static LocalVector<GLuint> _mm_indices;
+
+static _FORCE_INLINE_ Color _mm_instance_color(const RasterizerStorageGLFF::MultiMesh *p_mm, const float *p_data) {
+	if (p_mm->color_floats == 0) {
+		return Color(1, 1, 1, 1);
+	}
+	const float *cd = p_data + p_mm->xform_floats;
+	if (p_mm->color_format == VS::MULTIMESH_COLOR_8BIT) {
+		const uint8_t *c8 = (const uint8_t *)cd;
+		return Color(c8[0] / 255.0f, c8[1] / 255.0f, c8[2] / 255.0f, c8[3] / 255.0f);
+	}
+	return Color(cd[0], cd[1], cd[2], cd[3]);
+}
+
+static _FORCE_INLINE_ Color _mm_instance_custom(const RasterizerStorageGLFF::MultiMesh *p_mm, const float *p_data) {
+	if (p_mm->custom_data_floats == 0) {
+		return Color(0, 0, 0, 0);
+	}
+	const float *cd = p_data + p_mm->xform_floats + p_mm->color_floats;
+	if (p_mm->custom_data_format == VS::MULTIMESH_CUSTOM_DATA_8BIT) {
+		const uint8_t *c8 = (const uint8_t *)cd;
+		return Color(c8[0] / 255.0f, c8[1] / 255.0f, c8[2] / 255.0f, c8[3] / 255.0f);
+	}
+	return Color(cd[0], cd[1], cd[2], cd[3]);
+}
+
+static void _flush_mm_batch(GLenum p_primitive, bool p_normals, bool p_colors, bool p_uvs) {
+	if (_mm_indices.size() == 0) {
+		return;
+	}
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glVertexPointer(3, GL_FLOAT, 0, _mm_vertices.ptr());
+	if (p_normals) {
+		glEnableClientState(GL_NORMAL_ARRAY);
+		glNormalPointer(GL_FLOAT, 0, _mm_normals.ptr());
+	} else {
+		glDisableClientState(GL_NORMAL_ARRAY);
+	}
+	if (p_colors) {
+		glEnableClientState(GL_COLOR_ARRAY);
+		glColorPointer(4, GL_FLOAT, 0, _mm_colors.ptr());
+	} else {
+		glDisableClientState(GL_COLOR_ARRAY);
+	}
+	if (p_uvs) {
+		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+		glTexCoordPointer(2, GL_FLOAT, 0, _mm_uvs.ptr());
+	} else {
+		glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	}
+	glff_draw_elements(p_primitive, _mm_indices.size(), GL_UNSIGNED_INT, _mm_indices.ptr());
+	_mm_vertices.clear();
+	_mm_normals.clear();
+	_mm_colors.clear();
+	_mm_uvs.clear();
+	_mm_indices.clear();
+}
+
+static void _render_multimesh_instance(RasterizerStorageGLFF *p_storage, _GLFFLightSetup *p_light_setup, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, RasterizerScene::InstanceBase *p_instance, int p_pass, bool p_scene_lit, bool p_has_multitexture) {
+	RasterizerStorageGLFF::MultiMesh *mm = p_storage->multimesh_owner.getornull(p_instance->base);
+	if (!mm || !mm->mesh.is_valid() || mm->transform_format != VS::MULTIMESH_TRANSFORM_3D) {
+		return;
+	}
+	RasterizerStorageGLFF::Mesh *mesh = p_storage->mesh_owner.getornull(mm->mesh);
+	if (!mesh) {
+		return;
+	}
+	int visible = (mm->visible_instances >= 0) ? MIN(mm->visible_instances, mm->instance_count) : mm->instance_count;
+	if (visible <= 0) {
+		return;
+	}
+	int stride = mm->stride();
+	const float *data = mm->data.ptr();
+
+	for (int s = 0; s < mesh->surfaces.size(); s++) {
+		RasterizerStorageGLFF::Surface *surface = mesh->surfaces[s];
+		if (surface->vertex_count == 0) {
 			continue;
 		}
 
-		RID mat_rid;
-		if (instance->material_override.is_valid()) {
-			mat_rid = instance->material_override;
-		} else if (instance->materials.size() > 0 && instance->materials[0].is_valid()) {
-			mat_rid = instance->materials[0];
-		} else if (mesh->surfaces.size() > 0) {
-			mat_rid = mesh->surfaces[0]->material;
-		}
+		RID mat_rid = p_instance->material_override.is_valid() ? p_instance->material_override : ((s < p_instance->materials.size() && p_instance->materials[s].is_valid()) ? p_instance->materials[s] : surface->material);
 		RasterizerStorageGLFF::Material *mat = p_storage->material_owner.getornull(mat_rid);
 		RasterizerStorageGLFF::Shader *shader = (mat && mat->shader.is_valid()) ? p_storage->shader_owner.getornull(mat->shader) : nullptr;
+		bool ff = mat && mat->ff_active;
+		const RasterizerStorageGLFF::Shader *sp = ff ? nullptr : shader; // SpatialMaterial flags only
 
-		bool surface_unshaded = (mat && mat->ff_active) ? mat->ff_unshaded : (shader && shader->unshaded);
-		if (surface_unshaded || p_max_lights == 0) {
-			glDisable(GL_LIGHTING);
-		} else {
+		bool on_top = ff ? mat->ff_depth_test_disabled : (shader && shader->depth_test_disabled);
+		bool translucent = _surface_is_translucent(mat, shader, surface);
+		if ((on_top ? 2 : (translucent ? 1 : 0)) != p_pass) {
+			continue;
+		}
+
+		bool unshaded = ff ? mat->ff_unshaded : (shader && shader->unshaded);
+		bool lit = p_scene_lit && !unshaded;
+		if (lit) {
+			p_light_setup->apply(p_instance);
 			glEnable(GL_LIGHTING);
-			p_light_setup->apply(instance);
+		} else {
+			glDisable(GL_LIGHTING);
 		}
 
 		Color albedo = mat ? mat->albedo : Color(1, 1, 1, 1);
+		bool use_colors = sp && sp->albedo_from_vertex_color && (mm->color_floats > 0 || surface->has_colors);
+		bool ambient_disabled = sp && sp->ambient_light_disabled;
+
+		GLfloat diffuse[4] = { albedo.r, albedo.g, albedo.b, albedo.a };
+		GLfloat zero[4] = { 0, 0, 0, 1 };
+		glColor4f(albedo.r, albedo.g, albedo.b, albedo.a);
+		glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, diffuse);
+		glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, ambient_disabled ? zero : diffuse);
+		if (sp && !sp->specular_disabled && mat) {
+			GLfloat spec[4] = { mat->specular, mat->specular, mat->specular, 1.0f };
+			glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, spec);
+			glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, CLAMP((1.0f - mat->roughness) * 128.0f, 0.0f, 128.0f));
+		} else {
+			glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, zero);
+			glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, 0.0f);
+		}
+		if (sp && sp->emission_enabled && mat && !(sp->emission_texture && sp->emission_op_mul)) {
+			GLfloat emission[4] = { mat->emission.r * mat->emission_energy, mat->emission.g * mat->emission_energy, mat->emission.b * mat->emission_energy, 1.0f };
+			glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, emission);
+		} else {
+			glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, zero);
+		}
+		if (use_colors) {
+			glColorMaterial(GL_FRONT_AND_BACK, ambient_disabled ? GL_DIFFUSE : GL_AMBIENT_AND_DIFFUSE);
+			glEnable(GL_COLOR_MATERIAL);
+		} else {
+			glDisable(GL_COLOR_MATERIAL);
+		}
+
+		if (sp && sp->use_alpha_scissor && mat) {
+			glEnable(GL_ALPHA_TEST);
+			glAlphaFunc(GL_GREATER, mat->alpha_scissor_threshold);
+		} else {
+			glDisable(GL_ALPHA_TEST);
+		}
+
+		RasterizerStorageGLFF::GLFFBlendMode blend_mode = ff ? mat->ff_blend_mode : (shader ? shader->blend_mode : RasterizerStorageGLFF::GLFF_BLEND_MIX);
+		glBlendEquation(GL_FUNC_ADD);
+		if (blend_mode == RasterizerStorageGLFF::GLFF_BLEND_ADD) {
+			glEnable(GL_BLEND);
+			glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+		} else if (blend_mode == RasterizerStorageGLFF::GLFF_BLEND_MUL) {
+			glEnable(GL_BLEND);
+			glBlendFunc(GL_DST_COLOR, GL_ZERO);
+		} else if (blend_mode == RasterizerStorageGLFF::GLFF_BLEND_SUB) {
+			glEnable(GL_BLEND);
+			glBlendEquation(GL_FUNC_REVERSE_SUBTRACT);
+			glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+		} else if (translucent || (use_colors && mm->color_floats > 0 && sp->alpha_blend)) {
+			glEnable(GL_BLEND);
+			glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		} else {
+			glDisable(GL_BLEND);
+		}
+		glDepthMask(_surface_writes_depth(sp, translucent) ? GL_TRUE : GL_FALSE);
+		if (on_top) {
+			glDisable(GL_DEPTH_TEST);
+		} else {
+			glEnable(GL_DEPTH_TEST);
+		}
+
+		RasterizerStorageGLFF::GLFFCullMode cull_mode = ff ? mat->ff_cull_mode : (shader ? shader->cull_mode : RasterizerStorageGLFF::GLFF_CULL_BACK);
+		if (cull_mode == RasterizerStorageGLFF::GLFF_CULL_FRONT) {
+			glEnable(GL_CULL_FACE);
+			glCullFace(GL_FRONT);
+		} else if (cull_mode == RasterizerStorageGLFF::GLFF_CULL_DISABLED || unshaded) {
+			glDisable(GL_CULL_FACE);
+		} else {
+			glEnable(GL_CULL_FACE);
+			glCullFace(GL_BACK);
+		}
+		if (surface->primitive == VS::PRIMITIVE_POINTS) {
+			glPointSize((mat && !ff) ? MAX(1.0f, mat->point_size) : 1.0f);
+		}
+		if (surface->primitive == VS::PRIMITIVE_LINES || surface->primitive == VS::PRIMITIVE_LINE_STRIP || surface->primitive == VS::PRIMITIVE_LINE_LOOP) {
+			glLineWidth((mat && !ff) ? MAX(1.0f, mat->line_width) : 1.0f);
+		}
+
+		// Albedo texture, UV1 transform and the particle flipbook.
 		RasterizerStorageGLFF::Texture *tex = (mat && mat->albedo_texture.is_valid()) ? p_storage->texture_owner.getornull(mat->albedo_texture) : nullptr;
 		if (tex) {
 			tex = tex->get_ptr();
 		}
-		if (tex) {
+		bool textured = tex && surface->has_uvs;
+		if (p_has_multitexture) {
+			glActiveTexture(GL_TEXTURE0);
+			glClientActiveTexture(GL_TEXTURE0);
+		}
+		Vector2 uv_scale, uv_offset;
+		_material_uv_transform(mat, false, uv_scale, uv_offset);
+		if (textured) {
 			glEnable(GL_TEXTURE_2D);
 			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 			glBindTexture(GL_TEXTURE_2D, tex->tex_id);
@@ -3159,46 +3293,9 @@ static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, _GLFFL
 			glDisable(GL_TEXTURE_2D);
 		}
 
-		RasterizerStorageGLFF::Shader::BillboardMode billboard = shader ? shader->billboard_mode : RasterizerStorageGLFF::Shader::BILLBOARD_DISABLED;
-
-		// Per-material state, same rules as the main mesh pass (these were
-		// previously inherited from whatever surface drew last).
-		bool ff = mat && mat->ff_active;
-		if (!ff && shader && shader->use_alpha_scissor && mat) {
-			glEnable(GL_ALPHA_TEST);
-			glAlphaFunc(GL_GREATER, mat->alpha_scissor_threshold);
-		} else {
-			glDisable(GL_ALPHA_TEST);
-		}
-
-		RasterizerStorageGLFF::GLFFCullMode cull_mode = ff ? mat->ff_cull_mode : (shader ? shader->cull_mode : RasterizerStorageGLFF::GLFF_CULL_BACK);
-		if (cull_mode == RasterizerStorageGLFF::GLFF_CULL_FRONT) {
-			glEnable(GL_CULL_FACE);
-			glCullFace(GL_FRONT);
-		} else if (cull_mode == RasterizerStorageGLFF::GLFF_CULL_DISABLED || surface_unshaded) {
-			glDisable(GL_CULL_FACE);
-		} else {
-			glEnable(GL_CULL_FACE);
-			glCullFace(GL_BACK);
-		}
-
-		bool depth_test_disabled = ff ? mat->ff_depth_test_disabled : (shader && shader->depth_test_disabled);
-		if (depth_test_disabled) {
-			glDisable(GL_DEPTH_TEST);
-		} else {
-			glEnable(GL_DEPTH_TEST);
-		}
-
-		// blend_add / blend_mul always blend; MIX only when translucent
-		// (decided per instance below).
-		RasterizerStorageGLFF::GLFFBlendMode blend_mode = ff ? mat->ff_blend_mode : (shader ? shader->blend_mode : RasterizerStorageGLFF::GLFF_BLEND_MIX);
-
-		// SpatialMaterial particle animation (Particles billboard with
-		// H/V frames): pick the sprite-sheet cell from INSTANCE_CUSTOM.z,
-		// same formula as the generated shader, via the texture matrix.
 		int anim_h = 1, anim_v = 1;
 		bool anim_loop = false;
-		if (mat && billboard == RasterizerStorageGLFF::Shader::BILLBOARD_PARTICLES) {
+		if (sp && sp->billboard_mode == RasterizerStorageGLFF::Shader::BILLBOARD_PARTICLES) {
 			const Map<StringName, Variant>::Element *E = mat->params.find("particles_anim_h_frames");
 			if (E) {
 				anim_h = MAX(1, (int)E->get());
@@ -3212,136 +3309,206 @@ static void _render_multimesh_instances(RasterizerStorageGLFF *p_storage, _GLFFL
 				anim_loop = E->get();
 			}
 		}
-		bool use_anim = tex && (anim_h > 1 || anim_v > 1) && mm->custom_data_floats == 4;
+		bool use_anim = textured && (anim_h > 1 || anim_v > 1) && mm->custom_data_floats > 0;
+		bool transform_override = _shader_overrides_transform(sp);
 
-		int visible = (mm->visible_instances >= 0) ? MIN(mm->visible_instances, mm->instance_count) : mm->instance_count;
-		int stride = mm->stride();
-		const float *data = mm->data.ptr();
+		GLenum gl_primitive = _primitive_to_gl(surface->primitive);
+		PoolVector<Vector3>::Read vr = surface->vertices.read();
+		PoolVector<Vector3>::Read nr;
+		if (surface->has_normals) {
+			nr = surface->normals.read();
+		}
+		PoolVector<Color>::Read cr;
+		if (surface->has_colors) {
+			cr = surface->colors.read();
+		}
+		PoolVector<Vector2>::Read ur;
+		if (surface->has_uvs) {
+			ur = surface->uvs.read();
+		}
+		PoolVector<uint8_t>::Read ir;
+		if (surface->index_count > 0) {
+			ir = surface->index_array.read();
+		}
+		bool index32 = surface->vertex_count >= (1 << 16);
 
-		for (int p = 0; p < visible; p++) {
-			const float *d = data + p * stride;
-			if (d[0] == 0 && d[1] == 0 && d[2] == 0 && d[4] == 0 && d[5] == 0 && d[6] == 0 && d[8] == 0 && d[9] == 0 && d[10] == 0) {
-				continue; // real, zeroed inactive-slot marker (CPUParticles's own convention)
-			}
+		bool batch = surface->primitive == VS::PRIMITIVE_TRIANGLES && surface->vertex_count <= MM_BATCH_MAX_MESH_VERTICES && visible > 1;
 
-			Basis inst_basis;
-			inst_basis.elements[0] = Vector3(d[0], d[1], d[2]);
-			inst_basis.elements[1] = Vector3(d[4], d[5], d[6]);
-			inst_basis.elements[2] = Vector3(d[8], d[9], d[10]);
-			Vector3 inst_origin(d[3], d[7], d[11]);
+		if (batch) {
+			// World-space arrays, modelview stays the view matrix.
+			_set_tex_matrix_scale(textured ? tex : nullptr);
+			glFrontFace(GL_CW);
+			int vcount = surface->vertex_count;
+			int icount = surface->index_count > 0 ? surface->index_count : vcount;
+			bool want_colors = use_colors;
+			bool want_normals = surface->has_normals;
 
-			Transform world_xform = instance->transform * Transform(inst_basis, inst_origin);
-
-			if (billboard != RasterizerStorageGLFF::Shader::BILLBOARD_DISABLED || (shader && shader->fixed_size)) {
-				float angle = (mm->custom_data_floats == 4) ? d[stride - mm->custom_data_floats] : 0.0f;
-				world_xform = _billboard_transform(world_xform, shader, p_cam_transform, p_cam_projection, angle);
-			}
-
-			glPushMatrix();
-			GLfloat gl_model[16];
-			_load_transform_gl(world_xform, gl_model);
-			glMultMatrixf(gl_model);
-			_set_front_face_for(world_xform.basis);
-
-			Color inst_color = albedo;
-			if (mm->color_floats > 0) {
-				const float *cd = d + mm->xform_floats;
-				Color pc;
-				if (mm->color_format == VS::MULTIMESH_COLOR_8BIT) {
-					const uint8_t *c8 = (const uint8_t *)cd;
-					pc = Color(c8[0] / 255.0f, c8[1] / 255.0f, c8[2] / 255.0f, c8[3] / 255.0f);
-				} else {
-					pc = Color(cd[0], cd[1], cd[2], cd[3]);
+			for (int p = 0; p < visible; p++) {
+				const float *d = data + p * stride;
+				if (d[0] == 0 && d[1] == 0 && d[2] == 0 && d[4] == 0 && d[5] == 0 && d[6] == 0 && d[8] == 0 && d[9] == 0 && d[10] == 0) {
+					continue; // zeroed slot: inactive particle
 				}
-				inst_color = Color(albedo.r * pc.r, albedo.g * pc.g, albedo.b * pc.b, albedo.a * pc.a);
-			}
-			GLfloat mat_diffuse[4] = { inst_color.r, inst_color.g, inst_color.b, inst_color.a };
-			glColor4f(inst_color.r, inst_color.g, inst_color.b, inst_color.a);
-			glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, mat_diffuse);
-			glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, mat_diffuse);
-
-			glBlendEquation(GL_FUNC_ADD);
-			if (blend_mode == RasterizerStorageGLFF::GLFF_BLEND_ADD) {
-				glEnable(GL_BLEND);
-				glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-			} else if (blend_mode == RasterizerStorageGLFF::GLFF_BLEND_MUL) {
-				glEnable(GL_BLEND);
-				glBlendFunc(GL_DST_COLOR, GL_ZERO);
-			} else if (inst_color.a < 0.999f) {
-				glEnable(GL_BLEND);
-				glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-			} else {
-				glDisable(GL_BLEND);
-			}
-
-			if (use_anim) {
-				float total = (float)(anim_h * anim_v);
-				float frame = Math::floor(d[stride - 4 + 2] * total);
-				if (anim_loop) {
-					frame = Math::fposmod(frame, total);
-				} else {
-					frame = CLAMP(frame, 0.0f, total - 1.0f);
-				}
-				float cell_u = Math::fposmod(frame, (float)anim_h) / anim_h;
-				float cell_v = Math::floor((frame + 0.5f) / anim_h) / anim_v;
-				_set_tex_matrix_scale(tex); // padding scale first (outermost)
-				glMatrixMode(GL_TEXTURE);
-				glTranslatef(cell_u, cell_v, 0.0f);
-				glScalef(1.0f / anim_h, 1.0f / anim_v, 1.0f);
-				glMatrixMode(GL_MODELVIEW);
-			}
-
-			for (int s = 0; s < mesh->surfaces.size(); s++) {
-				RasterizerStorageGLFF::Surface *surface = mesh->surfaces[s];
-				if (surface->vertex_count == 0) {
-					continue;
+				if ((int)_mm_vertices.size() + vcount > MM_BATCH_MAX_VERTICES) {
+					_flush_mm_batch(gl_primitive, want_normals, want_colors, textured);
 				}
 
-				glEnableClientState(GL_VERTEX_ARRAY);
-				PoolVector<Vector3>::Read vr = surface->vertices.read();
-				glVertexPointer(3, GL_FLOAT, 0, vr.ptr());
+				Basis inst_basis;
+				inst_basis.elements[0] = Vector3(d[0], d[1], d[2]);
+				inst_basis.elements[1] = Vector3(d[4], d[5], d[6]);
+				inst_basis.elements[2] = Vector3(d[8], d[9], d[10]);
+				Transform xform = p_instance->transform * Transform(inst_basis, Vector3(d[3], d[7], d[11]));
+				Color custom = _mm_instance_custom(mm, d);
+				if (transform_override) {
+					xform = _billboard_transform(xform, sp, p_cam_transform, p_cam_projection, custom.r);
+				}
+				real_t det = xform.basis.determinant();
+				// Inverse-transpose for normals; a degenerate (zero-scale)
+				// basis has none, and Basis::inverse() would print an error.
+				Basis normal_basis = Math::is_zero_approx(det) ? xform.basis : xform.basis.inverse().transposed();
+				bool mirrored = det < 0;
 
-				PoolVector<Vector3>::Read nr;
-				if (surface->has_normals) {
-					nr = surface->normals.read();
-					glEnableClientState(GL_NORMAL_ARRAY);
-					glNormalPointer(GL_FLOAT, 0, nr.ptr());
-				} else {
-					glDisableClientState(GL_NORMAL_ARRAY);
+				Color inst_color = albedo;
+				if (want_colors) {
+					inst_color = albedo * _mm_instance_color(mm, d);
 				}
 
-				PoolVector<Vector2>::Read ur;
-				if (tex && surface->has_uvs) {
-					if (!use_anim) {
-						_set_tex_matrix_scale(tex);
+				Vector2 cell_scale(1, 1), cell_ofs;
+				if (use_anim) {
+					float total = (float)(anim_h * anim_v);
+					float frame = Math::floor(custom.b * total);
+					frame = anim_loop ? Math::fposmod(frame, total) : CLAMP(frame, 0.0f, total - 1.0f);
+					cell_scale = Vector2(1.0f / anim_h, 1.0f / anim_v);
+					cell_ofs = Vector2(Math::fposmod(frame, (float)anim_h) / anim_h, Math::floor((frame + 0.5f) / anim_h) / anim_v);
+				}
+
+				uint32_t base = _mm_vertices.size();
+				for (int v = 0; v < vcount; v++) {
+					_mm_vertices.push_back(xform.xform(vr[v]));
+					if (want_normals) {
+						_mm_normals.push_back(normal_basis.xform(nr[v]));
 					}
-					ur = surface->uvs.read();
-					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-					glTexCoordPointer(2, GL_FLOAT, 0, ur.ptr());
-				} else {
-					glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+					if (want_colors) {
+						_mm_colors.push_back(surface->has_colors ? cr[v] * inst_color : inst_color);
+					}
+					if (textured) {
+						Vector2 uv = ur[v] * uv_scale + uv_offset;
+						_mm_uvs.push_back(uv * cell_scale + cell_ofs);
+					}
 				}
-				glDisableClientState(GL_COLOR_ARRAY);
+				for (int k = 0; k + 2 < icount; k += 3) {
+					uint32_t a, b, c;
+					if (surface->index_count > 0) {
+						if (index32) {
+							const uint32_t *ix = (const uint32_t *)ir.ptr();
+							a = ix[k];
+							b = ix[k + 1];
+							c = ix[k + 2];
+						} else {
+							const uint16_t *ix = (const uint16_t *)ir.ptr();
+							a = ix[k];
+							b = ix[k + 1];
+							c = ix[k + 2];
+						}
+					} else {
+						a = k;
+						b = k + 1;
+						c = k + 2;
+					}
+					// Mirrored instances: reverse the winding instead of the
+					// front face, since the whole batch shares one.
+					_mm_indices.push_back(base + a);
+					_mm_indices.push_back(base + (mirrored ? c : b));
+					_mm_indices.push_back(base + (mirrored ? b : c));
+				}
+			}
+			_flush_mm_batch(gl_primitive, want_normals, want_colors, textured);
+		} else {
+			// Per instance, arrays bound once.
+			glEnableClientState(GL_VERTEX_ARRAY);
+			glVertexPointer(3, GL_FLOAT, 0, vr.ptr());
+			if (surface->has_normals) {
+				glEnableClientState(GL_NORMAL_ARRAY);
+				glNormalPointer(GL_FLOAT, 0, nr.ptr());
+			} else {
+				glDisableClientState(GL_NORMAL_ARRAY);
+			}
+			if (textured) {
+				glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+				glTexCoordPointer(2, GL_FLOAT, 0, ur.ptr());
+				_set_tex_matrix_uv(tex, uv_scale, uv_offset);
+			} else {
+				glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+			}
+			glDisableClientState(GL_COLOR_ARRAY);
+			GLenum index_type = index32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
 
-				GLenum gl_primitive = _primitive_to_gl(surface->primitive);
+			for (int p = 0; p < visible; p++) {
+				const float *d = data + p * stride;
+				if (d[0] == 0 && d[1] == 0 && d[2] == 0 && d[4] == 0 && d[5] == 0 && d[6] == 0 && d[8] == 0 && d[9] == 0 && d[10] == 0) {
+					continue; // zeroed slot: inactive particle
+				}
+
+				Basis inst_basis;
+				inst_basis.elements[0] = Vector3(d[0], d[1], d[2]);
+				inst_basis.elements[1] = Vector3(d[4], d[5], d[6]);
+				inst_basis.elements[2] = Vector3(d[8], d[9], d[10]);
+				Transform xform = p_instance->transform * Transform(inst_basis, Vector3(d[3], d[7], d[11]));
+				Color custom = _mm_instance_custom(mm, d);
+				if (transform_override) {
+					xform = _billboard_transform(xform, sp, p_cam_transform, p_cam_projection, custom.r);
+				}
+
+				if (use_colors) {
+					Color c = albedo * _mm_instance_color(mm, d);
+					if (surface->has_colors) {
+						glEnableClientState(GL_COLOR_ARRAY);
+						glColorPointer(4, GL_FLOAT, 0, _surface_tinted_colors(surface, c));
+					} else {
+						glColor4f(c.r, c.g, c.b, c.a);
+					}
+				}
+
+				if (use_anim) {
+					float total = (float)(anim_h * anim_v);
+					float frame = Math::floor(custom.b * total);
+					frame = anim_loop ? Math::fposmod(frame, total) : CLAMP(frame, 0.0f, total - 1.0f);
+					_set_tex_matrix_scale(tex);
+					glMatrixMode(GL_TEXTURE);
+					glTranslatef(Math::fposmod(frame, (float)anim_h) / anim_h, Math::floor((frame + 0.5f) / anim_h) / anim_v, 0.0f);
+					glScalef(1.0f / anim_h, 1.0f / anim_v, 1.0f);
+					glTranslatef(uv_offset.x, uv_offset.y, 0.0f);
+					glScalef(uv_scale.x, uv_scale.y, 1.0f);
+					glMatrixMode(GL_MODELVIEW);
+				}
+
+				glPushMatrix();
+				GLfloat gl_model[16];
+				_load_transform_gl(xform, gl_model);
+				glMultMatrixf(gl_model);
+				_set_front_face_for(xform.basis);
 				if (surface->index_count > 0) {
-					GLenum index_type = (surface->vertex_count >= (1 << 16)) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-					PoolVector<uint8_t>::Read ir = surface->index_array.read();
 					glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
 				} else {
 					glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
 				}
+				glPopMatrix();
 			}
-
 			_restore_front_face();
-			glPopMatrix();
 		}
+
+		glDisableClientState(GL_COLOR_ARRAY);
+		glDisable(GL_COLOR_MATERIAL);
 	}
+
 	glDisable(GL_BLEND);
 	glDisable(GL_ALPHA_TEST);
+	glDisable(GL_TEXTURE_2D);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 	glEnable(GL_DEPTH_TEST);
+	glDepthMask(GL_TRUE);
 	_set_tex_matrix_scale(nullptr);
 }
+
 
 // ImmediateGeometry: each chunk drawn with client arrays, in the same pass
 // (opaque / translucent / on top) its material would put a mesh surface
@@ -3730,6 +3897,9 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 			} else if (inst->base_type == VS::INSTANCE_IMMEDIATE) {
 				AABB aabb = storage->immediate_get_aabb(inst->base);
 				center = inst->transform.xform(aabb.position + aabb.size * 0.5f);
+			} else if (inst->base_type == VS::INSTANCE_MULTIMESH) {
+				AABB aabb = storage->multimesh_get_aabb(inst->base);
+				center = inst->transform.xform(aabb.position + aabb.size * 0.5f);
 			}
 			// Negated so ascending sort = farthest first.
 			by_depth.push_back(Pair<float, int>(-cam_fwd.dot(center - cam_pos), i));
@@ -3746,6 +3916,10 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 			InstanceBase *instance = p_cull_result[pass == 1 ? back_to_front[i] : i];
 			if (instance->visible && instance->base_type == VS::INSTANCE_IMMEDIATE) {
 				_render_immediate_instance(storage, &light_setup, p_cam_transform, p_cam_projection, instance, pass, scene_lit);
+				continue;
+			}
+			if (instance->visible && instance->base_type == VS::INSTANCE_MULTIMESH) {
+				_render_multimesh_instance(storage, &light_setup, p_cam_transform, p_cam_projection, instance, pass, scene_lit, has_multitexture);
 				continue;
 			}
 			if (!instance->visible || instance->base_type != VS::INSTANCE_MESH) {
@@ -4432,14 +4606,6 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 			}
 		}
 	}
-
-	// godot-ports#45: real per-instance MultiMesh (CPUParticles/CPUParticles3D)
-	// rendering, including the CPU-computed billboard-matrix substitute --
-	// see _render_multimesh_instances()'s own header comment above for the
-	// full account. Placed alongside the main opaque/on-top passes (same
-	// ambient/ambient-restore state already active), before the shadow and
-	// glow passes so particles are visible in a glow capture too.
-	_render_multimesh_instances(storage, &light_setup, p_cam_transform, p_cam_projection, p_cull_result, p_cull_count, scene_lit ? 1 : 0);
 
 	// godot-ports#26: real stencil-shadow-volume pass + additive relight
 	// for the one primary shadow-casting DirectionalLight, if any. Must
