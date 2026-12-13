@@ -1283,25 +1283,50 @@ public:
 	}
 	virtual MMInterpolator *_multimesh_get_interpolator(RID p_multimesh) const { return nullptr; }
 
-	/* IMMEDIATE (stub -- editor/debug immediate-mode draw calls; low
-	   priority for Phase 1, revisit if editor gizmo work needs it) */
+	/* IMMEDIATE: ImmediateGeometry, kept as CPU-side chunks (same layout as
+	   GLES2) and drawn with client arrays by RasterizerSceneGLFF. */
 
-	struct Immediate : public RID_Data {};
+	struct Immediate : public Instantiable {
+		struct Chunk {
+			RID texture;
+			VS::PrimitiveType primitive;
+			Vector<Vector3> vertices;
+			Vector<Vector3> normals;
+			Vector<Color> colors;
+			Vector<Vector2> uvs;
+		};
+
+		List<Chunk> chunks;
+		bool building;
+		int mask;
+		AABB aabb;
+		RID material;
+
+		Immediate() {
+			building = false;
+			mask = 0;
+		}
+	};
 	mutable RID_Owner<Immediate> immediate_owner;
 
-	virtual RID immediate_create() { return immediate_owner.make_rid(memnew(Immediate)); }
-	virtual void immediate_begin(RID p_immediate, VS::PrimitiveType p_rimitive, RID p_texture = RID()) {}
-	virtual void immediate_vertex(RID p_immediate, const Vector3 &p_vertex) {}
-	virtual void immediate_normal(RID p_immediate, const Vector3 &p_normal) {}
-	virtual void immediate_tangent(RID p_immediate, const Plane &p_tangent) {}
-	virtual void immediate_color(RID p_immediate, const Color &p_color) {}
-	virtual void immediate_uv(RID p_immediate, const Vector2 &tex_uv) {}
-	virtual void immediate_uv2(RID p_immediate, const Vector2 &tex_uv) {}
-	virtual void immediate_end(RID p_immediate) {}
-	virtual void immediate_clear(RID p_immediate) {}
-	virtual void immediate_set_material(RID p_immediate, RID p_material) {}
-	virtual RID immediate_get_material(RID p_immediate) const { return RID(); }
-	virtual AABB immediate_get_aabb(RID p_immediate) const { return AABB(); }
+	// Current attributes, applied to each following immediate_vertex().
+	Vector3 chunk_normal;
+	Color chunk_color;
+	Vector2 chunk_uv;
+
+	virtual RID immediate_create();
+	virtual void immediate_begin(RID p_immediate, VS::PrimitiveType p_primitive, RID p_texture = RID());
+	virtual void immediate_vertex(RID p_immediate, const Vector3 &p_vertex);
+	virtual void immediate_normal(RID p_immediate, const Vector3 &p_normal);
+	virtual void immediate_tangent(RID p_immediate, const Plane &p_tangent);
+	virtual void immediate_color(RID p_immediate, const Color &p_color);
+	virtual void immediate_uv(RID p_immediate, const Vector2 &tex_uv);
+	virtual void immediate_uv2(RID p_immediate, const Vector2 &tex_uv);
+	virtual void immediate_end(RID p_immediate);
+	virtual void immediate_clear(RID p_immediate);
+	virtual void immediate_set_material(RID p_immediate, RID p_material);
+	virtual RID immediate_get_material(RID p_immediate) const;
+	virtual AABB immediate_get_aabb(RID p_immediate) const;
 
 	/* SKELETON. The 3D bone slots (bones/skeleton_bone_set_transform) are
 	   a stub never actually consulted for 3D skinning -- godot-ports#22
@@ -1568,6 +1593,8 @@ public:
 				return mesh_owner.getornull(p_base);
 			case VS::INSTANCE_MULTIMESH:
 				return multimesh_owner.getornull(p_base);
+			case VS::INSTANCE_IMMEDIATE:
+				return immediate_owner.getornull(p_base);
 			default:
 				return nullptr;
 		}

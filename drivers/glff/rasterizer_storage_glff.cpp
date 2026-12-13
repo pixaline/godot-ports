@@ -864,7 +864,120 @@ void RasterizerStorageGLFF::mesh_clear(RID p_mesh) {
 	mesh->instance_change_notify(true, true);
 }
 
+/* IMMEDIATE */
+
+RID RasterizerStorageGLFF::immediate_create() {
+	return immediate_owner.make_rid(memnew(Immediate));
+}
+
+void RasterizerStorageGLFF::immediate_begin(RID p_immediate, VS::PrimitiveType p_primitive, RID p_texture) {
+	Immediate *im = immediate_owner.getornull(p_immediate);
+	ERR_FAIL_COND(!im);
+	ERR_FAIL_COND(im->building);
+
+	Immediate::Chunk ic;
+	ic.texture = p_texture;
+	ic.primitive = p_primitive;
+	im->chunks.push_back(ic);
+	im->mask = 0;
+	im->building = true;
+}
+
+void RasterizerStorageGLFF::immediate_vertex(RID p_immediate, const Vector3 &p_vertex) {
+	Immediate *im = immediate_owner.getornull(p_immediate);
+	ERR_FAIL_COND(!im);
+	ERR_FAIL_COND(!im->building);
+
+	Immediate::Chunk *c = &im->chunks.back()->get();
+	if (c->vertices.empty() && im->chunks.size() == 1) {
+		im->aabb.position = p_vertex;
+		im->aabb.size = Vector3();
+	} else {
+		im->aabb.expand_to(p_vertex);
+	}
+
+	if (im->mask & VS::ARRAY_FORMAT_NORMAL) {
+		c->normals.push_back(chunk_normal);
+	}
+	if (im->mask & VS::ARRAY_FORMAT_COLOR) {
+		c->colors.push_back(chunk_color);
+	}
+	if (im->mask & VS::ARRAY_FORMAT_TEX_UV) {
+		c->uvs.push_back(chunk_uv);
+	}
+	im->mask |= VS::ARRAY_FORMAT_VERTEX;
+	c->vertices.push_back(p_vertex);
+}
+
+void RasterizerStorageGLFF::immediate_normal(RID p_immediate, const Vector3 &p_normal) {
+	Immediate *im = immediate_owner.getornull(p_immediate);
+	ERR_FAIL_COND(!im);
+	ERR_FAIL_COND(!im->building);
+	im->mask |= VS::ARRAY_FORMAT_NORMAL;
+	chunk_normal = p_normal;
+}
+
+void RasterizerStorageGLFF::immediate_tangent(RID p_immediate, const Plane &p_tangent) {
+	// No normal mapping in GLFF.
+}
+
+void RasterizerStorageGLFF::immediate_color(RID p_immediate, const Color &p_color) {
+	Immediate *im = immediate_owner.getornull(p_immediate);
+	ERR_FAIL_COND(!im);
+	ERR_FAIL_COND(!im->building);
+	im->mask |= VS::ARRAY_FORMAT_COLOR;
+	chunk_color = p_color;
+}
+
+void RasterizerStorageGLFF::immediate_uv(RID p_immediate, const Vector2 &tex_uv) {
+	Immediate *im = immediate_owner.getornull(p_immediate);
+	ERR_FAIL_COND(!im);
+	ERR_FAIL_COND(!im->building);
+	im->mask |= VS::ARRAY_FORMAT_TEX_UV;
+	chunk_uv = tex_uv;
+}
+
+void RasterizerStorageGLFF::immediate_uv2(RID p_immediate, const Vector2 &tex_uv) {
+	// UV2 is only used for lightmaps, which ImmediateGeometry can't have.
+}
+
+void RasterizerStorageGLFF::immediate_end(RID p_immediate) {
+	Immediate *im = immediate_owner.getornull(p_immediate);
+	ERR_FAIL_COND(!im);
+	ERR_FAIL_COND(!im->building);
+	im->building = false;
+	im->instance_change_notify(true, false);
+}
+
+void RasterizerStorageGLFF::immediate_clear(RID p_immediate) {
+	Immediate *im = immediate_owner.getornull(p_immediate);
+	ERR_FAIL_COND(!im);
+	ERR_FAIL_COND(im->building);
+	im->chunks.clear();
+	im->instance_change_notify(true, false);
+}
+
+void RasterizerStorageGLFF::immediate_set_material(RID p_immediate, RID p_material) {
+	Immediate *im = immediate_owner.getornull(p_immediate);
+	ERR_FAIL_COND(!im);
+	im->material = p_material;
+	im->instance_change_notify(false, true);
+}
+
+RID RasterizerStorageGLFF::immediate_get_material(RID p_immediate) const {
+	const Immediate *im = immediate_owner.getornull(p_immediate);
+	ERR_FAIL_COND_V(!im, RID());
+	return im->material;
+}
+
+AABB RasterizerStorageGLFF::immediate_get_aabb(RID p_immediate) const {
+	const Immediate *im = immediate_owner.getornull(p_immediate);
+	ERR_FAIL_COND_V(!im, AABB());
+	return im->aabb;
+}
+
 /* GENERIC */
+
 
 VS::InstanceType RasterizerStorageGLFF::get_base_type(RID p_rid) const {
 	if (mesh_owner.owns(p_rid)) {
@@ -916,6 +1029,7 @@ bool RasterizerStorageGLFF::free(RID p_rid) {
 		return true;
 	} else if (immediate_owner.owns(p_rid)) {
 		Immediate *im = immediate_owner.getornull(p_rid);
+		im->instance_remove_deps();
 		immediate_owner.free(p_rid);
 		memdelete(im);
 		return true;
