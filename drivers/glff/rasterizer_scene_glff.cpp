@@ -4242,6 +4242,19 @@ static void _draw_cube_reflection(RasterizerStorageGLFF::Surface *p_surface, GLe
 // guaranteed minimum) driven directly off RasterizerStorageGLFF::Light's
 // already-real color/type/param storage.
 void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, const int p_eye, bool p_cam_ortogonal, InstanceBase **p_cull_result, int p_cull_count, RID *p_light_cull_result, int p_light_cull_count, RID *p_reflection_probe_cull_result, int p_reflection_probe_cull_count, RID p_environment, RID p_shadow_atlas, RID p_reflection_atlas, RID p_reflection_probe, int p_reflection_probe_pass) {
+	// Rendering one face of a reflection probe: into the window's corner,
+	// scissored, copied into the probe's cube map at the end.
+	ReflectionProbeInstance *probe_render = nullptr;
+	if (p_reflection_probe.is_valid()) {
+		probe_render = reflection_probe_instance_owner.getornull(p_reflection_probe);
+		if (!probe_render || !probe_render->cube || p_reflection_probe_pass < 0 || p_reflection_probe_pass >= 6) {
+			return;
+		}
+		glViewport(0, 0, probe_render->size, probe_render->size);
+		glEnable(GL_SCISSOR_TEST);
+		glScissor(0, 0, probe_render->size, probe_render->size);
+	}
+
 	Color ambient_color(0, 0, 0, 1);
 	Environment *env = p_environment.is_valid() ? environment_owner.getornull(p_environment) : nullptr;
 	if (env) {
@@ -4315,7 +4328,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// A transparent_bg Viewport was already cleared to (0,0,0,0) by
 	// clear_render_target(); like GLES2, ignore the environment background
 	// (colour and sky) there so it stays transparent.
-	bool transparent_target = storage->is_current_target_transparent();
+	bool transparent_target = !probe_render && storage->is_current_target_transparent();
 	if (!transparent_target && env && (env->bg_mode == VS::ENV_BG_COLOR || env->bg_mode == VS::ENV_BG_CANVAS || env->bg_mode == VS::ENV_BG_COLOR_SKY)) {
 		glClearColor(env->bg_color.r, env->bg_color.g, env->bg_color.b, 1.0);
 		glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
@@ -4551,7 +4564,27 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 			// to the scene's own ambient_color once this instance's surfaces
 			// are done (see the matching restore at this loop's matrix_pushed
 			// cleanup below).
+			// Reflection probe for this instance: the first rendered one the
+			// engine paired with it (not while rendering a probe).
+			ReflectionProbeInstance *instance_probe = nullptr;
+			const RasterizerStorageGLFF::ReflectionProbe *instance_probe_data = nullptr;
+			if (!probe_render) {
+				for (int p = 0; p < instance->reflection_probe_instances.size(); p++) {
+					ReflectionProbeInstance *rpi = reflection_probe_instance_owner.getornull(instance->reflection_probe_instances[p]);
+					if (rpi && rpi->rendered && rpi->cube) {
+						instance_probe = rpi;
+						instance_probe_data = storage->reflection_probe_owner.getornull(rpi->probe);
+						break;
+					}
+				}
+			}
+
 			Color instance_ambient = ambient_color;
+			// Interior probes replace the environment's ambient light.
+			if (instance_probe_data && instance_probe_data->interior) {
+				float e = instance_probe_data->interior_ambient_energy;
+				instance_ambient = Color(instance_probe_data->interior_ambient.r * e, instance_probe_data->interior_ambient.g * e, instance_probe_data->interior_ambient.b * e, 1.0f);
+			}
 			if (instance->lightmap_capture_data.size() == 12) {
 				float r = 0, g = 0, b = 0;
 				for (int c = 0; c < 12; c++) {
@@ -5186,14 +5219,22 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 
 				// Sky reflection: an additive pass for surfaces whose
 				// reflection is visible (environment BRDF weight above 5%).
-				if (sky_reflection_cube && !surface_unshaded && surface->has_normals && mat && !mat->ff_active && shader && !shader->specular_disabled) {
-					Color weight = _env_specular_weight(mat, albedo) * env->bg_energy;
+				// A reflection probe replaces the sky (intensity instead of
+				// background energy; lookups in the probe's local space).
+				bool use_probe = instance_probe && instance_probe_data;
+				if ((use_probe || sky_reflection_cube) && !surface_unshaded && surface->has_normals && mat && !mat->ff_active && shader && !shader->specular_disabled) {
+					Color weight = _env_specular_weight(mat, albedo) * (use_probe ? instance_probe_data->intensity : env->bg_energy);
 					if (MAX(weight.r, MAX(weight.g, weight.b)) > 0.05f) {
 						if (has_multitexture) {
 							glActiveTexture(GL_TEXTURE0);
 							glClientActiveTexture(GL_TEXTURE0);
 						}
-						_draw_cube_reflection(surface, gl_primitive, sky_reflection_cube, sky_reflection_levels, p_cam_transform.basis, weight, albedo.a, mat->roughness);
+						if (use_probe) {
+							Basis to_probe = instance_probe->transform.basis.orthonormalized().transposed() * p_cam_transform.basis;
+							_draw_cube_reflection(surface, gl_primitive, instance_probe->cube, instance_probe->levels, to_probe, weight, albedo.a, mat->roughness);
+						} else {
+							_draw_cube_reflection(surface, gl_primitive, sky_reflection_cube, sky_reflection_levels, p_cam_transform.basis, weight, albedo.a, mat->roughness);
+						}
 						glDepthMask(surface_writes_depth ? GL_TRUE : GL_FALSE);
 					}
 				}
@@ -5264,11 +5305,20 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// correctly placed after every real 3D draw call for this frame and
 	// before the 2D canvas pass that runs after render_scene() returns.
 	_fog_end();
-	if (env && env->glow_enabled) {
+	if (env && env->glow_enabled && !probe_render) {
 		_draw_glow(_get_glow_amount(env), env->glow_blend_mode);
 	}
-	if (env && env->adjustments_enabled) {
+	if (env && env->adjustments_enabled && !probe_render) {
 		_draw_adjustments(env->adjustments_brightness, env->adjustments_contrast, storage->is_current_target_transparent());
+	}
+	if (probe_render) {
+		// Steps are -X, +X, -Y, +Y, -Z, +Z (VisualServerScene), as GLES2.
+		static const int face_of_step[6] = { 1, 0, 3, 2, 5, 4 };
+		glBindTexture(GL_TEXTURE_CUBE_MAP, probe_render->cube);
+		glCopyTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face_of_step[p_reflection_probe_pass], 0, 0, 0, 0, 0, probe_render->size, probe_render->size);
+		glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+		probe_render->faces_done |= 1 << p_reflection_probe_pass;
+		glDisable(GL_SCISSOR_TEST);
 	}
 
 	glDisableClientState(GL_VERTEX_ARRAY);
@@ -5290,6 +5340,63 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	glDisable(GL_CULL_FACE);
 }
 
+bool RasterizerSceneGLFF::reflection_probe_instance_needs_redraw(RID p_instance) {
+	ReflectionProbeInstance *rpi = reflection_probe_instance_owner.getornull(p_instance);
+	const RasterizerStorageGLFF::ReflectionProbe *probe = rpi ? storage->reflection_probe_owner.getornull(rpi->probe) : nullptr;
+	return probe && probe->update_mode == VS::REFLECTION_PROBE_UPDATE_ALWAYS;
+}
+
+// Cube map at the probe's resolution, capped to the window (faces are
+// rendered into its corner) and 256, mipmapped by the driver
+// (SGIS_generate_mipmap) when it can, for rough surfaces.
+bool RasterizerSceneGLFF::reflection_probe_instance_begin_render(RID p_instance, RID p_reflection_atlas) {
+	ReflectionProbeInstance *rpi = reflection_probe_instance_owner.getornull(p_instance);
+	if (!rpi || !reflection_probes_enabled) {
+		return false;
+	}
+	const RasterizerStorageGLFF::ReflectionProbe *probe = storage->reflection_probe_owner.getornull(rpi->probe);
+	if (!probe) {
+		return false;
+	}
+	Size2 window = OS::get_singleton()->get_window_size();
+	int limit = MIN(256, (int)MIN(window.width, window.height));
+	int size = 16;
+	while (size * 2 <= MIN(probe->resolution, limit)) {
+		size *= 2;
+	}
+	if (size > limit) {
+		return false;
+	}
+
+	if (!rpi->cube || rpi->size != size) {
+		if (!rpi->cube) {
+			glGenTextures(1, &rpi->cube);
+		}
+		rpi->size = size;
+		glBindTexture(GL_TEXTURE_CUBE_MAP, rpi->cube);
+		if (has_generate_mipmap) {
+			glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_GENERATE_MIPMAP_SGIS, GL_TRUE);
+		}
+		for (int f = 0; f < 6; f++) {
+			glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + f, 0, GL_RGB, size, size, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+		}
+		rpi->levels = 1;
+		if (has_generate_mipmap) {
+			for (int s = size; s > 1; s >>= 1) {
+				rpi->levels++;
+			}
+		}
+		glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MIN_FILTER, rpi->levels > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_CUBE_MAP, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+		RasterizerStorageGLFF::track_texture_mem(rpi->mem, RasterizerStorageGLFF::estimate_gl_mem(size, size, GL_RGB, rpi->levels > 1) * 6);
+	}
+	rpi->faces_done = 0;
+	return true;
+}
+
 bool RasterizerSceneGLFF::free(RID p_rid) {
 	if (shadow_atlas_owner.owns(p_rid)) {
 		memdelete(shadow_atlas_owner.getornull(p_rid));
@@ -5308,7 +5415,12 @@ bool RasterizerSceneGLFF::free(RID p_rid) {
 		reflection_atlas_owner.free(p_rid);
 		return true;
 	} else if (reflection_probe_instance_owner.owns(p_rid)) {
-		memdelete(reflection_probe_instance_owner.getornull(p_rid));
+		ReflectionProbeInstance *rpi = reflection_probe_instance_owner.getornull(p_rid);
+		if (rpi->cube) {
+			glDeleteTextures(1, &rpi->cube);
+			RasterizerStorageGLFF::track_texture_mem(rpi->mem, 0);
+		}
+		memdelete(rpi);
 		reflection_probe_instance_owner.free(p_rid);
 		return true;
 	} else if (gi_probe_instance_owner.owns(p_rid)) {
@@ -5350,6 +5462,7 @@ void RasterizerSceneGLFF::initialize() {
 		has_cube_map = (ext && strstr(ext, "GL_ARB_texture_cube_map") != nullptr) || major > 1 || (major == 1 && minor >= 3);
 	}
 	normalization_cube_tex = 0;
+	reflection_probes_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/reflection_probes", true) && has_cube_map && has_texgen_reflection_map;
 	sky_reflections_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/sky_reflections", true);
 	normal_maps_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/normal_maps", true) && has_multitexture && has_texture_env_combine && has_texture_env_dot3 && has_cube_map && max_texture_units >= DOT3_UNITS;
 	print_verbose(vformat("GLFF: normal maps %s.", normal_maps_enabled ? "on (Dot3)" : "off"));

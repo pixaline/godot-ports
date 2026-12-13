@@ -260,15 +260,45 @@ public:
 	virtual void reflection_atlas_set_size(RID p_ref_atlas, int p_size) {}
 	virtual void reflection_atlas_set_subdivision(RID p_ref_atlas, int p_subdiv) {}
 
-	struct ReflectionProbeInstance : public RID_Data {};
+	// Reflection probes: each face is rendered into the window's corner
+	// (no FBOs) and copied into a cube map (render_scene() with
+	// p_reflection_probe). Needs cube maps and reflection-map texgen.
+	struct ReflectionProbeInstance : public RID_Data {
+		RID probe;
+		Transform transform;
+		GLuint cube = 0;
+		int size = 0;
+		int levels = 1;
+		uint32_t faces_done = 0;
+		bool rendered = false;
+		uint64_t mem = 0;
+	};
 	mutable RID_Owner<ReflectionProbeInstance> reflection_probe_instance_owner;
-	virtual RID reflection_probe_instance_create(RID p_probe) { return reflection_probe_instance_owner.make_rid(memnew(ReflectionProbeInstance)); }
-	virtual void reflection_probe_instance_set_transform(RID p_instance, const Transform &p_transform) {}
+	bool reflection_probes_enabled;
+	virtual RID reflection_probe_instance_create(RID p_probe) {
+		ReflectionProbeInstance *rpi = memnew(ReflectionProbeInstance);
+		rpi->probe = p_probe;
+		return reflection_probe_instance_owner.make_rid(rpi);
+	}
+	virtual void reflection_probe_instance_set_transform(RID p_instance, const Transform &p_transform) {
+		ReflectionProbeInstance *rpi = reflection_probe_instance_owner.getornull(p_instance);
+		ERR_FAIL_COND(!rpi);
+		rpi->transform = p_transform;
+	}
 	virtual void reflection_probe_release_atlas_index(RID p_instance) {}
-	virtual bool reflection_probe_instance_needs_redraw(RID p_instance) { return false; }
-	virtual bool reflection_probe_instance_has_reflection(RID p_instance) { return false; }
-	virtual bool reflection_probe_instance_begin_render(RID p_instance, RID p_reflection_atlas) { return false; }
-	virtual bool reflection_probe_instance_postprocess_step(RID p_instance) { return true; }
+	virtual bool reflection_probe_instance_needs_redraw(RID p_instance);
+	virtual bool reflection_probe_instance_has_reflection(RID p_instance) {
+		ReflectionProbeInstance *rpi = reflection_probe_instance_owner.getornull(p_instance);
+		return rpi && rpi->rendered;
+	}
+	virtual bool reflection_probe_instance_begin_render(RID p_instance, RID p_reflection_atlas);
+	virtual bool reflection_probe_instance_postprocess_step(RID p_instance) {
+		ReflectionProbeInstance *rpi = reflection_probe_instance_owner.getornull(p_instance);
+		if (rpi && rpi->faces_done == 0x3F) {
+			rpi->rendered = true;
+		}
+		return true;
+	}
 
 	/* GI PROBE INSTANCE (stub -- dropped, see proposal §8.1) */
 

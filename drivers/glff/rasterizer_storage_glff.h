@@ -1787,32 +1787,88 @@ public:
 	virtual VS::LightBakeMode light_get_bake_mode(RID p_light) { return VS::LIGHT_BAKE_DISABLED; }
 	virtual uint64_t light_get_version(RID p_light) const { return 0; }
 
-	/* REFLECTION PROBE (stub -- dropped, see proposal §8.1) */
+	/* REFLECTION PROBE: stored for RasterizerSceneGLFF, which renders the
+	   probes into cube maps where the GPU has them (see
+	   reflection_probe_instance_begin_render()). */
 
-	struct ReflectionProbe : public RID_Data {};
+	struct ReflectionProbe : public Instantiable {
+		VS::ReflectionProbeUpdateMode update_mode = VS::REFLECTION_PROBE_UPDATE_ONCE;
+		int resolution = 128;
+		float intensity = 1.0f;
+		Color interior_ambient;
+		float interior_ambient_energy = 1.0f;
+		float interior_ambient_probe_contrib = 0.0f;
+		float max_distance = 0.0f;
+		Vector3 extents = Vector3(1, 1, 1);
+		Vector3 origin_offset;
+		bool interior = false;
+		bool box_projection = false;
+		bool enable_shadows = false;
+		uint32_t cull_mask = (1 << 20) - 1;
+	};
 	mutable RID_Owner<ReflectionProbe> reflection_probe_owner;
 
+#define GLFF_PROBE_SETTER(m_name, m_type, m_field, m_notify)                       \
+	virtual void reflection_probe_set_##m_name(RID p_probe, m_type p_value) {      \
+		ReflectionProbe *rp = reflection_probe_owner.getornull(p_probe);            \
+		ERR_FAIL_COND(!rp);                                                         \
+		rp->m_field = p_value;                                                      \
+		if (m_notify) {                                                             \
+			rp->instance_change_notify(true, false);                                \
+		}                                                                           \
+	}
+
 	virtual RID reflection_probe_create() { return reflection_probe_owner.make_rid(memnew(ReflectionProbe)); }
-	virtual void reflection_probe_set_update_mode(RID p_probe, VS::ReflectionProbeUpdateMode p_mode) {}
-	virtual void reflection_probe_set_resolution(RID p_probe, int p_resolution) {}
-	virtual void reflection_probe_set_intensity(RID p_probe, float p_intensity) {}
-	virtual void reflection_probe_set_interior_ambient(RID p_probe, const Color &p_ambient) {}
-	virtual void reflection_probe_set_interior_ambient_energy(RID p_probe, float p_energy) {}
-	virtual void reflection_probe_set_interior_ambient_probe_contribution(RID p_probe, float p_contrib) {}
-	virtual void reflection_probe_set_max_distance(RID p_probe, float p_distance) {}
-	virtual void reflection_probe_set_extents(RID p_probe, const Vector3 &p_extents) {}
-	virtual void reflection_probe_set_origin_offset(RID p_probe, const Vector3 &p_offset) {}
-	virtual void reflection_probe_set_as_interior(RID p_probe, bool p_enable) {}
-	virtual void reflection_probe_set_enable_box_projection(RID p_probe, bool p_enable) {}
-	virtual void reflection_probe_set_enable_shadows(RID p_probe, bool p_enable) {}
-	virtual void reflection_probe_set_cull_mask(RID p_probe, uint32_t p_layers) {}
-	virtual AABB reflection_probe_get_aabb(RID p_probe) const { return AABB(); }
-	virtual VS::ReflectionProbeUpdateMode reflection_probe_get_update_mode(RID p_probe) const { return VS::REFLECTION_PROBE_UPDATE_ONCE; }
-	virtual uint32_t reflection_probe_get_cull_mask(RID p_probe) const { return 0; }
-	virtual Vector3 reflection_probe_get_extents(RID p_probe) const { return Vector3(); }
-	virtual Vector3 reflection_probe_get_origin_offset(RID p_probe) const { return Vector3(); }
-	virtual float reflection_probe_get_origin_max_distance(RID p_probe) const { return 0; }
-	virtual bool reflection_probe_renders_shadows(RID p_probe) const { return false; }
+	GLFF_PROBE_SETTER(update_mode, VS::ReflectionProbeUpdateMode, update_mode, false)
+	GLFF_PROBE_SETTER(resolution, int, resolution, false)
+	GLFF_PROBE_SETTER(intensity, float, intensity, false)
+	GLFF_PROBE_SETTER(interior_ambient, const Color &, interior_ambient, false)
+	GLFF_PROBE_SETTER(interior_ambient_energy, float, interior_ambient_energy, false)
+	GLFF_PROBE_SETTER(interior_ambient_probe_contribution, float, interior_ambient_probe_contrib, false)
+	GLFF_PROBE_SETTER(max_distance, float, max_distance, true)
+	GLFF_PROBE_SETTER(extents, const Vector3 &, extents, true)
+	GLFF_PROBE_SETTER(origin_offset, const Vector3 &, origin_offset, true)
+	GLFF_PROBE_SETTER(as_interior, bool, interior, false)
+	GLFF_PROBE_SETTER(enable_box_projection, bool, box_projection, false)
+	GLFF_PROBE_SETTER(enable_shadows, bool, enable_shadows, false)
+	GLFF_PROBE_SETTER(cull_mask, uint32_t, cull_mask, false)
+#undef GLFF_PROBE_SETTER
+
+	virtual AABB reflection_probe_get_aabb(RID p_probe) const {
+		const ReflectionProbe *rp = reflection_probe_owner.getornull(p_probe);
+		ERR_FAIL_COND_V(!rp, AABB());
+		return AABB(-rp->extents, rp->extents * 2.0);
+	}
+	virtual VS::ReflectionProbeUpdateMode reflection_probe_get_update_mode(RID p_probe) const {
+		const ReflectionProbe *rp = reflection_probe_owner.getornull(p_probe);
+		ERR_FAIL_COND_V(!rp, VS::REFLECTION_PROBE_UPDATE_ONCE);
+		return rp->update_mode;
+	}
+	virtual uint32_t reflection_probe_get_cull_mask(RID p_probe) const {
+		const ReflectionProbe *rp = reflection_probe_owner.getornull(p_probe);
+		ERR_FAIL_COND_V(!rp, 0);
+		return rp->cull_mask;
+	}
+	virtual Vector3 reflection_probe_get_extents(RID p_probe) const {
+		const ReflectionProbe *rp = reflection_probe_owner.getornull(p_probe);
+		ERR_FAIL_COND_V(!rp, Vector3());
+		return rp->extents;
+	}
+	virtual Vector3 reflection_probe_get_origin_offset(RID p_probe) const {
+		const ReflectionProbe *rp = reflection_probe_owner.getornull(p_probe);
+		ERR_FAIL_COND_V(!rp, Vector3());
+		return rp->origin_offset;
+	}
+	virtual float reflection_probe_get_origin_max_distance(RID p_probe) const {
+		const ReflectionProbe *rp = reflection_probe_owner.getornull(p_probe);
+		ERR_FAIL_COND_V(!rp, 0);
+		return rp->max_distance;
+	}
+	virtual bool reflection_probe_renders_shadows(RID p_probe) const {
+		const ReflectionProbe *rp = reflection_probe_owner.getornull(p_probe);
+		ERR_FAIL_COND_V(!rp, false);
+		return rp->enable_shadows;
+	}
 
 	virtual void instance_add_skeleton(RID p_skeleton, RasterizerScene::InstanceBase *p_instance) {}
 	virtual void instance_remove_skeleton(RID p_skeleton, RasterizerScene::InstanceBase *p_instance) {}
@@ -1828,6 +1884,8 @@ public:
 				return multimesh_owner.getornull(p_base);
 			case VS::INSTANCE_IMMEDIATE:
 				return immediate_owner.getornull(p_base);
+			case VS::INSTANCE_REFLECTION_PROBE:
+				return reflection_probe_owner.getornull(p_base);
 			default:
 				return nullptr;
 		}

@@ -1398,6 +1398,7 @@ bool RasterizerStorageGLFF::free(RID p_rid) {
 		return true;
 	} else if (reflection_probe_owner.owns(p_rid)) {
 		ReflectionProbe *r = reflection_probe_owner.getornull(p_rid);
+		r->instance_remove_deps();
 		reflection_probe_owner.free(p_rid);
 		memdelete(r);
 		return true;
