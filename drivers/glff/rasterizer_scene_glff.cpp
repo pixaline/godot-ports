@@ -476,6 +476,39 @@ static const Color *_surface_tinted_colors(RasterizerStorageGLFF::Surface *p_sur
 	return p_surface->colors_tinted.ptr();
 }
 
+// SpatialMaterial Distance Fade (Pixel Alpha): alpha from the distance
+// between the camera and p_center, smoothstep(min, max, d). GLES2 does it
+// per pixel; per object is close for anything but very large meshes.
+static float _distance_fade_alpha(const RasterizerStorageGLFF::Material *p_mat, const RasterizerStorageGLFF::Shader *p_shader, const Vector3 &p_center, const Vector3 &p_cam_pos) {
+	if (!p_mat || !p_shader || p_mat->ff_active || !p_shader->distance_fade_alpha) {
+		return 1.0f;
+	}
+	float fade_min = 0.0f, fade_max = 10.0f;
+	const Map<StringName, Variant>::Element *E = p_mat->params.find("distance_fade_min");
+	if (E) {
+		fade_min = E->get();
+	}
+	E = p_mat->params.find("distance_fade_max");
+	if (E) {
+		fade_max = E->get();
+	}
+	return CLAMP(Math::smoothstep(fade_min, fade_max, p_center.distance_to(p_cam_pos)), 0.0f, 1.0f);
+}
+
+// Depth writes for a surface, from render_mode depth_draw_* (default:
+// opaque surfaces only).
+static bool _surface_writes_depth(const RasterizerStorageGLFF::Shader *p_shader, bool p_translucent) {
+	RasterizerStorageGLFF::Shader::DepthDrawMode mode = p_shader ? p_shader->depth_draw_mode : RasterizerStorageGLFF::Shader::DEPTH_DRAW_OPAQUE;
+	switch (mode) {
+		case RasterizerStorageGLFF::Shader::DEPTH_DRAW_ALWAYS:
+			return true;
+		case RasterizerStorageGLFF::Shader::DEPTH_DRAW_NEVER:
+			return false;
+		default:
+			return !p_translucent;
+	}
+}
+
 static bool _surface_is_translucent(const RasterizerStorageGLFF::Material *p_mat, const RasterizerStorageGLFF::Shader *p_shader, const RasterizerStorageGLFF::Surface *p_surface) {
 	if (p_mat && p_mat->ff_active) {
 		return p_mat->ff_blend_mode != RasterizerStorageGLFF::GLFF_BLEND_MIX || p_mat->albedo.a < 0.999f;
@@ -484,6 +517,9 @@ static bool _surface_is_translucent(const RasterizerStorageGLFF::Material *p_mat
 		return true;
 	}
 	if (p_mat && p_mat->albedo.a < 0.999f) {
+		return true;
+	}
+	if (p_shader && p_shader->distance_fade_alpha) {
 		return true;
 	}
 	return p_shader && p_shader->alpha_from_vertex_color && p_surface->has_colors;
@@ -2767,6 +2803,9 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 			if (surface_on_top || surface_unshaded || _surface_is_translucent(mat, shader, surface)) {
 				continue; // matches the base pass's own pass==0/!surface_unshaded gating
 			}
+			if (shader && !(mat && mat->ff_active) && shader->shadows_disabled) {
+				continue; // fully lit in the base pass already
+			}
 
 			// godot-ports#26 bugfix: this pass used to hardcode
 			// glCullFace(GL_BACK) for every surface regardless of its real
@@ -3318,7 +3357,8 @@ static void _render_immediate_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 	} else {
 		glDisable(GL_BLEND);
 	}
-	glDepthMask(translucent ? GL_FALSE : GL_TRUE);
+	glDepthMask(_surface_writes_depth(ff ? nullptr : shader, translucent) ? GL_TRUE : GL_FALSE);
+	glLineWidth((mat && !ff) ? MAX(1.0f, mat->line_width) : 1.0f);
 	if (on_top) {
 		glDisable(GL_DEPTH_TEST);
 	} else {
@@ -3744,6 +3784,10 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				}
 
 				Color albedo = mat ? mat->albedo : Color(1, 1, 1, 1);
+				if (shader && shader->distance_fade_alpha) {
+					AABB aabb = storage->mesh_get_aabb(instance->base, RID());
+					albedo.a *= _distance_fade_alpha(mat, shader, instance->transform.xform(aabb.position + aabb.size * 0.5f), p_cam_transform.origin);
+				}
 				RasterizerStorageGLFF::Texture *tex = (mat && mat->albedo_texture.is_valid()) ? storage->texture_owner.getornull(mat->albedo_texture) : nullptr;
 				if (tex) {
 					// resolve ViewportTexture proxies (e.g. a SubViewport used as
@@ -3855,7 +3899,8 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				} else {
 					glDisable(GL_BLEND);
 				}
-				glDepthMask(surface_translucent ? GL_FALSE : GL_TRUE);
+				bool surface_writes_depth = _surface_writes_depth(mat && mat->ff_active ? nullptr : shader, surface_translucent);
+				glDepthMask(surface_writes_depth ? GL_TRUE : GL_FALSE);
 
 				// Per-material cull mode override (default is the GL_BACK set
 				// once per-frame above). Unshaded surfaces (editor gizmos,
@@ -3904,6 +3949,13 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 					glDisable(GL_LIGHTING);
 				} else if (scene_lit) {
 					glEnable(GL_LIGHTING);
+				}
+				// render_mode shadows_disabled: the stencil-shadowed light
+				// isn't left to the relight pass, it's drawn here.
+				if (light_setup.suppressed_slot >= 0 && !surface_unshaded) {
+					int slot = light_setup.suppressed_slot;
+					bool own_light = shader && !(mat && mat->ff_active) && shader->shadows_disabled;
+					light_setup._set_slot_enabled(slot, own_light && (light_setup.dir_cull_mask[slot] & instance->layer_mask));
 				}
 
 				glEnableClientState(GL_VERTEX_ARRAY);
@@ -4037,13 +4089,44 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				if (surface->primitive == VS::PRIMITIVE_POINTS) {
 					glPointSize((mat && !mat->ff_active) ? MAX(1.0f, mat->point_size) : 1.0f);
 				}
+				if (surface->primitive == VS::PRIMITIVE_LINES || surface->primitive == VS::PRIMITIVE_LINE_STRIP || surface->primitive == VS::PRIMITIVE_LINE_LOOP) {
+					glLineWidth((mat && !mat->ff_active) ? MAX(1.0f, mat->line_width) : 1.0f);
+				}
 
-				if (surface->index_count > 0) {
+				{
+					PoolVector<uint8_t>::Read ir;
 					GLenum index_type = (surface->vertex_count >= (1 << 16)) ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
-					PoolVector<uint8_t>::Read ir = surface->index_array.read();
-					glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
-				} else {
-					glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
+					if (surface->index_count > 0) {
+						ir = surface->index_array.read();
+					}
+
+					// depth_draw_alpha_prepass: depth for the opaque parts
+					// first (alpha >= 0.99, as GLES2), so the blended draw
+					// sorts against itself.
+					if (pass == 1 && shader && !(mat && mat->ff_active) && shader->depth_draw_mode == RasterizerStorageGLFF::Shader::DEPTH_DRAW_ALPHA_PREPASS) {
+						glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+						glDepthMask(GL_TRUE);
+						glEnable(GL_ALPHA_TEST);
+						glAlphaFunc(GL_GEQUAL, 0.99f);
+						if (surface->index_count > 0) {
+							glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
+						} else {
+							glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
+						}
+						glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+						glDepthMask(surface_writes_depth ? GL_TRUE : GL_FALSE);
+						if (effective_use_alpha_scissor && mat) {
+							glAlphaFunc(GL_GREATER, mat->alpha_scissor_threshold);
+						} else {
+							glDisable(GL_ALPHA_TEST);
+						}
+					}
+
+					if (surface->index_count > 0) {
+						glff_draw_elements(gl_primitive, surface->index_count, index_type, ir.ptr());
+					} else {
+						glff_draw_arrays(gl_primitive, 0, surface->vertex_count);
+					}
 				}
 
 	// godot-ports#23: baked lightmap modulation, a second draw

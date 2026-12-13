@@ -360,6 +360,19 @@ public:
 		// RasterizerSceneGLFF's _billboard_transform().
 		bool billboard_keep_scale;
 		bool fixed_size;
+		// render_mode depth_draw_*.
+		enum DepthDrawMode {
+			DEPTH_DRAW_OPAQUE,
+			DEPTH_DRAW_ALWAYS,
+			DEPTH_DRAW_NEVER,
+			DEPTH_DRAW_ALPHA_PREPASS,
+		};
+		DepthDrawMode depth_draw_mode;
+		// render_mode shadows_disabled: not darkened by the stencil shadow.
+		bool shadows_disabled;
+		// SpatialMaterial Distance Fade "Pixel Alpha", applied per object
+		// (dither modes generate no code on low-end renderers, GLES2 included).
+		bool distance_fade_alpha;
 		String code;
 		// Uniform declarations, parsed with the engine's ShaderLanguage
 		// only so ShaderMaterial can list/get/set its params. Never used
@@ -367,6 +380,10 @@ public:
 		Map<StringName, ShaderLanguage::ShaderNode::Uniform> uniforms;
 
 		Shader() {
+			reset_flags();
+		}
+		// Flags back to defaults before parsing new code.
+		void reset_flags() {
 			cull_mode = GLFF_CULL_BACK;
 			blend_mode = GLFF_BLEND_MIX;
 			unshaded = false;
@@ -382,6 +399,9 @@ public:
 			billboard_mode = BILLBOARD_DISABLED;
 			billboard_keep_scale = false;
 			fixed_size = false;
+			depth_draw_mode = DEPTH_DRAW_OPAQUE;
+			shadows_disabled = false;
+			distance_fade_alpha = false;
 		}
 	};
 	mutable RID_Owner<Shader> shader_owner;
@@ -394,17 +414,20 @@ public:
 		Shader *s = shader_owner.getornull(p_shader);
 		ERR_FAIL_COND(!s);
 		s->code = p_code;
+		s->reset_flags();
 		_shader_parse_uniforms(s);
 
 		// Pull out just the "render_mode a,b,c;" line's token list --
 		// everything else in p_code (uniform decls, vertex()/fragment()
 		// function bodies) is real GLSL this backend never compiles.
+		// No render_mode line: no tokens, but the body markers below still
+		// apply (hand-written shaders).
 		int rm_pos = p_code.find("render_mode");
-		if (rm_pos == -1) {
-			return;
+		String tokens;
+		if (rm_pos != -1) {
+			int semi_pos = p_code.find(";", rm_pos);
+			tokens = semi_pos == -1 ? p_code.substr(rm_pos + 11) : p_code.substr(rm_pos + 11, semi_pos - (rm_pos + 11));
 		}
-		int semi_pos = p_code.find(";", rm_pos);
-		String tokens = semi_pos == -1 ? p_code.substr(rm_pos + 11) : p_code.substr(rm_pos + 11, semi_pos - (rm_pos + 11));
 
 		if (tokens.find("cull_front") != -1) {
 			s->cull_mode = GLFF_CULL_FRONT;
@@ -428,6 +451,16 @@ public:
 		s->depth_test_disabled = tokens.find("depth_test_disable") != -1;
 		s->ambient_light_disabled = tokens.find("ambient_light_disabled") != -1;
 		s->specular_disabled = tokens.find("specular_disabled") != -1;
+		s->shadows_disabled = tokens.find("shadows_disabled") != -1;
+		if (tokens.find("depth_draw_always") != -1) {
+			s->depth_draw_mode = Shader::DEPTH_DRAW_ALWAYS;
+		} else if (tokens.find("depth_draw_never") != -1) {
+			s->depth_draw_mode = Shader::DEPTH_DRAW_NEVER;
+		} else if (tokens.find("depth_draw_alpha_prepass") != -1) {
+			s->depth_draw_mode = Shader::DEPTH_DRAW_ALPHA_PREPASS;
+		} else {
+			s->depth_draw_mode = Shader::DEPTH_DRAW_OPAQUE;
+		}
 
 		// Body-marker detection (see the Shader struct comment above) --
 		// deliberately exact, whole-fragment substrings from this fork's
@@ -440,6 +473,7 @@ public:
 		s->world_vertex_coords = tokens.find("world_vertex_coords") != -1;
 		s->use_alpha_scissor = p_code.find("ALPHA_SCISSOR=alpha_scissor_threshold;") != -1;
 		s->emission_enabled = p_code.find("uniform vec4 emission : hint_color;") != -1;
+		s->distance_fade_alpha = p_code.find("ALPHA *= clamp(smoothstep(distance_fade_min, distance_fade_max, length(VERTEX)), 0.0, 1.0);") != -1;
 
 		// godot-ports#45: billboard_mode, same body-marker technique --
 		// each mode's own real, distinguishing generated-code fragment
@@ -577,6 +611,9 @@ public:
 		// this value. Applied in render_scene()'s main draw loop,
 		// immediately before any PRIMITIVE_POINTS draw call.
 		float point_size;
+		// SpatialMaterial line_width (material_set_line_width()), for
+		// line primitives.
+		float line_width;
 
 		// Every param as set, so material_get_param() round-trips like
 		// GLES2 (ShaderMaterial get/set_shader_param, shader_param/*).
@@ -590,6 +627,7 @@ public:
 			roughness = 1.0;
 			alpha_scissor_threshold = 0.5;
 			point_size = 1.0;
+			line_width = 1.0;
 			ff_active = false;
 			for (int i = 0; i < FF_TEXTURE_UNIT_MAX; i++) {
 				ff_env_mode[i] = 0;
@@ -714,7 +752,11 @@ public:
 		}
 		return Variant();
 	}
-	virtual void material_set_line_width(RID p_material, float p_width) {}
+	virtual void material_set_line_width(RID p_material, float p_width) {
+		Material *m = material_owner.getornull(p_material);
+		ERR_FAIL_COND(!m);
+		m->line_width = p_width;
+	}
 	virtual void material_set_next_pass(RID p_material, RID p_next_material) {}
 	virtual bool material_is_animated(RID p_material) { return false; }
 	virtual bool material_casts_shadows(RID p_material) { return false; }
