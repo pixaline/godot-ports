@@ -139,6 +139,9 @@ def configure(env):
         # little-endian, as virtually all real-world Godot files are)
         # gets loaded raw, corrupting every int/float array value.
         env.Append(CPPDEFINES=["BIG_ENDIAN_ENABLED"])
+        # Do not use UNIX03 symbols on 10.4
+        if osx_version == "10.4":
+            env.Append(CPPDEFINES=[("__DARWIN_UNIX03", 0)])
         if arch in ["ppc", "ppc64"] and env["ppc_cpu"] != "generic":
             if arch == "ppc64" and env["ppc_cpu"] == "g4":
                 print("ppc_cpu=g4 can't be used with arch=ppc64 (64-bit PowerPC Macs are all G5).")
