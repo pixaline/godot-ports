@@ -272,6 +272,8 @@ void MeshInstance::_initialize_skinning(bool p_force_reset, bool p_call_attach_s
 					if (software_skinning_flags & SoftwareSkinning::FLAG_TRANSFORM_NORMALS) {
 						ERR_CONTINUE(0 == (format & Mesh::ARRAY_FORMAT_NORMAL));
 						format &= ~Mesh::ARRAY_COMPRESS_NORMAL;
+						// _update_skinning() reads and writes normals/tangents as plain Vector3.
+						format &= ~Mesh::ARRAY_FLAG_USE_OCTAHEDRAL_COMPRESSION;
 
 						read_arrays[Mesh::ARRAY_NORMAL] = write_arrays[Mesh::ARRAY_NORMAL];
 

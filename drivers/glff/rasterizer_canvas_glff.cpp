@@ -756,7 +756,19 @@ void RasterizerCanvasGLFF::render_batches(Item *p_current_clip, bool &r_reclip, 
 					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
 					glTexCoordPointer(2, GL_FLOAT, 0, uvs);
 					glDisableClientState(GL_COLOR_ARRAY);
+
+					// Tiled rect on a texture imported without Repeat: wrap
+					// for this draw only, as GLES2 does.
+					const bool untile = tex && (r->flags & CANVAS_RECT_TILE) && !(tex->flags & VS::TEXTURE_FLAG_REPEAT);
+					if (untile) {
+						glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+						glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+					}
 					glff_canvas_draw_arrays(GL_TRIANGLE_FAN, 0, 4);
+					if (untile) {
+						glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+						glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+					}
 				} break;
 
 				case Item::Command::TYPE_NINEPATCH: {
