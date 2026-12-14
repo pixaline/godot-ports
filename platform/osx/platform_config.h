@@ -64,8 +64,8 @@
 #define GLES3_INCLUDE_H "thirdparty/glad/glad/glad.h"
 #define GLES2_INCLUDE_H "thirdparty/glad/glad/glad.h"
 #else
-#define GLES3_INCLUDE_H "platform/osx/glfixes.h"
-#define GLES2_INCLUDE_H "platform/osx/glfixes.h"
+#define GLES3_INCLUDE_H "platform/osx/gl_legacy_osx.h"
+#define GLES2_INCLUDE_H "platform/osx/gl_legacy_osx.h"
 #endif
 
 #ifdef MAC_OS_X_10_6_FEATURES

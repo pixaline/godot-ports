@@ -6400,7 +6400,7 @@ void RasterizerStorageGLES2::initialize() {
 	// Check for multisample support
 	config.multisample_supported = config.extensions.has("GL_EXT_framebuffer_multisample") || config.extensions.has("GL_EXT_multisampled_render_to_texture") || config.extensions.has("GL_APPLE_framebuffer_multisample");
 #if defined(GLES_OVER_GL) && !defined(GLAD_ENABLED)
-#ifdef GLFIXES_NO_MSAA
+#ifdef GL_LEGACY_OSX_NO_MSAA
 	config.multisample_supported = false;
 #else
 	// The MSAA resolve uses glBlitFramebuffer, which isn't core in legacy GL.
