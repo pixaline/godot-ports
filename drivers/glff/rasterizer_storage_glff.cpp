@@ -211,7 +211,7 @@ bool RasterizerStorageGLFF::surface_ensure_vbo(Surface *p_surface) {
 	uint32_t sizes[5] = {
 		(uint32_t)(n * sizeof(Vector3)),
 		(uint32_t)(p_surface->normals.size() * sizeof(Vector3)),
-		(uint32_t)(p_surface->colors.size() * sizeof(Color)),
+		0, // colours are always drawn from client arrays (tinted)
 		(uint32_t)(p_surface->uvs.size() * sizeof(Vector2)),
 		(uint32_t)(p_surface->uv2.size() * sizeof(Vector2)),
 	};
@@ -233,10 +233,6 @@ bool RasterizerStorageGLFF::surface_ensure_vbo(Surface *p_surface) {
 	if (sizes[GLFF_ARRAY_NORMAL]) {
 		PoolVector<Vector3>::Read r = p_surface->normals.read();
 		glBufferSubData(GL_ARRAY_BUFFER, p_surface->vbo_offset[GLFF_ARRAY_NORMAL], sizes[GLFF_ARRAY_NORMAL], r.ptr());
-	}
-	if (sizes[GLFF_ARRAY_COLOR]) {
-		PoolVector<Color>::Read r = p_surface->colors.read();
-		glBufferSubData(GL_ARRAY_BUFFER, p_surface->vbo_offset[GLFF_ARRAY_COLOR], sizes[GLFF_ARRAY_COLOR], r.ptr());
 	}
 	if (sizes[GLFF_ARRAY_UV]) {
 		PoolVector<Vector2>::Read r = p_surface->uvs.read();
@@ -1058,13 +1054,10 @@ void RasterizerStorageGLFF::_decode_surface_arrays(Surface *surface) {
 	surface->has_uv2 = (p_format & VS::ARRAY_FORMAT_TEX_UV2) != 0;
 	surface->has_tangents = (p_format & VS::ARRAY_FORMAT_TANGENT) && surface->has_normals;
 	surface->dot3_light_valid = false;
-	if (surface->has_tangents) {
-		surface->tangents.resize(p_vertex_count);
-		surface->bitangents.resize(p_vertex_count);
-	} else {
-		surface->tangents.clear();
-		surface->bitangents.clear();
-	}
+	surface->dot3_light.clear();
+	surface->tangents.clear();
+	surface->tangent_signs.clear();
+	surface->tangents_decoded = false;
 
 	if (!(p_vertex_count > 0 && (p_format & VS::ARRAY_FORMAT_VERTEX))) {
 		return;
@@ -1085,7 +1078,7 @@ void RasterizerStorageGLFF::_decode_surface_arrays(Surface *surface) {
 		surface->normals.resize(p_vertex_count);
 		nw = surface->normals.write();
 	}
-	PoolVector<Color>::Write cw;
+	PoolVector<uint32_t>::Write cw;
 	if (surface->has_colors) {
 		surface->colors.resize(p_vertex_count);
 		cw = surface->colors.write();
@@ -1137,40 +1130,14 @@ void RasterizerStorageGLFF::_decode_surface_arrays(Surface *surface) {
 			}
 		}
 
-		if (surface->has_tangents) {
-			const uint8_t *tptr = base + offsets[VS::ARRAY_TANGENT] + i * strides[VS::ARRAY_TANGENT];
-			Vector3 t;
-			float sign = 1.0f;
-			if (p_format & VS::ARRAY_FLAG_USE_OCTAHEDRAL_COMPRESSION) {
-				Vector2 oct;
-				if ((p_format & VS::ARRAY_COMPRESS_TANGENT) && normal_packed_byte) {
-					const int8_t *b = (const int8_t *)tptr;
-					oct = Vector2(b[0] / 127.0f, b[1] / 127.0f);
-				} else {
-					const int16_t *s16 = (const int16_t *)tptr;
-					oct = Vector2(s16[0] / 32767.0f, s16[1] / 32767.0f);
-				}
-				t = VisualServer::oct_to_tangent(oct, &sign);
-			} else if (p_format & VS::ARRAY_COMPRESS_TANGENT) {
-				const int8_t *b = (const int8_t *)tptr;
-				t = Vector3(b[0] / 127.0f, b[1] / 127.0f, b[2] / 127.0f);
-				sign = b[3] < 0 ? -1.0f : 1.0f;
-			} else {
-				const float *f = (const float *)tptr;
-				t = Vector3(f[0], f[1], f[2]);
-				sign = f[3] < 0 ? -1.0f : 1.0f;
-			}
-			surface->tangents.write[i] = t;
-			surface->bitangents.write[i] = nw[i].cross(t) * sign;
-		}
 
 		if (surface->has_colors) {
 			const uint8_t *cptr = base + offsets[VS::ARRAY_COLOR] + i * strides[VS::ARRAY_COLOR];
 			if (p_format & VS::ARRAY_COMPRESS_COLOR) {
-				cw[i] = Color(cptr[0] / 255.0f, cptr[1] / 255.0f, cptr[2] / 255.0f, cptr[3] / 255.0f);
+				memcpy(&cw[i], cptr, 4);
 			} else {
 				const float *f = (const float *)cptr;
-				cw[i] = Color(f[0], f[1], f[2], f[3]);
+				cw[i] = glff_pack_rgba8(Color(f[0], f[1], f[2], f[3]));
 			}
 		}
 
@@ -1223,14 +1190,64 @@ void RasterizerStorageGLFF::mesh_add_surface(RID p_mesh, uint32_t p_format, VS::
 	mesh->instance_change_notify(true, true);
 }
 
+bool RasterizerStorageGLFF::surface_ensure_tangents(Surface *surface) {
+	if (!surface->has_tangents) {
+		return false;
+	}
+	if (surface->tangents_decoded) {
+		return true;
+	}
+	surface->tangents_decoded = true;
+	uint32_t p_format = surface->format;
+	int count = surface->vertex_count;
+	if (count <= 0 || surface->normals.size() != count) {
+		surface->has_tangents = false;
+		return false;
+	}
+	uint32_t offsets[VS::ARRAY_MAX];
+	uint32_t strides[VS::ARRAY_MAX];
+	_mesh_surface_make_offsets(p_format, count, offsets, strides);
+	bool normal_packed_byte = (p_format & VS::ARRAY_FLAG_USE_OCTAHEDRAL_COMPRESSION) && (p_format & VS::ARRAY_COMPRESS_NORMAL) && (p_format & VS::ARRAY_FORMAT_TANGENT) && (p_format & VS::ARRAY_COMPRESS_TANGENT);
+	PoolVector<uint8_t>::Read r = surface->array.read();
+	const uint8_t *base = r.ptr();
+	surface->tangents.resize(count);
+	surface->tangent_signs.resize(count);
+	for (int i = 0; i < count; i++) {
+		const uint8_t *tptr = base + offsets[VS::ARRAY_TANGENT] + i * strides[VS::ARRAY_TANGENT];
+		Vector3 t;
+		float sign = 1.0f;
+		if (p_format & VS::ARRAY_FLAG_USE_OCTAHEDRAL_COMPRESSION) {
+			Vector2 oct;
+			if ((p_format & VS::ARRAY_COMPRESS_TANGENT) && normal_packed_byte) {
+				const int8_t *b = (const int8_t *)tptr;
+				oct = Vector2(b[0] / 127.0f, b[1] / 127.0f);
+			} else {
+				const int16_t *s16 = (const int16_t *)tptr;
+				oct = Vector2(s16[0] / 32767.0f, s16[1] / 32767.0f);
+			}
+			t = VisualServer::oct_to_tangent(oct, &sign);
+		} else if (p_format & VS::ARRAY_COMPRESS_TANGENT) {
+			const int8_t *b = (const int8_t *)tptr;
+			t = Vector3(b[0] / 127.0f, b[1] / 127.0f, b[2] / 127.0f);
+			sign = b[3] < 0 ? -1.0f : 1.0f;
+		} else {
+			const float *f = (const float *)tptr;
+			t = Vector3(f[0], f[1], f[2]);
+			sign = f[3] < 0 ? -1.0f : 1.0f;
+		}
+		surface->tangents.write[i] = t;
+		surface->tangent_signs.write[i] = sign;
+	}
+	return true;
+}
+
 // Blend shapes. Each shape is a full vertex array with the surface's
-// format and layout; only positions, normals and tangents are blended
-// (like GLES2). Weights live on the Mesh, so all instances of one mesh
+// format and layout; positions and normals are blended (GLES2 also blends
+// tangents; here the bitangent follows the blended normal). Weights live on the Mesh, so all instances of one mesh
 // share them, as in GLES2.
 void RasterizerStorageGLFF::_decode_blend_shapes(Surface *surface) {
 	surface->blend_vertices.clear();
 	surface->blend_normals.clear();
-	surface->blend_tangents.clear();
 	surface->blend_applied = false;
 
 	uint32_t p_format = surface->format;
@@ -1253,13 +1270,10 @@ void RasterizerStorageGLFF::_decode_blend_shapes(Surface *surface) {
 		PoolVector<uint8_t>::Read r = data.read();
 		const uint8_t *base = r.ptr();
 
-		Vector<Vector3> v, n, t;
+		Vector<Vector3> v, n;
 		v.resize(count);
 		if (surface->has_normals) {
 			n.resize(count);
-		}
-		if (surface->has_tangents) {
-			t.resize(count);
 		}
 
 		for (int i = 0; i < count; i++) {
@@ -1293,32 +1307,10 @@ void RasterizerStorageGLFF::_decode_blend_shapes(Surface *surface) {
 				}
 			}
 
-			if (surface->has_tangents) {
-				const uint8_t *tptr = base + offsets[VS::ARRAY_TANGENT] + i * strides[VS::ARRAY_TANGENT];
-				if (octahedral) {
-					Vector2 oct;
-					if ((p_format & VS::ARRAY_COMPRESS_TANGENT) && packed_byte) {
-						const int8_t *b = (const int8_t *)tptr;
-						oct = Vector2(b[0] / 127.0f, b[1] / 127.0f);
-					} else {
-						const int16_t *s16 = (const int16_t *)tptr;
-						oct = Vector2(s16[0] / 32767.0f, s16[1] / 32767.0f);
-					}
-					float sign;
-					t.write[i] = VisualServer::oct_to_tangent(oct, &sign);
-				} else if (p_format & VS::ARRAY_COMPRESS_TANGENT) {
-					const int8_t *b = (const int8_t *)tptr;
-					t.write[i] = Vector3(b[0] / 127.0f, b[1] / 127.0f, b[2] / 127.0f);
-				} else {
-					const float *f = (const float *)tptr;
-					t.write[i] = Vector3(f[0], f[1], f[2]);
-				}
-			}
 		}
 
 		surface->blend_vertices.push_back(v);
 		surface->blend_normals.push_back(n);
-		surface->blend_tangents.push_back(t);
 	}
 
 	_surface_store_blend_base(surface);
@@ -1331,21 +1323,10 @@ void RasterizerStorageGLFF::_surface_store_blend_base(Surface *surface) {
 	if (!surface->blend_vertices.size()) {
 		surface->blend_base_vertices = PoolVector<Vector3>();
 		surface->blend_base_normals = PoolVector<Vector3>();
-		surface->blend_base_tangents.clear();
-		surface->blend_base_tangent_signs.clear();
 		return;
 	}
 	surface->blend_base_vertices = surface->vertices;
 	surface->blend_base_normals = surface->normals;
-	surface->blend_base_tangents = surface->tangents;
-	surface->blend_base_tangent_signs.resize(surface->tangents.size());
-	if (surface->has_tangents) {
-		PoolVector<Vector3>::Read nr = surface->normals.read();
-		for (int i = 0; i < surface->tangents.size(); i++) {
-			float d = nr[i].cross(surface->tangents[i]).dot(surface->bitangents[i]);
-			surface->blend_base_tangent_signs.write[i] = d < 0 ? -1.0f : 1.0f;
-		}
-	}
 }
 
 void RasterizerStorageGLFF::_mesh_queue_blend_update(Mesh *p_mesh) {
@@ -1399,9 +1380,6 @@ void RasterizerStorageGLFF::_mesh_apply_blend_shapes(Mesh *p_mesh) {
 						nw[i] = nb[i];
 					}
 				}
-				if (s->has_tangents) {
-					s->tangents = s->blend_base_tangents;
-				}
 			} else {
 				for (int i = 0; i < count; i++) {
 					vw[i] = vb[i] * base_weight;
@@ -1434,36 +1412,6 @@ void RasterizerStorageGLFF::_mesh_apply_blend_shapes(Mesh *p_mesh) {
 					for (int i = 0; i < count; i++) {
 						nw[i].normalize();
 					}
-				}
-
-				if (s->has_tangents) {
-					Vector3 *tw = s->tangents.ptrw();
-					const Vector3 *tb = s->blend_base_tangents.ptr();
-					for (int i = 0; i < count; i++) {
-						tw[i] = tb[i] * base_weight;
-					}
-					for (int k = 0; k < shapes; k++) {
-						float w = wr[k];
-						if (Math::is_zero_approx(w) || s->blend_tangents[k].size() != count) {
-							continue;
-						}
-						const Vector3 *st = s->blend_tangents[k].ptr();
-						for (int i = 0; i < count; i++) {
-							tw[i] += st[i] * w;
-						}
-					}
-					for (int i = 0; i < count; i++) {
-						tw[i].normalize();
-					}
-				}
-			}
-
-			if (s->has_tangents) {
-				const Vector3 *tr = s->tangents.ptr();
-				const float *sg = s->blend_base_tangent_signs.ptr();
-				Vector3 *bw = s->bitangents.ptrw();
-				for (int i = 0; i < count; i++) {
-					bw[i] = nw[i].cross(tr[i]) * sg[i];
 				}
 			}
 		}

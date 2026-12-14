@@ -912,26 +912,30 @@ public:
 		// entirely via CPU pre-skinning -- see godot-ports#22).
 		PoolVector<Vector3> vertices;
 		PoolVector<Vector3> normals;
-		PoolVector<Color> colors;
+		// RGBA8 (bytes r, g, b, a in memory order): fixed-function colour
+		// is clamped to 0..1 anyway, and Godot stores it as bytes by
+		// default (ARRAY_COMPRESS_COLOR).
+		PoolVector<uint32_t> colors;
 		PoolVector<Vector2> uvs;
 		PoolVector<Vector2> uv2;
-		// Tangent frame for normal maps (RasterizerSceneGLFF's Dot3 path):
-		// tangent and bitangent (cross(normal, tangent) * tangent.w).
+		// Tangent frame for normal maps (RasterizerSceneGLFF's Dot3 path),
+		// decoded only when a normal-mapped draw first needs it
+		// (surface_ensure_tangents()): tangent and its sign (tangent.w);
+		// the bitangent is cross(normal, tangent) * sign.
 		Vector<Vector3> tangents;
-		Vector<Vector3> bitangents;
-		bool has_tangents = false;
+		Vector<float> tangent_signs;
+		bool has_tangents = false; // in the surface format
+		bool tangents_decoded = false;
 
 		// Blend shapes, decoded once (same layout as the surface array):
-		// positions, normals and tangents per shape. With shapes, the
-		// decoded arrays above hold the blend of the current weights and
-		// the unblended data is kept in blend_base_*.
+		// positions and normals per shape (tangents aren't blended; the
+		// bitangent follows the blended normal). With shapes, the decoded
+		// arrays above hold the blend of the current weights and the
+		// unblended data is kept in blend_base_*.
 		Vector<Vector<Vector3>> blend_vertices;
 		Vector<Vector<Vector3>> blend_normals;
-		Vector<Vector<Vector3>> blend_tangents;
 		PoolVector<Vector3> blend_base_vertices;
 		PoolVector<Vector3> blend_base_normals;
-		Vector<Vector3> blend_base_tangents;
-		Vector<float> blend_base_tangent_signs;
 		bool blend_applied = false;
 		// Per-vertex light vector in tangent space for the normal map
 		// (Dot3) pass, cached for one object-space light direction.
@@ -955,7 +959,7 @@ public:
 		// colors × material albedo, rebuilt when the albedo changes
 		// (Godot multiplies vertex colour into albedo; GL_COLOR_MATERIAL
 		// and unlit colour arrays would replace it).
-		Vector<Color> colors_tinted;
+		Vector<uint32_t> colors_tinted; // RGBA8, as colors
 		Color colors_tint;
 		bool colors_tint_valid = false;
 		// vertices + normals * grow (SpatialMaterial Grow), rebuilt when the
@@ -2349,6 +2353,8 @@ public:
 	SelfList<Mesh>::List blend_update_list;
 	void _mesh_queue_blend_update(Mesh *p_mesh);
 	void _decode_blend_shapes(Surface *p_surface);
+	// Decodes the tangent frame on first use; false without tangents.
+	bool surface_ensure_tangents(Surface *p_surface);
 	void _surface_store_blend_base(Surface *p_surface);
 	void _mesh_apply_blend_shapes(Mesh *p_mesh);
 	virtual void update_dirty_resources();
@@ -2486,6 +2492,21 @@ static _FORCE_INLINE_ void glff_draw_elements(GLenum p_mode, GLsizei p_count, GL
 }
 // Binds a texture for drawing, uploading it first if its upload was
 // deferred (Texture::upload_pending). Use for every texture GLFF samples.
+// Surface::colors packing (bytes r, g, b, a).
+static _FORCE_INLINE_ uint32_t glff_pack_rgba8(const Color &p_color) {
+	uint32_t v;
+	uint8_t *b = (uint8_t *)&v;
+	b[0] = (uint8_t)CLAMP(p_color.r * 255.0f + 0.5f, 0.0f, 255.0f);
+	b[1] = (uint8_t)CLAMP(p_color.g * 255.0f + 0.5f, 0.0f, 255.0f);
+	b[2] = (uint8_t)CLAMP(p_color.b * 255.0f + 0.5f, 0.0f, 255.0f);
+	b[3] = (uint8_t)CLAMP(p_color.a * 255.0f + 0.5f, 0.0f, 255.0f);
+	return v;
+}
+static _FORCE_INLINE_ Color glff_unpack_rgba8(uint32_t p_value) {
+	const uint8_t *b = (const uint8_t *)&p_value;
+	return Color(b[0] / 255.0f, b[1] / 255.0f, b[2] / 255.0f, b[3] / 255.0f);
+}
+
 static _FORCE_INLINE_ void glff_bind_texture(RasterizerStorageGLFF::Texture *p_texture) {
 	if (p_texture->upload_pending) {
 		RasterizerStorageGLFF::singleton->texture_upload_pending(p_texture);

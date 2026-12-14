@@ -422,10 +422,10 @@ static void _canvas_draw_mesh(RasterizerStorageGLFF::Mesh *p_mesh, RasterizerSto
 		}
 
 		if (surface->has_colors) {
-			PoolVector<Color>::Read cr = surface->colors.read();
+			PoolVector<uint32_t>::Read cr = surface->colors.read();
 			_c_mesh_colors.resize(surface->vertex_count * 4);
 			for (int i = 0; i < surface->vertex_count; i++) {
-				Color c = cr[i] * p_modulate;
+				Color c = glff_unpack_rgba8(cr[i]) * p_modulate;
 				_c_mesh_colors[i * 4 + 0] = c.r;
 				_c_mesh_colors[i * 4 + 1] = c.g;
 				_c_mesh_colors[i * 4 + 2] = c.b;
@@ -516,7 +516,7 @@ static void _canvas_draw_multimesh(RasterizerStorageGLFF *p_storage, RasterizerS
 		if (textured) {
 			ur = surface->uvs.read();
 		}
-		PoolVector<Color>::Read cr;
+		PoolVector<uint32_t>::Read cr;
 		if (surface->has_colors) {
 			cr = surface->colors.read();
 		}
@@ -582,7 +582,7 @@ static void _canvas_draw_multimesh(RasterizerStorageGLFF *p_storage, RasterizerS
 					Vector2 pos = xform.xform(Vector2(vr[v].x, vr[v].y));
 					_c_vertices.push_back(pos.x);
 					_c_vertices.push_back(pos.y);
-					Color c = surface->has_colors ? cr[v] * inst_color : inst_color;
+					Color c = surface->has_colors ? glff_unpack_rgba8(cr[v]) * inst_color : inst_color;
 					_c_colors.push_back(c.r);
 					_c_colors.push_back(c.g);
 					_c_colors.push_back(c.b);

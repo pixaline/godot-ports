@@ -797,14 +797,15 @@ static void _build_triplanar_uvs(PoolVector<Vector2> &triplanar_uvs, const Raste
 // Vertex colours times the material albedo, cached on the surface. Godot
 // multiplies COLOR into the albedo; GL_COLOR_MATERIAL (lit) and a plain
 // colour array (unlit) would replace it instead.
-static const Color *_surface_tinted_colors(RasterizerStorageGLFF::Surface *p_surface, const Color &p_albedo) {
+// RGBA8, for glColorPointer(4, GL_UNSIGNED_BYTE, ...).
+static const uint32_t *_surface_tinted_colors(RasterizerStorageGLFF::Surface *p_surface, const Color &p_albedo) {
 	int n = p_surface->colors.size();
 	if (!p_surface->colors_tint_valid || p_surface->colors_tint != p_albedo || p_surface->colors_tinted.size() != n) {
 		p_surface->colors_tinted.resize(n);
-		PoolVector<Color>::Read r = p_surface->colors.read();
-		Color *w = p_surface->colors_tinted.ptrw();
+		PoolVector<uint32_t>::Read r = p_surface->colors.read();
+		uint32_t *w = p_surface->colors_tinted.ptrw();
 		for (int i = 0; i < n; i++) {
-			w[i] = r[i] * p_albedo;
+			w[i] = glff_pack_rgba8(glff_unpack_rgba8(r[i]) * p_albedo);
 		}
 		p_surface->colors_tint = p_albedo;
 		p_surface->colors_tint_valid = true;
@@ -952,10 +953,11 @@ static const Vector3 *_surface_dot3_light(RasterizerStorageGLFF::Surface *p_surf
 		p_surface->dot3_light.resize(n);
 		PoolVector<Vector3>::Read nr = p_surface->normals.read();
 		const Vector3 *t = p_surface->tangents.ptr();
-		const Vector3 *b = p_surface->bitangents.ptr();
+		const float *sign = p_surface->tangent_signs.ptr();
 		Vector3 *w = p_surface->dot3_light.ptrw();
 		for (int i = 0; i < n; i++) {
-			w[i] = Vector3(t[i].dot(p_light_obj) * p_normal_scale, b[i].dot(p_light_obj) * p_normal_scale, nr[i].dot(p_light_obj));
+			Vector3 b = nr[i].cross(t[i]) * sign[i];
+			w[i] = Vector3(t[i].dot(p_light_obj) * p_normal_scale, b.dot(p_light_obj) * p_normal_scale, nr[i].dot(p_light_obj));
 		}
 		p_surface->dot3_light_dir = p_light_obj;
 		p_surface->dot3_normal_scale = p_normal_scale;
@@ -3908,7 +3910,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 				glColorMaterial(GL_FRONT_AND_BACK, GL_AMBIENT_AND_DIFFUSE);
 				glEnable(GL_COLOR_MATERIAL);
 				glEnableClientState(GL_COLOR_ARRAY);
-				glColorPointer(4, GL_FLOAT, 0, glff_client_ptr(_surface_tinted_colors(surface, Color(albedo.r, albedo.g, albedo.b, 1.0f))));
+				glColorPointer(4, GL_UNSIGNED_BYTE, 0, glff_client_ptr(_surface_tinted_colors(surface, Color(albedo.r, albedo.g, albedo.b, 1.0f))));
 			} else {
 				glDisable(GL_COLOR_MATERIAL);
 				glDisableClientState(GL_COLOR_ARRAY);
@@ -3944,7 +3946,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 
 			RasterizerStorageGLFF::Texture *normal_tex = nullptr;
 			Vector3 light_obj;
-			if (!subtractive && scene->normal_maps_enabled && (!p_shadow_map || p_shadow_map->unit >= 5) && mat && !mat->ff_active && shader && shader->normal_map && !shader->uv1_triplanar && surface->has_tangents && surface->has_uvs) {
+			if (!subtractive && scene->normal_maps_enabled && (!p_shadow_map || p_shadow_map->unit >= 5) && mat && !mat->ff_active && shader && shader->normal_map && !shader->uv1_triplanar && p_storage->surface_ensure_tangents(surface) && surface->has_uvs) {
 				light_obj = _dot3_light_object_space(instance->transform, p_light_dir_world);
 				if (light_obj != Vector3()) {
 					normal_tex = _material_normal_texture(p_storage, mat);
@@ -4254,7 +4256,7 @@ static void _render_multimesh_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 		if (surface->has_normals) {
 			nr = surface->normals.read();
 		}
-		PoolVector<Color>::Read cr;
+		PoolVector<uint32_t>::Read cr;
 		if (surface->has_colors) {
 			cr = surface->colors.read();
 		}
@@ -4324,7 +4326,7 @@ static void _render_multimesh_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 						_mm_normals.push_back(normal_basis.xform(nr[v]));
 					}
 					if (want_colors) {
-						_mm_colors.push_back(surface->has_colors ? cr[v] * inst_color : inst_color);
+						_mm_colors.push_back(surface->has_colors ? glff_unpack_rgba8(cr[v]) * inst_color : inst_color);
 					}
 					if (textured) {
 						Vector2 uv = ur[v] * uv_scale + uv_offset;
@@ -4397,7 +4399,7 @@ static void _render_multimesh_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 					Color c = albedo * _mm_instance_color(mm, d);
 					if (surface->has_colors) {
 						glEnableClientState(GL_COLOR_ARRAY);
-						glColorPointer(4, GL_FLOAT, 0, glff_client_ptr(_surface_tinted_colors(surface, c)));
+						glColorPointer(4, GL_UNSIGNED_BYTE, 0, glff_client_ptr(_surface_tinted_colors(surface, c)));
 					} else {
 						glColor4f(c.r, c.g, c.b, c.a);
 					}
@@ -6183,7 +6185,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				RasterizerStorageGLFF::Texture *dot3_normal_tex = nullptr;
 				Vector3 dot3_light_obj;
 				bool primary_in_base = !(primary_light_casts_shadow && !primary_light_relight_subtractive);
-				if (normal_maps_enabled && has_primary_directional_light && primary_in_base && scene_lit && !surface_unshaded && mat && !mat->ff_active && shader && shader->normal_map && !shader->uv1_triplanar && surface->has_tangents && surface->has_uvs && (light_setup.dir_cull_mask[0] & instance->layer_mask)) {
+				if (normal_maps_enabled && has_primary_directional_light && primary_in_base && scene_lit && !surface_unshaded && mat && !mat->ff_active && shader && shader->normal_map && !shader->uv1_triplanar && storage->surface_ensure_tangents(surface) && surface->has_uvs && (light_setup.dir_cull_mask[0] & instance->layer_mask)) {
 					dot3_light_obj = _dot3_light_object_space(instance->transform, primary_directional_light_dir_world);
 					if (dot3_light_obj != Vector3()) {
 						dot3_normal_tex = _material_normal_texture(storage, mat);
@@ -6254,7 +6256,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				// AND GL_COLOR_MATERIAL together.
 				if (surface->has_colors && effective_albedo_from_vertex_color) {
 					glEnableClientState(GL_COLOR_ARRAY);
-					glColorPointer(4, GL_FLOAT, 0, glff_client_ptr(_surface_tinted_colors(surface, albedo)));
+					glColorPointer(4, GL_UNSIGNED_BYTE, 0, glff_client_ptr(_surface_tinted_colors(surface, albedo)));
 				} else {
 					glDisableClientState(GL_COLOR_ARRAY);
 				}
