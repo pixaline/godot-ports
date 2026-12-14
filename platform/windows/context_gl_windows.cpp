@@ -139,7 +139,20 @@ bool ContextGL_Windows::is_using_vsync() const {
 #define _WGL_CONTEXT_DEBUG_BIT_ARB 0x0001
 
 Error ContextGL_Windows::initialize() {
-	static PIXELFORMATDESCRIPTOR pfd = {
+	BYTE alpha_bits = OS::get_singleton()->is_layered_allowed() ? 8 : 0;
+	BYTE stencil_bits = 0;
+#ifdef GLFF_ENABLED
+	// GLFF has no FBOs: transparent Viewports are captured from the window
+	// backbuffer (needs destination alpha) and shadows are stencil volumes.
+	// Done for every legacy context, since the GLFF fallback reuses the GLES2
+	// context. The window stays opaque unless it is layered.
+	if (!opengl_3_context) {
+		alpha_bits = 8;
+		stencil_bits = 8;
+	}
+#endif
+
+	PIXELFORMATDESCRIPTOR pfd = {
 		sizeof(PIXELFORMATDESCRIPTOR), // Size Of This Pixel Format Descriptor
 		1,
 		PFD_DRAW_TO_WINDOW | // Format Must Support Window
@@ -148,12 +161,12 @@ Error ContextGL_Windows::initialize() {
 		(BYTE)PFD_TYPE_RGBA,
 		(BYTE)(OS::get_singleton()->is_layered_allowed() ? 32 : 24),
 		(BYTE)0, (BYTE)0, (BYTE)0, (BYTE)0, (BYTE)0, (BYTE)0, // Color Bits Ignored
-		(BYTE)(OS::get_singleton()->is_layered_allowed() ? 8 : 0), // Alpha Buffer
+		alpha_bits, // Alpha Buffer
 		(BYTE)0, // Shift Bit Ignored
 		(BYTE)0, // No Accumulation Buffer
 		(BYTE)0, (BYTE)0, (BYTE)0, (BYTE)0, // Accumulation Bits Ignored
 		(BYTE)24, // 24Bit Z-Buffer (Depth Buffer)
-		(BYTE)0, // No Stencil Buffer
+		stencil_bits, // Stencil Buffer
 		(BYTE)0, // No Auxiliary Buffer
 		(BYTE)PFD_MAIN_PLANE, // Main Drawing Layer
 		(BYTE)0, // Reserved

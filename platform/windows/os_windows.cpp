@@ -36,6 +36,9 @@
 #include "core/version_generated.gen.h"
 #include "drivers/gles2/rasterizer_gles2.h"
 #include "drivers/gles3/rasterizer_gles3.h"
+#ifdef GLFF_ENABLED
+#include "drivers/glff/rasterizer_glff.h"
+#endif
 #include "drivers/unix/net_socket_posix.h"
 #include "drivers/windows/dir_access_windows.h"
 #include "drivers/windows/file_access_windows.h"
@@ -1577,10 +1580,11 @@ Error OS_Windows::initialize(const VideoMode &p_desired, int p_video_driver, int
 
 #if defined(OPENGL_ENABLED)
 
-	bool gles3_context = true;
-	if (p_video_driver == VIDEO_DRIVER_GLES2) {
-		gles3_context = false;
-	}
+	// GLES2 and GLFF both use a legacy (wglCreateContext) context.
+	bool gles3_context = (p_video_driver == VIDEO_DRIVER_GLES3);
+#ifdef GLFF_ENABLED
+	const bool fallback_to_glff = GLOBAL_GET("rendering/quality/driver/fallback_to_glff");
+#endif
 
 	bool editor = Engine::get_singleton()->is_editor_hint();
 	bool gl_initialization_error = false;
@@ -1594,7 +1598,7 @@ Error OS_Windows::initialize(const VideoMode &p_desired, int p_video_driver, int
 			gl_context = NULL;
 
 			if (GLOBAL_GET("rendering/quality/driver/fallback_to_gles2") || editor) {
-				if (p_video_driver == VIDEO_DRIVER_GLES2) {
+				if (!gles3_context) {
 					gl_initialization_error = true;
 					break;
 				}
@@ -1625,11 +1629,41 @@ Error OS_Windows::initialize(const VideoMode &p_desired, int p_video_driver, int
 				}
 			}
 		} else {
+#ifdef GLFF_ENABLED
+			if (p_video_driver == VIDEO_DRIVER_GLFF) {
+				if (RasterizerGLFF::is_viable() == OK) {
+					RasterizerGLFF::register_config();
+					RasterizerGLFF::make_current();
+				} else {
+					gl_initialization_error = true;
+				}
+				break;
+			}
+#endif
 			if (RasterizerGLES2::is_viable() == OK) {
+#ifdef GLFF_ENABLED
+				String reason;
+				if (fallback_to_glff && RasterizerGLFF::is_gles2_unsuitable(reason) && RasterizerGLFF::is_viable() == OK) {
+					print_line("Using the GLFF (OpenGL 1.2) renderer instead of GLES2: " + reason + ".");
+					p_video_driver = VIDEO_DRIVER_GLFF;
+					RasterizerGLFF::register_config();
+					RasterizerGLFF::make_current();
+					break;
+				}
+#endif
 				RasterizerGLES2::register_config();
 				RasterizerGLES2::make_current();
 				break;
 			} else {
+#ifdef GLFF_ENABLED
+				if (fallback_to_glff && RasterizerGLFF::is_viable() == OK) {
+					print_line("GLES2 is not supported by this GPU/driver, using the GLFF (OpenGL 1.2) renderer.");
+					p_video_driver = VIDEO_DRIVER_GLFF;
+					RasterizerGLFF::register_config();
+					RasterizerGLFF::make_current();
+					break;
+				}
+#endif
 				gl_initialization_error = true;
 				break;
 			}
