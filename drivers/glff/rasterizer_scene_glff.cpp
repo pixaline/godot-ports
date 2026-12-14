@@ -4635,10 +4635,10 @@ static Color _sky_average(RasterizerStorageGLFF *p_storage, RasterizerStorageGLF
 	if (tex) {
 		tex = tex->get_ptr();
 	}
-	if (!tex || tex->cached_image.is_null() || tex->cached_image->empty()) {
+	Ref<Image> img = tex ? p_storage->texture_cpu_image(tex) : Ref<Image>();
+	if (img.is_null() || img->empty()) {
 		return p_sky->average;
 	}
-	Ref<Image> img = tex->cached_image;
 	if (img->is_compressed()) {
 		img = img->duplicate();
 		img->decompress();
@@ -4791,10 +4791,11 @@ static GLuint _sky_reflection_cube(RasterizerStorageGLFF *p_storage, RasterizerS
 	if (tex) {
 		tex = tex->get_ptr();
 	}
-	if (!tex || tex->cached_image.is_null() || tex->cached_image->empty()) {
+	Ref<Image> pano_src = tex ? p_storage->texture_cpu_image(tex) : Ref<Image>();
+	if (pano_src.is_null() || pano_src->empty()) {
 		return p_sky->reflection_cube;
 	}
-	Ref<Image> pano = tex->cached_image->duplicate();
+	Ref<Image> pano = pano_src->duplicate();
 	if (pano->is_compressed()) {
 		pano->decompress();
 		if (pano->is_compressed()) {
@@ -4878,8 +4879,9 @@ static GLuint _sky_reflection_sphere(RasterizerStorageGLFF *p_storage, Rasterize
 		if (tex) {
 			tex = tex->get_ptr();
 		}
-		if (tex && tex->cached_image.is_valid() && !tex->cached_image->empty()) {
-			Ref<Image> src = tex->cached_image->duplicate();
+		Ref<Image> pano_src = tex ? p_storage->texture_cpu_image(tex) : Ref<Image>();
+		if (pano_src.is_valid() && !pano_src->empty()) {
+			Ref<Image> src = pano_src->duplicate();
 			if (src->is_compressed()) {
 				src->decompress();
 			}

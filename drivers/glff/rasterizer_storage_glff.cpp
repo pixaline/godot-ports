@@ -529,7 +529,7 @@ bool RasterizerStorageGLFF::_texture_upload_compressed(Texture *p_texture, const
 		return false; // driver refused: decompress instead (re-specifies level 0)
 	}
 
-	p_texture->cached_image = p_image;
+	p_texture->cached_image = texture_config.keep_original ? p_image : Ref<Image>();
 	p_texture->gl_alloc_width = MAX(1, w >> base);
 	p_texture->gl_alloc_height = MAX(1, h >> base);
 	p_texture->gl_resized_pot = base > 0;
@@ -561,8 +561,47 @@ void RasterizerStorageGLFF::texture_set_data(RID p_texture, const Ref<Image> &p_
 void RasterizerStorageGLFF::texture_upload_pending(Texture *p_texture) {
 	p_texture->upload_pending = false;
 	if (p_texture->cached_image.is_valid()) {
-		_texture_upload(p_texture, p_texture->cached_image, 0);
+		// The upload keeps it only with keep_original.
+		Ref<Image> img = p_texture->cached_image;
+		p_texture->cached_image.unref();
+		_texture_upload(p_texture, img, 0);
 	}
+}
+
+Ref<Image> RasterizerStorageGLFF::_texture_read_back(Texture *p_texture) const {
+	if (!p_texture->tex_id || !p_texture->gl_storage_allocated || p_texture->width <= 0 || p_texture->height <= 0) {
+		return Ref<Image>();
+	}
+	int aw = p_texture->gl_alloc_width;
+	int ah = p_texture->gl_alloc_height;
+	PoolVector<uint8_t> data;
+	data.resize(aw * ah * 4);
+	{
+		PoolVector<uint8_t>::Write w = data.write();
+		glBindTexture(GL_TEXTURE_2D, p_texture->tex_id);
+		glPixelStorei(GL_PACK_ALIGNMENT, 1);
+		glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, w.ptr());
+	}
+	Ref<Image> img;
+	img.instance();
+	img->create(aw, ah, false, Image::FORMAT_RGBA8, data);
+	if (p_texture->gl_resized_pot) {
+		// Resized, or top mip levels dropped: back to the logical size.
+		img->resize(p_texture->width, p_texture->height, Image::INTERPOLATE_BILINEAR);
+	} else if (aw != (int)p_texture->width || ah != (int)p_texture->height) {
+		img->crop(p_texture->width, p_texture->height); // padding
+	}
+	return img;
+}
+
+Ref<Image> RasterizerStorageGLFF::texture_cpu_image(Texture *p_texture) const {
+	if (p_texture->cached_image.is_valid()) {
+		return p_texture->cached_image;
+	}
+	if (p_texture->is_render_target) {
+		return Ref<Image>();
+	}
+	return _texture_read_back(p_texture);
 }
 
 void RasterizerStorageGLFF::_texture_upload(Texture *texture, const Ref<Image> &p_image, int p_level) {
@@ -589,10 +628,9 @@ void RasterizerStorageGLFF::_texture_upload(Texture *texture, const Ref<Image> &
 	glBindTexture(GL_TEXTURE_2D, texture->tex_id);
 	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
-	// Cache the uploaded image (logical size) so texture_get_data() (called
-	// by e.g. default_theme.cpp's flip_icon()) has something real to hand
-	// back, and so a flags change or partial update can re-upload it.
-	texture->cached_image = img;
+	// With keep_original (the editor) the image stays for texture_get_data()
+	// and re-uploads; otherwise those read the texture back from GL.
+	texture->cached_image = texture_config.keep_original ? img : Ref<Image>();
 
 	int img_w = img->get_width();
 	int img_h = img->get_height();
@@ -698,13 +736,26 @@ void RasterizerStorageGLFF::texture_set_data_partial(RID p_texture, const Ref<Im
 	_get_gl_format(texture->format, img, gl_format, gl_internal_format, gl_type);
 
 	// Resized or mipmapped storage doesn't map 1:1 onto the image: update
-	// the cached copy and upload it again.
-	if ((texture->gl_resized_pot || texture->gl_mipmap_levels > 1) && texture->cached_image.is_valid() && texture->cached_image->get_format() == img->get_format()) {
-		Ref<Image> full = texture->cached_image->duplicate();
-		full->clear_mipmaps();
-		full->blit_rect(img, Rect2(src_x, src_y, src_w, src_h), Point2(dst_x, dst_y));
-		texture_set_data(p_texture, full, p_level);
-		return;
+	// the whole image (kept or read back) and upload it again.
+	if (texture->gl_resized_pot || texture->gl_mipmap_levels > 1) {
+		Ref<Image> base = texture_cpu_image(texture);
+		if (base.is_valid()) {
+			Ref<Image> full = base->duplicate();
+			if (full->is_compressed()) {
+				full->decompress();
+			}
+			full->clear_mipmaps();
+			Ref<Image> src = img;
+			if (src->get_format() != full->get_format()) {
+				if (src->is_compressed()) {
+					src->decompress();
+				}
+				src->convert(full->get_format());
+			}
+			full->blit_rect(src, Rect2(src_x, src_y, src_w, src_h), Point2(dst_x, dst_y));
+			texture_set_data(p_texture, full, p_level);
+			return;
+		}
 	}
 
 	Ref<Image> region = img->get_rect(Rect2(src_x, src_y, src_w, src_h));
@@ -764,13 +815,9 @@ Ref<Image> RasterizerStorageGLFF::texture_get_data(RID p_texture, int p_level) c
 		return img;
 	}
 
-	// No glReadPixels-based GPU readback (not needed -- this backend never
-	// renders *to* a texture, only uploads *from* Image data, see §2's
-	// no-FBO design), but callers like default_theme.cpp's flip_icon()
-	// legitimately ask "what does this texture contain" for a texture we
-	// uploaded ourselves -- returning the cached copy from texture_set_data
-	// is exactly correct for that case, not just a stand-in.
-	return texture->cached_image;
+	// The kept image (editor, or not uploaded yet), else a GL read-back
+	// of level 0, as GLES2 does when it doesn't keep originals.
+	return texture_cpu_image(texture);
 }
 
 void RasterizerStorageGLFF::texture_set_flags(RID p_texture, uint32_t p_flags) {
@@ -785,9 +832,12 @@ void RasterizerStorageGLFF::texture_set_flags(RID p_texture, uint32_t p_flags) {
 	if (texture->upload_pending) {
 		return; // applied at the upload
 	}
-	if (((old_flags ^ p_flags) & layout_flags) && !texture->is_render_target && texture->cached_image.is_valid()) {
-		texture_set_data(p_texture, texture->cached_image);
-		return;
+	if (((old_flags ^ p_flags) & layout_flags) && !texture->is_render_target) {
+		Ref<Image> img = texture_cpu_image(texture);
+		if (img.is_valid()) {
+			texture_set_data(p_texture, img);
+			return;
+		}
 	}
 
 	glBindTexture(GL_TEXTURE_2D, texture->tex_id);

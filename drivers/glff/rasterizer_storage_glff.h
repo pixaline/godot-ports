@@ -54,6 +54,9 @@ public:
 		int data_size;
 		bool active;
 		String path;
+		// The image while the upload is pending (see upload_pending), or
+		// always with TextureConfig::keep_original (the editor). Otherwise
+		// released after the upload; see texture_cpu_image().
 		Ref<Image> cached_image;
 		// True only for the Texture render_target_create() creates to back
 		// a RenderTarget. glCopyTexSubImage2D pulls straight from the
@@ -110,8 +113,9 @@ public:
 		// Upload on first use: texture_set_data() only keeps the image
 		// (cached_image) and the GL upload happens at the first
 		// glff_bind_texture(), so textures GLFF never samples (normal maps,
-		// roughness maps, ...) take no video memory. gl_storage_allocated
-		// is false until GL storage exists.
+		// roughness maps, ...) take no video memory -- they stay in system
+		// memory instead, until first use. gl_storage_allocated is false
+		// until GL storage exists.
 		bool upload_pending;
 		bool gl_storage_allocated;
 		// Mip levels uploaded (1 = base only). The mipmap min filter is
@@ -193,6 +197,10 @@ public:
 		int size_limit; // max_texture_size, 0 = GPU limit
 		bool use_16bit; // 16_bit_textures, for mipmapped (3D) textures
 		bool upload_on_first_use;
+		// textures_keep_original() (the editor): keep each texture's image
+		// after upload. Otherwise it's released once uploaded and read back
+		// from GL when needed (_texture_cpu_image()), as GLES2 does.
+		bool keep_original;
 		// Effective size cap.
 		int max_size() const { return size_limit > 0 ? MIN(size_limit, max_texture_size) : max_texture_size; }
 
@@ -205,12 +213,18 @@ public:
 			size_limit = 0;
 			use_16bit = false;
 			upload_on_first_use = true;
+			keep_original = false;
 		}
 	} texture_config;
 
 	void _texture_apply_params(Texture *p_texture);
 	bool _texture_upload_compressed(Texture *p_texture, const Ref<Image> &p_image, int p_level);
 	void _texture_upload(Texture *p_texture, const Ref<Image> &p_image, int p_level);
+	Ref<Image> _texture_read_back(Texture *p_texture) const;
+	// The texture's level 0 at its logical size: the kept image if there is
+	// one (not uploaded yet, or keep_original), else read back from GL
+	// (RGBA8; resized or 16-bit storage comes back at that quality).
+	Ref<Image> texture_cpu_image(Texture *p_texture) const;
 	static RasterizerStorageGLFF *singleton;
 	// GL_ARB_texture_non_power_of_two: textures and render targets are
 	// stored at their real size, no padding or resizing.
@@ -268,7 +282,7 @@ public:
 	virtual void texture_set_detect_3d_callback(RID p_texture, VisualServer::TextureDetectCallback p_callback, void *p_userdata) {}
 	virtual void texture_set_detect_srgb_callback(RID p_texture, VisualServer::TextureDetectCallback p_callback, void *p_userdata) {}
 	virtual void texture_set_detect_normal_callback(RID p_texture, VisualServer::TextureDetectCallback p_callback, void *p_userdata) {}
-	virtual void textures_keep_original(bool p_enable) {}
+	virtual void textures_keep_original(bool p_enable) { texture_config.keep_original = p_enable; }
 	// NOTE: despite the (p_proxy, p_base) parameter names inherited from
 	// the base VisualServer API, the real semantics (matching every other
 	// backend, see drivers/gles2/rasterizer_storage_gles2.cpp) are
