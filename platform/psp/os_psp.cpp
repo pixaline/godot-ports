@@ -237,9 +237,33 @@ String OS_PSP::get_locale() const {
 	}
 }
 
+String OS_PSP::get_executable_path() const {
+	// Main only sets the base class's path after loading project settings,
+	// which is too late for finding <exec>.pck.
+	return executable_path ? String::utf8(executable_path) : OS::get_executable_path();
+}
 String OS_PSP::get_user_data_dir() const {
 	// user:// lives next to the EBOOT: ms0:/PSP/GAME/<game>/userdata
 	return get_executable_path().get_base_dir().plus_file("userdata");
+}
+
+// Base returns "." for these; keep everything in the game folder instead,
+// like user://. OS.get_data_dir()/get_config_dir()/get_cache_dir() use them.
+String OS_PSP::get_data_path() const {
+	return get_executable_path().get_base_dir();
+}
+
+String OS_PSP::get_config_path() const {
+	return get_executable_path().get_base_dir();
+}
+
+String OS_PSP::get_cache_path() const {
+	return get_executable_path().get_base_dir().plus_file("cache");
+}
+
+Error OS_PSP::set_cwd(const String &p_cwd) {
+	// Used by Main for --path.
+	return chdir(p_cwd.utf8().get_data()) == 0 ? OK : ERR_CANT_OPEN;
 }
 
 /* Messages */
@@ -387,6 +411,13 @@ uint64_t OS_PSP::get_system_time_msecs() const {
 	struct timeval tv;
 	gettimeofday(&tv, nullptr);
 	return uint64_t(tv.tv_sec) * 1000 + uint64_t(tv.tv_usec) / 1000;
+}
+
+double OS_PSP::get_subsecond_unix_time() const {
+	// Base returns 0, which would make Time.get_unix_time_from_system() return 0.
+	struct timeval tv;
+	gettimeofday(&tv, nullptr);
+	return (double)tv.tv_sec + (double)tv.tv_usec / 1000000.0;
 }
 
 void OS_PSP::delay_usec(uint32_t p_usec) const {

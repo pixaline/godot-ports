@@ -59,6 +59,7 @@ class OS_PSP : public OS {
 	uint64_t ticks_start = 0;
 
 	static SafeFlag exit_requested;
+	const char *executable_path = nullptr;
 
 protected:
 	virtual int get_video_driver_count() const;
@@ -80,6 +81,8 @@ public:
 	static void request_exit();
 	// Before the OS/log is usable: print on the debug screen and wait.
 	static void show_fatal_error(const char *p_message);
+	void set_executable_path(const char *p_path) { executable_path = p_path; }
+	virtual String get_executable_path() const;
 
 	virtual String get_name() const;
 	virtual String get_model_name() const;
@@ -113,12 +116,17 @@ public:
 	virtual uint64_t get_unix_time() const;
 	virtual uint64_t get_system_time_secs() const;
 	virtual uint64_t get_system_time_msecs() const;
+	virtual double get_subsecond_unix_time() const;
 
 	virtual void delay_usec(uint32_t p_usec) const;
 	virtual uint64_t get_ticks_usec() const;
 
 	virtual String get_locale() const;
 	virtual String get_user_data_dir() const;
+	virtual String get_data_path() const;
+	virtual String get_config_path() const;
+	virtual String get_cache_path() const;
+	virtual Error set_cwd(const String &p_cwd);
 	virtual int get_processor_count() const;
 
 	virtual PowerState get_power_state();

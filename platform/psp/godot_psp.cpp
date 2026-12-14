@@ -108,6 +108,7 @@ int main(int argc, char *argv[]) {
 	char *execpath = (argc > 0 && argv[0] && strlen(argv[0]) > 0) ? argv[0] : fallback_path;
 
 	OS_PSP os;
+	os.set_executable_path(execpath);
 
 	Error err = Main::setup(execpath, argc > 0 ? argc - 1 : 0, argc > 0 ? &argv[1] : argv);
 	if (err != OK) {
