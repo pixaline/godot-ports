@@ -37,6 +37,7 @@
 #include <psppower.h>
 #include <pspthreadman.h>
 
+#include <stdio.h>
 #include <string.h>
 
 #ifndef PSP_MAIN_STACK_KB
@@ -95,6 +96,11 @@ static void psp_set_cpu_clock(int p_mhz) {
 }
 
 int main(int argc, char *argv[]) {
+	// newlib's stdout/stderr write each piece straight through (stderr is
+	// unbuffered), so one Godot error became a dozen log lines. Buffer by line.
+	setvbuf(stdout, nullptr, _IOLBF, 1024);
+	setvbuf(stderr, nullptr, _IOLBF, 1024);
+
 	psp_setup_callbacks();
 	psp_set_cpu_clock(PSP_CPU_MHZ);
 

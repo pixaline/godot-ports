@@ -37,7 +37,53 @@
 #include "core/error_macros.h"
 #endif
 
-#if !defined(NO_THREADS)
+#if defined(PSP_ENABLED)
+
+#include <pspthreadman.h>
+
+// On the PSP, pthread-embedded implements std::condition_variable waits as a
+// polling loop (zero-timeout sceKernelWaitSema + 100 us sleep), so every idle
+// Semaphore woke ~10,000 times a second. A kernel semaphore blocks properly.
+class Semaphore {
+	SceUID sema = -1;
+
+public:
+	_ALWAYS_INLINE_ void post() const {
+		sceKernelSignalSema(sema, 1);
+	}
+
+	_ALWAYS_INLINE_ void wait() const {
+		sceKernelWaitSema(sema, 1, nullptr);
+	}
+
+	_ALWAYS_INLINE_ bool try_wait() const {
+		return sceKernelPollSema(sema, 1) >= 0;
+	}
+
+	_ALWAYS_INLINE_ int get() const {
+		SceKernelSemaInfo info;
+		info.size = sizeof(info);
+		if (sceKernelReferSemaStatus(sema, &info) < 0) {
+			return 0;
+		}
+		return info.currentCount;
+	}
+
+	Semaphore() {
+		sema = sceKernelCreateSema("godot_semaphore", 0, 0, 0x7fffffff, nullptr);
+	}
+
+	~Semaphore() {
+		if (sema >= 0) {
+			sceKernelDeleteSema(sema);
+		}
+	}
+
+	Semaphore(const Semaphore &) = delete;
+	Semaphore &operator=(const Semaphore &) = delete;
+};
+
+#elif !defined(NO_THREADS)
 
 #include <condition_variable>
 #include <mutex>
