@@ -3131,7 +3131,69 @@ static const int SHADOW_VOLUME_CACHE_MAX_ENTRIES = 256;
 // hitting real geometry. p_light_dir_world is GL's own light-position
 // convention already used elsewhere in this file: the direction FROM a
 // surface TOWARD the light, not the direction the light travels.
-static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage, _GLFFLightSetup *p_light_setup, GLenum p_gl_light, const Vector3 &p_light_dir_world, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, RasterizerScene::InstanceBase **p_cull_result, int p_cull_count, bool p_subtractive, const Color &p_ambient_color, int p_max_distance_casters, int p_max_priority_casters) {
+// Shadow map lookup for the relight pass (see _render_shadow_map()): an
+// ARB_shadow depth texture on its own texture unit, coordinates from
+// eye-linear texgen (world -> shadow texture space).
+#define GLFF_TEXTURE_COMPARE_MODE 0x884C
+#define GLFF_TEXTURE_COMPARE_FUNC 0x884D
+#define GLFF_COMPARE_R_TO_TEXTURE 0x884E
+#define GLFF_DEPTH_TEXTURE_MODE 0x884B
+struct _GLFFShadowMapLookup {
+	GLuint texture = 0;
+	int unit = 1;
+	CameraMatrix world_to_shadow;
+};
+
+// Additive: the unit multiplies the colour by visibility (1 lit, 0 in
+// shadow). Subtractive: it puts "in shadow" into alpha for an alpha test.
+// Must be called while the modelview is the view matrix (texgen planes).
+static void _shadow_lookup_begin(const _GLFFShadowMapLookup *p_sm, bool p_subtractive) {
+	glActiveTexture(GL_TEXTURE0 + p_sm->unit);
+	glEnable(GL_TEXTURE_2D);
+	glBindTexture(GL_TEXTURE_2D, p_sm->texture);
+	glTexParameteri(GL_TEXTURE_2D, GLFF_TEXTURE_COMPARE_FUNC, p_subtractive ? GL_GEQUAL : GL_LEQUAL);
+	glTexParameteri(GL_TEXTURE_2D, GLFF_DEPTH_TEXTURE_MODE, p_subtractive ? GL_ALPHA : GL_LUMINANCE);
+	if (p_subtractive) {
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+		glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_REPLACE);
+		glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_PREVIOUS);
+		glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR);
+		glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_REPLACE);
+		glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_TEXTURE);
+		glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_ALPHA, GL_SRC_ALPHA);
+	} else {
+		glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+	}
+	const CameraMatrix &m = p_sm->world_to_shadow;
+	static const GLenum coords[4] = { GL_S, GL_T, GL_R, GL_Q };
+	static const GLenum gens[4] = { GL_TEXTURE_GEN_S, GL_TEXTURE_GEN_T, GL_TEXTURE_GEN_R, GL_TEXTURE_GEN_Q };
+	for (int r = 0; r < 4; r++) {
+		// Row r of the matrix; eye-linear planes given while the modelview
+		// is the view matrix act on world coordinates.
+		GLfloat plane[4] = { (GLfloat)m.matrix[0][r], (GLfloat)m.matrix[1][r], (GLfloat)m.matrix[2][r], (GLfloat)m.matrix[3][r] };
+		glTexGeni(coords[r], GL_TEXTURE_GEN_MODE, GL_EYE_LINEAR);
+		glTexGenfv(coords[r], GL_EYE_PLANE, plane);
+		glEnable(gens[r]);
+	}
+	glMatrixMode(GL_TEXTURE);
+	glLoadIdentity();
+	glMatrixMode(GL_MODELVIEW);
+	glActiveTexture(GL_TEXTURE0);
+}
+
+static void _shadow_lookup_end(const _GLFFShadowMapLookup *p_sm) {
+	glActiveTexture(GL_TEXTURE0 + p_sm->unit);
+	glDisable(GL_TEXTURE_GEN_S);
+	glDisable(GL_TEXTURE_GEN_T);
+	glDisable(GL_TEXTURE_GEN_R);
+	glDisable(GL_TEXTURE_GEN_Q);
+	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	glDisable(GL_TEXTURE_2D);
+	glActiveTexture(GL_TEXTURE0);
+}
+
+static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage, _GLFFLightSetup *p_light_setup, GLenum p_gl_light, const Vector3 &p_light_dir_world, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, RasterizerScene::InstanceBase **p_cull_result, int p_cull_count, bool p_subtractive, const Color &p_ambient_color, int p_max_distance_casters, int p_max_priority_casters, const _GLFFShadowMapLookup *p_shadow_map = nullptr) {
 	if (shadow_volume_cache.size() > SHADOW_VOLUME_CACHE_MAX_ENTRIES) {
 		shadow_volume_cache.clear();
 	}
@@ -3244,6 +3306,9 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 	glDisableClientState(GL_NORMAL_ARRAY);
 	glEnableClientState(GL_VERTEX_ARRAY);
 
+	// With a shadow map there are no volumes: the relight pass looks the
+	// map up instead (no stencil test).
+	if (!p_shadow_map) {
 	// Stencil is now cleared once, up front, alongside the frame's main
 	// color+depth clear (see render_scene()'s own comment on this) --
 	// not re-cleared here.
@@ -3467,6 +3532,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 	}
 
 	glDisable(GL_POLYGON_OFFSET_FILL);
+	} // !p_shadow_map
 
 	// godot-ports#55/#56: relight-culling AABB test. An earlier version
 	// swept each caster's AABB by the full SHADOW_EXTRUDE_DISTANCE
@@ -3532,12 +3598,17 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 	// redraw's depth is reliably <= the stored depth regardless of FP
 	// noise -- deterministic instead of a per-pixel coin flip.
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-	if (subtractive) {
-		glStencilFunc(GL_NOTEQUAL, 0, 0xFF);
+	if (p_shadow_map) {
+		glDisable(GL_STENCIL_TEST);
+		_shadow_lookup_begin(p_shadow_map, subtractive);
 	} else {
-		glStencilFunc(GL_EQUAL, 0, 0xFF);
+		if (subtractive) {
+			glStencilFunc(GL_NOTEQUAL, 0, 0xFF);
+		} else {
+			glStencilFunc(GL_EQUAL, 0, 0xFF);
+		}
+		glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
 	}
-	glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
 	glDepthFunc(GL_LEQUAL);
 	glDepthMask(GL_FALSE);
 	glEnable(GL_POLYGON_OFFSET_FILL);
@@ -3609,6 +3680,8 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 				// falls through to the draw below
 			} else if (instance->shadow_relight_inclusion == VS::SHADOW_RELIGHT_INCLUSION_NEVER) {
 				continue;
+			} else if (p_shadow_map) {
+				// Every receiver: the shadow map decides per pixel.
 			} else if (caster_count == 0) {
 				continue; // no real casters this frame -- nothing anywhere needs correcting
 			} else {
@@ -3819,7 +3892,13 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 			// pass enables/disables it per-surface, relight never
 			// touches it) -- fixed alongside for the same reason, even
 			// without a confirmed repro for it specifically.
-			glDisable(GL_ALPHA_TEST);
+			if (p_shadow_map && subtractive) {
+				// Only where the shadow map says "in shadow" (alpha 1).
+				glEnable(GL_ALPHA_TEST);
+				glAlphaFunc(GL_GREATER, 0.5f);
+			} else {
+				glDisable(GL_ALPHA_TEST);
+			}
 
 			// Same albedo as the base pass: vertex colour and albedo
 			// texture (triplanar excepted), or the added/overwritten light
@@ -3865,7 +3944,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 
 			RasterizerStorageGLFF::Texture *normal_tex = nullptr;
 			Vector3 light_obj;
-			if (!subtractive && scene->normal_maps_enabled && mat && !mat->ff_active && shader && shader->normal_map && !shader->uv1_triplanar && surface->has_tangents && surface->has_uvs) {
+			if (!subtractive && scene->normal_maps_enabled && (!p_shadow_map || p_shadow_map->unit >= 5) && mat && !mat->ff_active && shader && shader->normal_map && !shader->uv1_triplanar && surface->has_tangents && surface->has_uvs) {
 				light_obj = _dot3_light_object_space(instance->transform, p_light_dir_world);
 				if (light_obj != Vector3()) {
 					normal_tex = _material_normal_texture(p_storage, mat);
@@ -3900,6 +3979,10 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 		}
 	}
 	_fog_unbind_coords();
+	if (p_shadow_map) {
+		_shadow_lookup_end(p_shadow_map);
+		glDisable(GL_ALPHA_TEST);
+	}
 	glDisable(GL_STENCIL_TEST);
 	glDisable(GL_TEXTURE_2D);
 	glDisable(GL_COLOR_MATERIAL);
@@ -4961,6 +5044,253 @@ static void _draw_cube_reflection(RasterizerStorageGLFF::Surface *p_surface, GLe
 	_set_tex_matrix_scale(nullptr);
 }
 
+// Shadow maps (primary directional light): where ARB_depth_texture,
+// ARB_shadow and framebuffer objects exist, the stencil volumes are
+// replaced by a depth texture rendered from the light. The orthographic
+// light camera is fitted around a sphere enclosing the view frustum up to
+// the light's Max Distance (stable while the camera turns), snapped to
+// whole texels in light space (no shimmering while it moves), and
+// extended towards the light to every caster. The relight pass then
+// compares against it through ARB_shadow on its own texture unit.
+#define GLFF_DEPTH_COMPONENT24_SM 0x81A6
+
+bool RasterizerSceneGLFF::_shadow_map_prepare() {
+	if (shadow_map_fbo) {
+		return shadow_map_fbo_ok;
+	}
+	glGenTextures(1, &shadow_map_tex);
+	glBindTexture(GL_TEXTURE_2D, shadow_map_tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+	// Outside the map: lit (border depth 1.0; GL 1.3 border clamp).
+	const GLfloat border[4] = { 1, 1, 1, 1 };
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, 0x812D); // GL_CLAMP_TO_BORDER
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, 0x812D);
+	glTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, border);
+	glTexParameteri(GL_TEXTURE_2D, GLFF_TEXTURE_COMPARE_MODE, GLFF_COMPARE_R_TO_TEXTURE);
+	glTexParameteri(GL_TEXTURE_2D, GLFF_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+	glTexImage2D(GL_TEXTURE_2D, 0, GLFF_DEPTH_COMPONENT24_SM, shadow_map_size, shadow_map_size, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, nullptr);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	RasterizerStorageGLFF::track_texture_mem(shadow_map_mem, (uint64_t)shadow_map_size * shadow_map_size * 4);
+
+	GLuint prev = RasterizerStorageGLFF::bound_framebuffer;
+	glGenFramebuffersEXT(1, &shadow_map_fbo);
+	RasterizerStorageGLFF::bind_framebuffer(shadow_map_fbo);
+	glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT, GL_TEXTURE_2D, shadow_map_tex, 0);
+	glDrawBuffer(GL_NONE);
+	glReadBuffer(GL_NONE);
+	GLenum status = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
+	if (status != GL_FRAMEBUFFER_COMPLETE_EXT) {
+		// Some drivers want a colour attachment even if it's never drawn.
+		glGenRenderbuffersEXT(1, &shadow_map_dummy_rb);
+		glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, shadow_map_dummy_rb);
+		glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_RGBA, shadow_map_size, shadow_map_size);
+		glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, 0);
+		glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_RENDERBUFFER_EXT, shadow_map_dummy_rb);
+		glDrawBuffer(GL_COLOR_ATTACHMENT0_EXT);
+		glReadBuffer(GL_COLOR_ATTACHMENT0_EXT);
+		status = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
+	}
+	shadow_map_fbo_ok = status == GL_FRAMEBUFFER_COMPLETE_EXT;
+	RasterizerStorageGLFF::bind_framebuffer(prev);
+	print_verbose(vformat("GLFF: %dx%d shadow map %s.", shadow_map_size, shadow_map_size, shadow_map_fbo_ok ? "ready" : "framebuffer incomplete, using stencil shadows"));
+	return shadow_map_fbo_ok;
+}
+
+bool RasterizerSceneGLFF::_render_shadow_map(const Transform &p_light_xform, float p_max_distance, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, InstanceBase **p_cull_result, int p_cull_count, CameraMatrix &r_world_to_shadow) {
+	if (!_shadow_map_prepare()) {
+		return false;
+	}
+
+	// View frustum slice [near, max distance] in world space.
+	CameraMatrix inv_proj = p_cam_projection.inverse();
+	float max_dist = p_max_distance > 0.0f ? MIN(p_max_distance, (float)p_cam_projection.get_z_far()) : (float)p_cam_projection.get_z_far();
+	Vector3 corners[8];
+	int ci = 0;
+	for (int x = -1; x <= 1; x += 2) {
+		for (int y = -1; y <= 1; y += 2) {
+			Vector3 pn = inv_proj.xform(Vector3(x, y, -1));
+			Vector3 pf = inv_proj.xform(Vector3(x, y, 1));
+			float dn = -pn.z;
+			float df = -pf.z;
+			if (df > max_dist && df > dn) {
+				pf = pn + (pf - pn) * ((max_dist - dn) / (df - dn));
+			}
+			corners[ci++] = p_cam_transform.xform(pn);
+			corners[ci++] = p_cam_transform.xform(pf);
+		}
+	}
+	Vector3 center;
+	for (int i = 0; i < 8; i++) {
+		center += corners[i];
+	}
+	center /= 8.0f;
+	float radius = 0.0f;
+	for (int i = 0; i < 8; i++) {
+		radius = MAX(radius, corners[i].distance_to(center));
+	}
+	radius = Math::ceil(radius * 16.0f) / 16.0f; // stable size
+	if (radius <= 0.0f) {
+		return false;
+	}
+
+	// Light space: the light looks down its -Z. Snap the centre to texels.
+	Basis light_basis = p_light_xform.basis.orthonormalized();
+	Transform light_rot(light_basis, Vector3());
+	Transform world_to_light_rot = light_rot.affine_inverse();
+	Vector3 c_ls = world_to_light_rot.xform(center);
+	float texel = 2.0f * radius / shadow_map_size;
+	c_ls.x = Math::floor(c_ls.x / texel) * texel;
+	c_ls.y = Math::floor(c_ls.y / texel) * texel;
+
+	// Depth range: the sphere, extended towards the light to the casters.
+	float z_near_ls = c_ls.z + radius; // closest to the light (largest z)
+	float z_far_ls = c_ls.z - radius;
+	for (int i = 0; i < p_cull_count; i++) {
+		InstanceBase *inst = p_cull_result[i];
+		if (!inst->visible || inst->base_type != VS::INSTANCE_MESH || inst->cast_shadows == VS::SHADOW_CASTING_SETTING_OFF) {
+			continue;
+		}
+		AABB box = world_to_light_rot.xform(inst->transform.xform(storage->mesh_get_aabb(inst->base, RID())));
+		if (box.position.x > c_ls.x + radius || box.position.x + box.size.x < c_ls.x - radius || box.position.y > c_ls.y + radius || box.position.y + box.size.y < c_ls.y - radius) {
+			continue;
+		}
+		z_near_ls = MAX(z_near_ls, box.position.z + box.size.z);
+	}
+	z_near_ls += 1.0f;
+
+	Transform light_view_inv = Transform(light_basis, light_rot.xform(Vector3(c_ls.x, c_ls.y, z_near_ls)));
+	Transform world_to_light = light_view_inv.affine_inverse();
+	CameraMatrix light_proj;
+	light_proj.set_orthogonal(-radius, radius, -radius, radius, 0.0f, z_near_ls - z_far_ls);
+
+	// Render the casters' depth.
+	GLuint prev_fbo = RasterizerStorageGLFF::bound_framebuffer;
+	GLint prev_viewport[4];
+	glGetIntegerv(GL_VIEWPORT, prev_viewport);
+	RasterizerStorageGLFF::bind_framebuffer(shadow_map_fbo);
+	glViewport(0, 0, shadow_map_size, shadow_map_size);
+	glDisable(GL_SCISSOR_TEST);
+	glDepthMask(GL_TRUE);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	glEnable(GL_DEPTH_TEST);
+	glDepthFunc(GL_LESS);
+	glDisable(GL_LIGHTING);
+	glDisable(GL_BLEND);
+	bool fog_was_on = _fog_active;
+	glDisable(GL_FOG);
+	glDisable(GL_CULL_FACE);
+	glDisable(GL_TEXTURE_2D);
+	glDisable(GL_ALPHA_TEST);
+	glDisableClientState(GL_NORMAL_ARRAY);
+	glDisableClientState(GL_COLOR_ARRAY);
+	glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glEnable(GL_POLYGON_OFFSET_FILL);
+	glPolygonOffset(1.1f, 4.0f);
+
+	glMatrixMode(GL_PROJECTION);
+	glPushMatrix();
+	GLfloat m[16];
+	for (int i = 0; i < 4; i++) {
+		for (int j = 0; j < 4; j++) {
+			m[i * 4 + j] = light_proj.matrix[i][j];
+		}
+	}
+	glLoadMatrixf(m);
+	glMatrixMode(GL_MODELVIEW);
+	glPushMatrix();
+	_load_transform_gl(world_to_light, m);
+	glLoadMatrixf(m);
+
+	for (int i = 0; i < p_cull_count; i++) {
+		InstanceBase *inst = p_cull_result[i];
+		if (!inst->visible || inst->base_type != VS::INSTANCE_MESH || inst->cast_shadows == VS::SHADOW_CASTING_SETTING_OFF) {
+			continue;
+		}
+		RasterizerStorageGLFF::Mesh *mesh = storage->mesh_owner.getornull(inst->base);
+		if (!mesh || _shader_overrides_transform(_instance_first_shader(storage, inst, mesh))) {
+			continue;
+		}
+		glPushMatrix();
+		_load_transform_gl(inst->transform, m);
+		glMultMatrixf(m);
+		for (int s = 0; s < mesh->surfaces.size(); s++) {
+			RasterizerStorageGLFF::Surface *surface = mesh->surfaces[s];
+			if (surface->vertex_count == 0 || surface->primitive < VS::PRIMITIVE_TRIANGLES) {
+				continue;
+			}
+			RID mat_rid = inst->material_override.is_valid() ? inst->material_override : ((s < inst->materials.size() && inst->materials[s].is_valid()) ? inst->materials[s] : surface->material);
+			RasterizerStorageGLFF::Material *mat = storage->material_owner.getornull(mat_rid);
+			RasterizerStorageGLFF::Shader *shader = (mat && mat->shader.is_valid()) ? storage->shader_owner.getornull(mat->shader) : nullptr;
+			if (_surface_is_translucent(mat, shader, surface) || (shader && shader->depth_test_disabled)) {
+				continue; // GLES2 doesn't cast shadows from these either
+			}
+			// Alpha scissor (leaves, fences): cut out with the albedo alpha.
+			bool cutout = false;
+			PoolVector<Vector2>::Read ur;
+			if (mat && !mat->ff_active && shader && shader->use_alpha_scissor && surface->has_uvs && mat->albedo_texture.is_valid()) {
+				RasterizerStorageGLFF::Texture *tex = storage->texture_owner.getornull(mat->albedo_texture);
+				if (tex) {
+					tex = tex->get_ptr();
+				}
+				if (tex) {
+					cutout = true;
+					glEnable(GL_TEXTURE_2D);
+					glff_bind_texture(tex);
+					Vector2 uv_scale, uv_offset;
+					_material_uv_transform(mat, false, uv_scale, uv_offset);
+					_set_tex_matrix_uv(tex, uv_scale, uv_offset);
+					ur = surface->uvs.read();
+					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+					glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
+					glEnable(GL_ALPHA_TEST);
+					glAlphaFunc(GL_GREATER, mat->alpha_scissor_threshold);
+					glColor4f(1, 1, 1, 1);
+				}
+			}
+			PoolVector<Vector3>::Read vr = surface->vertices.read();
+			glVertexPointer(3, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
+			PoolVector<uint8_t>::Read ir;
+			if (surface->index_count > 0) {
+				ir = surface->index_array.read();
+			}
+			glff_draw_surface(surface, _primitive_to_gl(surface->primitive), ir.ptr());
+			if (cutout) {
+				glDisable(GL_ALPHA_TEST);
+				glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+				glDisable(GL_TEXTURE_2D);
+				_set_tex_matrix_scale(nullptr);
+			}
+		}
+		glPopMatrix();
+	}
+
+	glPopMatrix();
+	glMatrixMode(GL_PROJECTION);
+	glPopMatrix();
+	glMatrixMode(GL_MODELVIEW);
+	glDisable(GL_POLYGON_OFFSET_FILL);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glDepthFunc(GL_LEQUAL);
+	if (fog_was_on) {
+		glEnable(GL_FOG);
+	}
+	RasterizerStorageGLFF::bind_framebuffer(prev_fbo);
+	glViewport(prev_viewport[0], prev_viewport[1], prev_viewport[2], prev_viewport[3]);
+
+	// World -> [0,1] shadow texture coordinates and depth.
+	CameraMatrix bias;
+	bias.set_identity();
+	for (int i = 0; i < 3; i++) {
+		bias.matrix[i][i] = 0.5f;
+		bias.matrix[3][i] = 0.5f;
+	}
+	r_world_to_shadow = bias * light_proj * CameraMatrix(world_to_light);
+	return true;
+}
+
 // Instance batching (opaque pass): visible mesh instances of the same small
 // mesh with the same materials, layer mask and lights are drawn as one
 // world-space draw per surface, built on the CPU like a MultiMesh batch.
@@ -5360,7 +5690,8 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 		primary_shadow_gl_light = GL_LIGHT0; // begin() puts it in slot 0
 		// A Viewport framebuffer object without stencil can't take
 		// stencil shadows.
-		primary_light_casts_shadow = light->shadow_enabled && (probe_render ? (!probe_in_fbo || probe_fbo_stencil) : storage->current_target_has_stencil());
+		// (Shadow maps don't need stencil.)
+		primary_light_casts_shadow = light->shadow_enabled && (shadow_maps_enabled || (probe_render ? (!probe_in_fbo || probe_fbo_stencil) : storage->current_target_has_stencil()));
 		primary_light_relight_subtractive = light->shadow_relight_mode == VS::SHADOW_RELIGHT_MODE_SUBTRACTIVE;
 		primary_light_max_distance_casters = light->shadow_max_distance_casters;
 		primary_light_max_priority_casters = light->shadow_max_priority_casters;
@@ -6319,7 +6650,16 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	_fog_unbind_coords(); // shadow volumes draw other arrays
 
 	if (primary_light_casts_shadow) {
-		_render_primary_shadow_and_relight(storage, &light_setup, primary_shadow_gl_light, primary_directional_light_dir_world, p_cam_transform, p_cam_projection, p_cull_result, p_cull_count, primary_light_relight_subtractive, ambient_color, primary_light_max_distance_casters, primary_light_max_priority_casters);
+		_GLFFShadowMapLookup shadow_map;
+		bool use_shadow_map = false;
+		if (shadow_maps_enabled && primary_li) {
+			const RasterizerStorageGLFF::Light *light = storage->light_owner.getornull(primary_li->light);
+			shadow_map.texture = shadow_map_tex;
+			shadow_map.unit = max_texture_units - 1;
+			use_shadow_map = light && _render_shadow_map(primary_li->transform, light->param[VS::LIGHT_PARAM_SHADOW_MAX_DISTANCE], p_cam_transform, p_cam_projection, p_cull_result, p_cull_count, shadow_map.world_to_shadow);
+			shadow_map.texture = shadow_map_tex;
+		}
+		_render_primary_shadow_and_relight(storage, &light_setup, primary_shadow_gl_light, primary_directional_light_dir_world, p_cam_transform, p_cam_projection, p_cull_result, p_cull_count, primary_light_relight_subtractive, ambient_color, primary_light_max_distance_casters, primary_light_max_priority_casters, use_shadow_map ? &shadow_map : nullptr);
 	}
 
 	// godot-ports#31: capture+blur+blend the fully-composited opaque/
@@ -6540,6 +6880,21 @@ void RasterizerSceneGLFF::initialize() {
 	normalization_cube_tex = 0;
 	reflection_probes_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/reflection_probes", true) && has_cube_map && has_texgen_reflection_map;
 	sky_reflections_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/sky_reflections", true);
+	// Shadow maps where depth textures, ARB_shadow and FBOs exist.
+	shadow_maps_supported = ext && strstr(ext, "GL_ARB_depth_texture") && strstr(ext, "GL_ARB_shadow") && RasterizerStorageGLFF::fbo_supported && has_multitexture && max_texture_units >= 2;
+	bool shadow_maps_setting = GLOBAL_DEF("rendering/quality/gl_fixed_function/shadow_maps", true);
+	shadow_maps_enabled = shadow_maps_supported && shadow_maps_setting;
+	shadow_map_size = GLOBAL_DEF("rendering/quality/gl_fixed_function/shadow_map_size", 1024);
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/shadow_map_size", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/shadow_map_size", PROPERTY_HINT_ENUM, "512,1024,2048"));
+	{
+		GLint max_size = 0;
+		glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
+		int size = 512;
+		while (size * 2 <= shadow_map_size) {
+			size *= 2;
+		}
+		shadow_map_size = MIN(size, MAX(512, (int)max_size));
+	}
 	// Opaque mesh instances sharing a small mesh drawn as one batch.
 	instance_batching_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/instance_batching", true);
 	// Blurred, thresholded glow levels through framebuffer objects.

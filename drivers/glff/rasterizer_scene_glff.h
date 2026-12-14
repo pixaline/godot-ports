@@ -414,6 +414,20 @@ public:
 	// and mipmapped, one mip per glow level.
 	bool glow_fbo_enabled = true;
 	bool instance_batching_enabled = true;
+
+	// Shadow maps for the primary directional light (ARB_depth_texture +
+	// ARB_shadow + framebuffer objects); stencil volumes otherwise. See
+	// _render_shadow_map() in the .cpp.
+	bool shadow_maps_supported = false;
+	bool shadow_maps_enabled = false;
+	int shadow_map_size = 1024;
+	GLuint shadow_map_tex = 0;
+	GLuint shadow_map_fbo = 0;
+	GLuint shadow_map_dummy_rb = 0;
+	bool shadow_map_fbo_ok = false;
+	uint64_t shadow_map_mem = 0;
+	bool _shadow_map_prepare();
+	bool _render_shadow_map(const Transform &p_light_xform, float p_max_distance, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, InstanceBase **p_cull_result, int p_cull_count, CameraMatrix &r_world_to_shadow);
 	GLuint glow_fbo[2] = { 0, 0 };
 	GLuint glow_fbo_tex[2] = { 0, 0 };
 	int glow_fbo_w = 0;
