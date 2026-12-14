@@ -108,6 +108,10 @@ MAKE_PTRARGCONV(uint16_t, int64_t);
 MAKE_PTRARGCONV(int16_t, int64_t);
 MAKE_PTRARGCONV(uint32_t, int64_t);
 MAKE_PTRARGCONV(int32_t, int64_t);
+#ifdef NEED_LONG_INT
+MAKE_PTRARGCONV(unsigned int, int64_t);
+MAKE_PTRARGCONV(int, int64_t);
+#endif
 MAKE_PTRARG(int64_t);
 MAKE_PTRARG(uint64_t);
 MAKE_PTRARGCONV(float, double);

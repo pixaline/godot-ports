@@ -30,3 +30,7 @@
 
 
 #include <alloca.h>
+#include <unistd.h>
+
+// drivers/unix/file_access_unix.cpp uses the MSVC name without UNIX_ENABLED.
+#define _access access

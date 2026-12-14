@@ -128,6 +128,10 @@ def configure(env):
             "LIBC_FILEIO_ENABLED",
             # The toolchain is built with --disable-tls (emulated TLS only).
             "THREAD_LOCAL_UNSUPPORTED",
+            # newlib's int32_t/uint32_t are long/unsigned long on this target.
+            "NEED_LONG_INT",
+            # No sockets yet; skips drivers/unix/net_socket_posix.cpp.
+            "UNIX_SOCKET_UNAVAILABLE",
             ("_PSP_FW_VERSION", env["psp_fw_version"]),
             ("PSP_CPU_MHZ", env["psp_cpu_mhz"]),
             ("PSP_MAIN_STACK_KB", env["psp_main_stack_kb"]),

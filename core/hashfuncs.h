@@ -144,6 +144,11 @@ struct HashMapHasherDefault {
 	static _FORCE_INLINE_ uint32_t hash(uint8_t p_int) { return p_int; }
 	static _FORCE_INLINE_ uint32_t hash(int8_t p_int) { return (uint32_t)p_int; }
 	static _FORCE_INLINE_ uint32_t hash(wchar_t p_wchar) { return (uint32_t)p_wchar; }
+#ifdef NEED_LONG_INT
+	// int32_t/uint32_t are long here, so int/unsigned int need their own overloads.
+	static _FORCE_INLINE_ uint32_t hash(unsigned int p_int) { return p_int; }
+	static _FORCE_INLINE_ uint32_t hash(int p_int) { return (uint32_t)p_int; }
+#endif
 
 	static _FORCE_INLINE_ uint32_t hash(const StringName &p_string_name) { return p_string_name.hash(); }
 	static _FORCE_INLINE_ uint32_t hash(const NodePath &p_path) { return p_path.hash(); }
