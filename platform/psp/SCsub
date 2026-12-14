@@ -1,0 +1,60 @@
+#!/usr/bin/env python
+
+import os
+
+Import("env")
+
+psp_files = [
+    "godot_psp.cpp",
+    "os_psp.cpp",
+    "audio_driver_psp.cpp",
+    "joypad_psp.cpp",
+    "psp_runtime.c",
+]
+
+pspdev = os.environ["PSPDEV"]
+if env["psp_prx"]:
+    psp_files.append(env.File(os.path.join(pspdev, "psp", "sdk", "lib", "prxexports.o")))
+
+prog = env.add_program("#bin/godot", psp_files)
+
+# Resolve the firmware import stubs in place (same step as pspsdk's build.mak).
+env.AddPostAction(prog, "psp-fixup-imports $TARGET")
+
+
+# Package bin/godot.psp.<target>.elf as an EBOOT: bin/godot.psp.<target>.pbp.
+def make_eboot(target, source, env):
+    import subprocess
+
+    elf = str(source[0])
+    pbp = str(target[0])
+    base = pbp[: -len(".pbp")]
+    sfo = base + ".sfo"
+
+    def run(args):
+        print(" ".join(args))
+        subprocess.check_call(args, env=env["ENV"])
+
+    run(["mksfoex", "-d", "MEMSIZE=" + env["psp_memsize"], env["psp_title"], sfo])
+
+    if env["psp_prx"]:
+        payload = base + ".prx"
+        run(["psp-prxgen", elf, payload])
+    else:
+        payload = base + ".strip.elf"
+        run(["psp-strip", elf, "-o", payload])
+
+    icon0 = env["psp_icon0"] if env["psp_icon0"] != "" else "NULL"
+    pic1 = env["psp_pic1"] if env["psp_pic1"] != "" else "NULL"
+    # pack-pbp <out> PARAM.SFO ICON0.PNG ICON1.PMF PIC0.PNG PIC1.PNG SND0.AT3 DATA.PSP DATA.PSAR
+    run(["pack-pbp", pbp, sfo, icon0, "NULL", "NULL", pic1, "NULL", payload, "NULL"])
+
+    os.remove(sfo)
+    os.remove(payload)
+    return None
+
+
+elf_path = prog[0].abspath
+pbp_path = (elf_path[: -len(".elf")] if elf_path.endswith(".elf") else elf_path) + ".pbp"
+eboot = env.Command(pbp_path, prog, make_eboot)
+env.NoCache(eboot)

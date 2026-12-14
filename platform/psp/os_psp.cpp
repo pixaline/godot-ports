@@ -1,0 +1,437 @@
+/**************************************************************************/
+/*  os_psp.cpp                                                            */
+/**************************************************************************/
+/*                         This file is part of:                          */
+/*                             GODOT ENGINE                               */
+/*                        https://godotengine.org                         */
+/**************************************************************************/
+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
+/*                                                                        */
+/* Permission is hereby granted, free of charge, to any person obtaining  */
+/* a copy of this software and associated documentation files (the        */
+/* "Software"), to deal in the Software without restriction, including    */
+/* without limitation the rights to use, copy, modify, merge, publish,    */
+/* distribute, sublicense, and/or sell copies of the Software, and to     */
+/* permit persons to whom the Software is furnished to do so, subject to  */
+/* the following conditions:                                              */
+/*                                                                        */
+/* The above copyright notice and this permission notice shall be         */
+/* included in all copies or substantial portions of the Software.        */
+/*                                                                        */
+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
+/**************************************************************************/
+
+
+#include "os_psp.h"
+
+#include "core/io/logger.h"
+#include "core/os/dir_access.h"
+#include "core/os/file_access.h"
+#include "core/print_string.h"
+#include "drivers/dummy/rasterizer_dummy.h"
+#include "drivers/unix/dir_access_unix.h"
+#include "drivers/unix/file_access_unix.h"
+#include "main/main.h"
+#include "servers/visual/visual_server_raster.h"
+
+#include <pspdebug.h>
+#include <pspdisplay.h>
+#include <pspkernel.h>
+#include <psppower.h>
+#include <psputility.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/time.h>
+#include <time.h>
+
+SafeFlag OS_PSP::exit_requested;
+
+#ifdef PSP_DEBUG_SCREEN_ENABLED
+// Mirrors the engine log onto the screen. Only useful while there is no
+// renderer; GU output will draw over it.
+class PSPDebugScreenLogger : public Logger {
+public:
+	virtual void logv(const char *p_format, va_list p_list, bool p_err) _PRINTF_FORMAT_ATTRIBUTE_2_0 {
+		if (!should_log(p_err)) {
+			return;
+		}
+		char buf[512];
+		vsnprintf(buf, sizeof(buf), p_format, p_list);
+		pspDebugScreenPrintf("%s", buf);
+	}
+};
+#endif
+
+void OS_PSP::request_exit() {
+	exit_requested.set();
+}
+
+void OS_PSP::show_fatal_error(const char *p_message) {
+	fprintf(stderr, "FATAL: %s\n", p_message);
+#ifndef PSP_DEBUG_SCREEN_ENABLED
+	pspDebugScreenInit();
+#endif
+	pspDebugScreenPrintf("\nFATAL: %s\n", p_message);
+	sceKernelDelayThread(5 * 1000 * 1000);
+}
+
+/* Drivers */
+
+int OS_PSP::get_video_driver_count() const {
+	return 1;
+}
+
+const char *OS_PSP::get_video_driver_name(int p_driver) const {
+	return "Dummy";
+}
+
+int OS_PSP::get_current_video_driver() const {
+	return 0;
+}
+
+/* Lifecycle */
+
+void OS_PSP::initialize_core() {
+	ticks_start = sceKernelGetSystemTimeWide();
+
+	FileAccess::make_default<FileAccessUnix>(FileAccess::ACCESS_RESOURCES);
+	FileAccess::make_default<FileAccessUnix>(FileAccess::ACCESS_USERDATA);
+	FileAccess::make_default<FileAccessUnix>(FileAccess::ACCESS_FILESYSTEM);
+	DirAccess::make_default<DirAccessUnix>(DirAccess::ACCESS_RESOURCES);
+	DirAccess::make_default<DirAccessUnix>(DirAccess::ACCESS_USERDATA);
+	DirAccess::make_default<DirAccessUnix>(DirAccess::ACCESS_FILESYSTEM);
+}
+
+Error OS_PSP::initialize(const VideoMode &p_desired, int p_video_driver, int p_audio_driver) {
+	// The screen is fixed; project window settings don't apply.
+	current_videomode = p_desired;
+	current_videomode.width = SCREEN_WIDTH;
+	current_videomode.height = SCREEN_HEIGHT;
+	current_videomode.fullscreen = true;
+	current_videomode.resizable = false;
+
+	RasterizerDummy::make_current();
+	visual_server = memnew(VisualServerRaster);
+	visual_server->init();
+
+	AudioDriverManager::initialize(p_audio_driver);
+
+	input = memnew(InputDefault);
+	joypad = memnew(JoypadPSP(input));
+
+	resource_loader_dummy.instance();
+	ResourceLoader::add_resource_format_loader(resource_loader_dummy);
+
+	return OK;
+}
+
+void OS_PSP::finalize() {
+	delete_main_loop();
+
+	visual_server->finish();
+	memdelete(visual_server);
+	visual_server = nullptr;
+
+	memdelete(joypad);
+	joypad = nullptr;
+	memdelete(input);
+	input = nullptr;
+
+	ResourceLoader::remove_resource_format_loader(resource_loader_dummy);
+	resource_loader_dummy.unref();
+}
+
+void OS_PSP::finalize_core() {
+}
+
+void OS_PSP::set_main_loop(MainLoop *p_main_loop) {
+	main_loop = p_main_loop;
+	input->set_main_loop(p_main_loop);
+}
+
+void OS_PSP::delete_main_loop() {
+	if (main_loop) {
+		memdelete(main_loop);
+	}
+	main_loop = nullptr;
+}
+
+MainLoop *OS_PSP::get_main_loop() const {
+	return main_loop;
+}
+
+void OS_PSP::run() {
+	if (!main_loop) {
+		return;
+	}
+
+	main_loop->init();
+
+	while (!exit_requested.is_set()) {
+		joypad->process();
+		if (Main::iteration()) {
+			break;
+		}
+		// Pace to the 60 Hz display; also yields the CPU to lower-priority
+		// threads (audio runs higher, but loaders and the like don't).
+		sceDisplayWaitVblankStart();
+	}
+
+	main_loop->finish();
+}
+
+/* Identity and features */
+
+String OS_PSP::get_name() const {
+	return "PSP";
+}
+
+String OS_PSP::get_model_name() const {
+	return "PlayStation Portable";
+}
+
+bool OS_PSP::_check_internal_feature_support(const String &p_feature) {
+	return p_feature == "psp" || p_feature == "mobile";
+}
+
+int OS_PSP::get_processor_count() const {
+	return 1;
+}
+
+String OS_PSP::get_locale() const {
+	int lang = PSP_SYSTEMPARAM_LANGUAGE_ENGLISH;
+	sceUtilityGetSystemParamInt(PSP_SYSTEMPARAM_ID_INT_LANGUAGE, &lang);
+	switch (lang) {
+		case PSP_SYSTEMPARAM_LANGUAGE_JAPANESE:
+			return "ja";
+		case PSP_SYSTEMPARAM_LANGUAGE_FRENCH:
+			return "fr";
+		case PSP_SYSTEMPARAM_LANGUAGE_SPANISH:
+			return "es";
+		case PSP_SYSTEMPARAM_LANGUAGE_GERMAN:
+			return "de";
+		case PSP_SYSTEMPARAM_LANGUAGE_ITALIAN:
+			return "it";
+		case PSP_SYSTEMPARAM_LANGUAGE_DUTCH:
+			return "nl";
+		case PSP_SYSTEMPARAM_LANGUAGE_PORTUGUESE:
+			return "pt";
+		case PSP_SYSTEMPARAM_LANGUAGE_RUSSIAN:
+			return "ru";
+		case PSP_SYSTEMPARAM_LANGUAGE_KOREAN:
+			return "ko";
+		case PSP_SYSTEMPARAM_LANGUAGE_CHINESE_TRADITIONAL:
+			return "zh_TW";
+		case PSP_SYSTEMPARAM_LANGUAGE_CHINESE_SIMPLIFIED:
+			return "zh_CN";
+		default:
+			return "en";
+	}
+}
+
+String OS_PSP::get_user_data_dir() const {
+	// user:// lives next to the EBOOT: ms0:/PSP/GAME/<game>/userdata
+	return get_executable_path().get_base_dir().plus_file("userdata");
+}
+
+/* Messages */
+
+void OS_PSP::alert(const String &p_alert, const String &p_title) {
+	fprintf(stderr, "ALERT: %s: %s\n", p_title.utf8().get_data(), p_alert.utf8().get_data());
+#ifdef PSP_DEBUG_SCREEN_ENABLED
+	pspDebugScreenPrintf("ALERT: %s: %s\n", p_title.utf8().get_data(), p_alert.utf8().get_data());
+#endif
+}
+
+String OS_PSP::get_stdin_string() {
+	return "";
+}
+
+/* Display (fixed 480x272) */
+
+Point2 OS_PSP::get_mouse_position() const {
+	return Point2();
+}
+
+int OS_PSP::get_mouse_button_state() const {
+	return 0;
+}
+
+void OS_PSP::set_window_title(const String &p_title) {
+}
+
+void OS_PSP::set_video_mode(const VideoMode &p_video_mode, int p_screen) {
+}
+
+OS::VideoMode OS_PSP::get_video_mode(int p_screen) const {
+	return current_videomode;
+}
+
+void OS_PSP::get_fullscreen_mode_list(List<VideoMode> *p_list, int p_screen) const {
+	p_list->push_back(VideoMode(SCREEN_WIDTH, SCREEN_HEIGHT, true, false));
+}
+
+Size2 OS_PSP::get_window_size() const {
+	return Size2(SCREEN_WIDTH, SCREEN_HEIGHT);
+}
+
+bool OS_PSP::can_draw() const {
+	return false; // Dummy rasterizer for now.
+}
+
+/* Processes and environment */
+
+Error OS_PSP::execute(const String &p_path, const List<String> &p_arguments, bool p_blocking, ProcessID *r_child_id, String *r_pipe, int *r_exitcode, bool read_stderr, Mutex *p_pipe_mutex, bool p_open_console) {
+	return ERR_UNAVAILABLE;
+}
+
+Error OS_PSP::kill(const ProcessID &p_pid) {
+	return ERR_UNAVAILABLE;
+}
+
+bool OS_PSP::is_process_running(const ProcessID &p_pid) const {
+	return false;
+}
+
+bool OS_PSP::has_environment(const String &p_var) const {
+	return getenv(p_var.utf8().get_data()) != nullptr;
+}
+
+String OS_PSP::get_environment(const String &p_var) const {
+	const char *val = getenv(p_var.utf8().get_data());
+	return val ? String::utf8(val) : String();
+}
+
+bool OS_PSP::set_environment(const String &p_var, const String &p_value) const {
+	return setenv(p_var.utf8().get_data(), p_value.utf8().get_data(), 1) == 0;
+}
+
+/* Time */
+
+OS::Date OS_PSP::get_date(bool utc) const {
+	time_t t = time(nullptr);
+	struct tm lt;
+	if (utc) {
+		gmtime_r(&t, &lt);
+	} else {
+		localtime_r(&t, &lt);
+	}
+	Date ret;
+	ret.year = 1900 + lt.tm_year;
+	ret.month = (Month)(lt.tm_mon + 1);
+	ret.day = lt.tm_mday;
+	ret.weekday = (Weekday)lt.tm_wday;
+	ret.dst = lt.tm_isdst;
+	return ret;
+}
+
+OS::Time OS_PSP::get_time(bool utc) const {
+	time_t t = time(nullptr);
+	struct tm lt;
+	if (utc) {
+		gmtime_r(&t, &lt);
+	} else {
+		localtime_r(&t, &lt);
+	}
+	Time ret;
+	ret.hour = lt.tm_hour;
+	ret.min = lt.tm_min;
+	ret.sec = lt.tm_sec;
+	return ret;
+}
+
+OS::TimeZoneInfo OS_PSP::get_time_zone_info() const {
+	time_t t = time(nullptr);
+	struct tm lt;
+	localtime_r(&t, &lt);
+
+	char name[16];
+	strftime(name, 16, "%Z", &lt);
+	name[15] = 0;
+
+	char bias_buf[16];
+	strftime(bias_buf, 16, "%z", &lt);
+	bias_buf[15] = 0;
+	int bias = 0;
+	sscanf(bias_buf, "%d", &bias);
+
+	// ISO 8601 (+hhmm) to minutes.
+	int hour = bias / 100;
+	int minutes = bias % 100;
+
+	TimeZoneInfo ret;
+	ret.name = name;
+	ret.bias = bias < 0 ? hour * 60 - minutes : hour * 60 + minutes;
+	return ret;
+}
+
+uint64_t OS_PSP::get_unix_time() const {
+	return time(nullptr);
+}
+
+uint64_t OS_PSP::get_system_time_secs() const {
+	struct timeval tv;
+	gettimeofday(&tv, nullptr);
+	return uint64_t(tv.tv_sec);
+}
+
+uint64_t OS_PSP::get_system_time_msecs() const {
+	struct timeval tv;
+	gettimeofday(&tv, nullptr);
+	return uint64_t(tv.tv_sec) * 1000 + uint64_t(tv.tv_usec) / 1000;
+}
+
+void OS_PSP::delay_usec(uint32_t p_usec) const {
+	sceKernelDelayThread(p_usec);
+}
+
+uint64_t OS_PSP::get_ticks_usec() const {
+	return uint64_t(sceKernelGetSystemTimeWide()) - ticks_start;
+}
+
+/* Power */
+
+OS::PowerState OS_PSP::get_power_state() {
+	if (!scePowerIsBatteryExist()) {
+		return POWERSTATE_NO_BATTERY;
+	}
+	if (scePowerIsBatteryCharging()) {
+		return POWERSTATE_CHARGING;
+	}
+	if (scePowerIsPowerOnline()) {
+		return POWERSTATE_CHARGED;
+	}
+	return POWERSTATE_ON_BATTERY;
+}
+
+int OS_PSP::get_power_seconds_left() {
+	int minutes = scePowerGetBatteryLifeTime();
+	return minutes >= 0 ? minutes * 60 : -1;
+}
+
+int OS_PSP::get_power_percent_left() {
+	int percent = scePowerGetBatteryLifePercent();
+	return percent >= 0 ? percent : -1;
+}
+
+OS_PSP::OS_PSP() {
+	Vector<Logger *> loggers;
+	loggers.push_back(memnew(StdLogger));
+#ifdef PSP_DEBUG_SCREEN_ENABLED
+	loggers.push_back(memnew(PSPDebugScreenLogger));
+#endif
+	_set_logger(memnew(CompositeLogger(loggers)));
+
+	AudioDriverManager::add_driver(&audio_driver);
+}
+
+OS_PSP::~OS_PSP() {
+}
