@@ -6917,7 +6917,7 @@ void RasterizerSceneGLFF::initialize() {
 	bool shadow_maps_setting = GLOBAL_DEF("rendering/quality/gl_fixed_function/shadow_maps", true);
 	shadow_maps_enabled = shadow_maps_supported && shadow_maps_setting;
 	shadow_map_size = GLOBAL_DEF("rendering/quality/gl_fixed_function/shadow_map_size", 1024);
-	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/shadow_map_size", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/shadow_map_size", PROPERTY_HINT_ENUM, "512,1024,2048"));
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/shadow_map_size", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/shadow_map_size", PROPERTY_HINT_ENUM, "512:512,1024:1024,2048:2048"));
 	{
 		GLint max_size = 0;
 		glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_size);
