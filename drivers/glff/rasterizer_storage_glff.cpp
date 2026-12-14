@@ -29,6 +29,10 @@ static void *_glff_get_proc(const char *p_name) {
 	return f ? f : dlsym(RTLD_DEFAULT, p_name);
 #endif
 }
+// GLFF calls glBlendEquation(GL_FUNC_ADD) to reset state everywhere; GL
+// 1.2/1.3 drivers without EXT_blend_minmax/subtract have no such entry
+// point at all, and FUNC_ADD is all they can do anyway.
+static void _glff_blend_equation_noop(GLenum) {}
 #define GLFF_ALIAS(m_core, m_ext)                                   \
 	if (!glad_##m_core) {                                           \
 		glad_##m_core = (decltype(glad_##m_core))_glff_get_proc(#m_ext); \
@@ -52,9 +56,10 @@ static bool _glff_has_ext(const char *p_ext_list, const char *p_name) {
 
 // Extension fallbacks for missing core 1.4/1.5 functions; returns whether
 // VBOs, separate blending and fog coordinates are usable.
-static void _glff_load_extension_aliases(const char *p_ext, int p_major, int p_minor, bool &r_vbo, bool &r_blend_separate, bool &r_fog_coord) {
+static void _glff_load_extension_aliases(const char *p_ext, int p_major, int p_minor, bool &r_vbo, bool &r_blend_separate, bool &r_fog_coord, bool &r_blend_minmax_subtract) {
 	bool gl14 = p_major > 1 || (p_major == 1 && p_minor >= 4);
 	bool gl15 = p_major > 1 || (p_major == 1 && p_minor >= 5);
+	r_blend_minmax_subtract = gl14 || (_glff_has_ext(p_ext, "GL_EXT_blend_minmax") && _glff_has_ext(p_ext, "GL_EXT_blend_subtract"));
 	r_vbo = gl15 || _glff_has_ext(p_ext, "GL_ARB_vertex_buffer_object");
 	r_blend_separate = gl14 || _glff_has_ext(p_ext, "GL_EXT_blend_func_separate");
 	r_fog_coord = gl14 || _glff_has_ext(p_ext, "GL_EXT_fog_coord");
@@ -72,9 +77,16 @@ static void _glff_load_extension_aliases(const char *p_ext, int p_major, int p_m
 	if (r_fog_coord && !gl14) {
 		GLFF_ALIAS(glFogCoordPointer, glFogCoordPointerEXT);
 	}
+	if (!gl14) {
+		GLFF_ALIAS(glBlendEquation, glBlendEquationEXT);
+		if (!glad_glBlendEquation) {
+			glad_glBlendEquation = (PFNGLBLENDEQUATIONPROC)_glff_blend_equation_noop;
+		}
+	}
 	r_vbo = r_vbo && glad_glGenBuffers && glad_glDeleteBuffers && glad_glBindBuffer && glad_glBufferData && glad_glBufferSubData;
 	r_blend_separate = r_blend_separate && glad_glBlendFuncSeparate;
 	r_fog_coord = r_fog_coord && glad_glFogCoordPointer;
+	r_blend_minmax_subtract = r_blend_minmax_subtract && glad_glBlendEquation != (PFNGLBLENDEQUATIONPROC)_glff_blend_equation_noop;
 #else
 	// Linked directly (OS X SDK headers, Windows): only trust core versions,
 	// except on Apple where core and extension names share one dispatch.
@@ -82,6 +94,7 @@ static void _glff_load_extension_aliases(const char *p_ext, int p_major, int p_m
 	r_vbo = gl15;
 	r_blend_separate = gl14;
 	r_fog_coord = gl14;
+	r_blend_minmax_subtract = gl14;
 #endif
 #endif
 }
@@ -104,6 +117,7 @@ RasterizerStorageGLFF *RasterizerStorageGLFF::singleton = nullptr;
 bool RasterizerStorageGLFF::npot_supported = false;
 bool RasterizerStorageGLFF::blend_func_separate_supported = false;
 bool RasterizerStorageGLFF::fog_coord_supported = false;
+bool RasterizerStorageGLFF::blend_minmax_subtract_supported = false;
 bool RasterizerStorageGLFF::fbo_supported = false;
 bool RasterizerStorageGLFF::fbo_packed_depth_stencil = false;
 GLuint RasterizerStorageGLFF::bound_framebuffer = 0;
@@ -1848,7 +1862,7 @@ void RasterizerStorageGLFF::initialize() {
 		sscanf(gl_version, "%d.%d", &gl_major, &gl_minor);
 	}
 	bool has_vbo = false;
-	_glff_load_extension_aliases((const char *)glGetString(GL_EXTENSIONS), gl_major, gl_minor, has_vbo, blend_func_separate_supported, fog_coord_supported);
+	_glff_load_extension_aliases((const char *)glGetString(GL_EXTENSIONS), gl_major, gl_minor, has_vbo, blend_func_separate_supported, fog_coord_supported, blend_minmax_subtract_supported);
 	vbo_enabled = use_vbo && has_vbo;
 	if (vbo_enabled) {
 		glBindBuffer(GL_ARRAY_BUFFER, 0);

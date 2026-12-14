@@ -218,6 +218,9 @@ public:
 	// GL 1.4 glBlendFuncSeparate.
 	// GL 1.4 or EXT_fog_coord glFogCoordPointer (height fog).
 	static bool fog_coord_supported;
+	// glBlendEquation with GL_MIN/MAX/(REVERSE_)SUBTRACT (GL 1.4 or
+	// EXT_blend_minmax + EXT_blend_subtract): glow threshold.
+	static bool blend_minmax_subtract_supported;
 	static bool blend_func_separate_supported;
 	// GL storage size for a texture dimension: the size itself with NPOT
 	// support, else the next power of two.
