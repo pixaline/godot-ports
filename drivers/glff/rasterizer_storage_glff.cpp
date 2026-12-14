@@ -611,11 +611,13 @@ void RasterizerStorageGLFF::_texture_upload(Texture *texture, const Ref<Image> &
 	_get_gl_format(texture->format, img, gl_format, gl_internal_format, gl_type);
 
 	bool want_mipmaps = (texture->flags & VS::TEXTURE_FLAG_MIPMAPS) && p_level == 0;
-	// 16-bit budget: mipmapped textures only (3D surfaces); UI, fonts and
-	// render targets keep full precision.
-	if (texture_config.use_16bit && want_mipmaps) {
+	// 16-bit budget: mipmapped textures (3D surfaces), or with "All" every
+	// colour texture. Fonts (L8/LA8) and render targets keep full precision.
+	// RGBA picks its layout from the alpha: 5551 keeps 5-bit colour for
+	// opaque and cut-out images, 4444 is only for blended alpha.
+	if (texture_config.use_16bit && (want_mipmaps || texture_config.use_16bit_all) && !texture->is_render_target) {
 		if (gl_internal_format == GL_RGBA) {
-			gl_internal_format = GL_RGBA4;
+			gl_internal_format = img->detect_alpha() == Image::ALPHA_BLEND ? GL_RGBA4 : GL_RGB5_A1;
 		} else if (gl_internal_format == GL_RGB) {
 			gl_internal_format = GL_RGB5;
 		}
@@ -652,9 +654,10 @@ void RasterizerStorageGLFF::_texture_upload(Texture *texture, const Ref<Image> &
 		// godot-ports#40: fill the POT-allocated storage's top-left
 		// sub-rect; a glTexImage2D at a non-POT size fails outright on
 		// GL 1.2 drivers without GL_ARB_texture_non_power_of_two.
-		if (!texture->gl_storage_allocated || pot_w > texture->gl_alloc_width || pot_h > texture->gl_alloc_height || texture->gl_resized_pot || texture->gl_mipmap_levels > 1) {
+		if (!texture->gl_storage_allocated || pot_w > texture->gl_alloc_width || pot_h > texture->gl_alloc_height || texture->gl_resized_pot || texture->gl_mipmap_levels > 1 || texture->gl_internal_format_cache != gl_internal_format) {
 			texture->gl_alloc_width = pot_w;
 			texture->gl_alloc_height = pot_h;
+			texture->gl_internal_format_cache = gl_internal_format;
 			glTexImage2D(GL_TEXTURE_2D, p_level, gl_internal_format, texture->gl_alloc_width, texture->gl_alloc_height, 0, gl_format, gl_type, nullptr);
 			texture->gl_storage_allocated = true;
 		}
@@ -691,6 +694,7 @@ void RasterizerStorageGLFF::_texture_upload(Texture *texture, const Ref<Image> &
 		up->get_mipmap_offset_size_and_dimensions(base + i, ofs, size, w, h);
 		glTexImage2D(GL_TEXTURE_2D, p_level + i, gl_internal_format, w, h, 0, gl_format, gl_type, r.ptr() + ofs);
 	}
+	texture->gl_internal_format_cache = gl_internal_format;
 
 	texture->gl_alloc_width = MAX(1, up->get_width() >> base);
 	texture->gl_alloc_height = MAX(1, up->get_height() >> base);
@@ -1909,14 +1913,19 @@ void RasterizerStorageGLFF::initialize() {
 	int size_setting = GLOBAL_DEF("rendering/quality/gl_fixed_function/max_texture_size", -1);
 	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/max_texture_size", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/max_texture_size", PROPERTY_HINT_ENUM, "Automatic:-1,GPU Limit:0,256:256,512:512,1024:1024,2048:2048"));
 	int bit16_setting = GLOBAL_DEF("rendering/quality/gl_fixed_function/16_bit_textures", 2);
-	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/16_bit_textures", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/16_bit_textures", PROPERTY_HINT_ENUM, "Off,On,Automatic"));
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/16_bit_textures", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/16_bit_textures", PROPERTY_HINT_ENUM, "Off,3D Only,Automatic,All"));
 	{
 		int vram_mb = _glff_video_memory_mb((const char *)glGetString(GL_EXTENSIONS));
 		int tier = GLOBAL_GET("rendering/quality/gl_fixed_function/target_gpu");
 		int auto_size = 0;
 		bool auto_16bit = false;
+		bool auto_16bit_all = false;
 		if (vram_mb > 0) {
-			if (vram_mb <= 32) {
+			if (vram_mb <= 8) {
+				auto_size = 512;
+				auto_16bit = true;
+				auto_16bit_all = true;
+			} else if (vram_mb <= 32) {
 				auto_size = 512;
 				auto_16bit = true;
 			} else if (vram_mb <= 64) {
@@ -1934,7 +1943,8 @@ void RasterizerStorageGLFF::initialize() {
 		}
 		texture_config.size_limit = size_setting < 0 ? auto_size : size_setting;
 		texture_config.use_16bit = bit16_setting == 2 ? auto_16bit : bit16_setting != 0;
-		print_verbose(vformat("GLFF: video memory %s, texture size limit %s%s, 16-bit textures %s%s.", vram_mb > 0 ? itos(vram_mb) + " MB" : String("unknown"), texture_config.size_limit > 0 ? itos(texture_config.size_limit) : String("GPU limit"), size_setting < 0 ? " (automatic)" : "", texture_config.use_16bit ? "on" : "off", bit16_setting == 2 ? " (automatic)" : ""));
+		texture_config.use_16bit_all = texture_config.use_16bit && (bit16_setting == 2 ? auto_16bit_all : bit16_setting == 3);
+		print_verbose(vformat("GLFF: video memory %s, texture size limit %s%s, 16-bit textures %s%s.", vram_mb > 0 ? itos(vram_mb) + " MB" : String("unknown"), texture_config.size_limit > 0 ? itos(texture_config.size_limit) : String("GPU limit"), size_setting < 0 ? " (automatic)" : "", texture_config.use_16bit_all ? "on (all)" : (texture_config.use_16bit ? "on (3D)" : "off"), bit16_setting == 2 ? " (automatic)" : ""));
 	}
 
 	// Vertex buffers need GL 1.5 or ARB_vertex_buffer_object. The setting

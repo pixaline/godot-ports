@@ -194,6 +194,7 @@ public:
 		// rendering/quality/gl_fixed_function/*: texture budget and upload.
 		int size_limit; // max_texture_size, 0 = GPU limit
 		bool use_16bit; // 16_bit_textures, for mipmapped (3D) textures
+		bool use_16bit_all; // 16_bit_textures "All": 2D and UI too (not fonts or render targets)
 		bool upload_on_first_use;
 		// textures_keep_original() (the editor): keep each texture's image
 		// after upload. Otherwise it's released once uploaded and read back
@@ -210,6 +211,7 @@ public:
 			has_s3tc = false;
 			size_limit = 0;
 			use_16bit = false;
+			use_16bit_all = false;
 			upload_on_first_use = true;
 			keep_original = false;
 		}
@@ -2422,6 +2424,7 @@ public:
 				break;
 			case GL_RGBA4:
 			case GL_RGB5:
+			case GL_RGB5_A1:
 				bpp = 2;
 				break;
 			default:
