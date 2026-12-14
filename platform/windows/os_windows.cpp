@@ -1582,28 +1582,34 @@ Error OS_Windows::initialize(const VideoMode &p_desired, int p_video_driver, int
 
 	// GLES2 and GLFF both use a legacy (wglCreateContext) context.
 	bool gles3_context = (p_video_driver == VIDEO_DRIVER_GLES3);
-#ifdef GLFF_ENABLED
-	const bool fallback_to_glff = GLOBAL_GET("rendering/quality/driver/fallback_to_glff");
-#endif
 
 	bool editor = Engine::get_singleton()->is_editor_hint();
 	bool gl_initialization_error = false;
 
+	// Driver to use when GLES3 isn't available, -1 for none.
+	int legacy_fallback_driver = (GLOBAL_GET("rendering/quality/driver/fallback_to_gles2") || editor) ? VIDEO_DRIVER_GLES2 : -1;
+#ifdef GLFF_ENABLED
+	const bool fallback_to_glff = GLOBAL_GET("rendering/quality/driver/fallback_to_glff");
+	if (legacy_fallback_driver == -1 && fallback_to_glff) {
+		legacy_fallback_driver = VIDEO_DRIVER_GLFF;
+	}
+#endif
+
+	// Shown in the error dialog, since release builds have no console.
+	String gl_diagnostics;
+
 	gl_context = NULL;
 	while (!gl_context) {
 		gl_context = memnew(ContextGL_Windows(hWnd, gles3_context));
+		const Error err = gl_context->initialize();
+		gl_diagnostics += String(gles3_context ? "OpenGL 3.3 context: " : "Legacy OpenGL context: ") + gl_context->get_diagnostics() + "\n";
 
-		if (gl_context->initialize() != OK) {
+		if (err != OK) {
 			memdelete(gl_context);
 			gl_context = NULL;
 
-			if (GLOBAL_GET("rendering/quality/driver/fallback_to_gles2") || editor) {
-				if (!gles3_context) {
-					gl_initialization_error = true;
-					break;
-				}
-
-				p_video_driver = VIDEO_DRIVER_GLES2;
+			if (gles3_context && legacy_fallback_driver != -1) {
+				p_video_driver = legacy_fallback_driver;
 				gles3_context = false;
 			} else {
 				gl_initialization_error = true;
@@ -1612,16 +1618,32 @@ Error OS_Windows::initialize(const VideoMode &p_desired, int p_video_driver, int
 		}
 	}
 
-	while (true) {
+	while (!gl_initialization_error) {
 		if (gles3_context) {
 			if (RasterizerGLES3::is_viable() == OK) {
 				RasterizerGLES3::register_config();
 				RasterizerGLES3::make_current();
 				break;
 			} else {
-				if (GLOBAL_GET("rendering/quality/driver/fallback_to_gles2") || editor) {
-					p_video_driver = VIDEO_DRIVER_GLES2;
+				gl_diagnostics += "GLES3: not supported by this context.\n";
+				if (legacy_fallback_driver != -1) {
+					p_video_driver = legacy_fallback_driver;
 					gles3_context = false;
+#ifdef GLFF_ENABLED
+					// GLFF can't run on the 3.3 core profile context, and GLES2 may
+					// still hand over to GLFF below, so switch to a legacy context.
+					gl_context->release_current();
+					memdelete(gl_context);
+					gl_context = memnew(ContextGL_Windows(hWnd, false));
+					const Error err = gl_context->initialize();
+					gl_diagnostics += "Legacy OpenGL context: " + gl_context->get_diagnostics() + "\n";
+					if (err != OK) {
+						memdelete(gl_context);
+						gl_context = NULL;
+						gl_initialization_error = true;
+						break;
+					}
+#endif
 					continue;
 				} else {
 					gl_initialization_error = true;
@@ -1635,6 +1657,7 @@ Error OS_Windows::initialize(const VideoMode &p_desired, int p_video_driver, int
 					RasterizerGLFF::register_config();
 					RasterizerGLFF::make_current();
 				} else {
+					gl_diagnostics += "GLFF: needs OpenGL 1.2 or later.\n";
 					gl_initialization_error = true;
 				}
 				break;
@@ -1655,13 +1678,17 @@ Error OS_Windows::initialize(const VideoMode &p_desired, int p_video_driver, int
 				RasterizerGLES2::make_current();
 				break;
 			} else {
+				gl_diagnostics += "GLES2: not supported by this context.\n";
 #ifdef GLFF_ENABLED
-				if (fallback_to_glff && RasterizerGLFF::is_viable() == OK) {
-					print_line("GLES2 is not supported by this GPU/driver, using the GLFF (OpenGL 1.2) renderer.");
-					p_video_driver = VIDEO_DRIVER_GLFF;
-					RasterizerGLFF::register_config();
-					RasterizerGLFF::make_current();
-					break;
+				if (fallback_to_glff) {
+					if (RasterizerGLFF::is_viable() == OK) {
+						print_line("GLES2 is not supported by this GPU/driver, using the GLFF (OpenGL 1.2) renderer.");
+						p_video_driver = VIDEO_DRIVER_GLFF;
+						RasterizerGLFF::register_config();
+						RasterizerGLFF::make_current();
+						break;
+					}
+					gl_diagnostics += "GLFF: needs OpenGL 1.2 or later.\n";
 				}
 #endif
 				gl_initialization_error = true;
@@ -1671,8 +1698,10 @@ Error OS_Windows::initialize(const VideoMode &p_desired, int p_video_driver, int
 	}
 
 	if (gl_initialization_error) {
+		ERR_PRINT("Unable to initialize video driver:\n" + gl_diagnostics);
 		OS::get_singleton()->alert("Your video card driver does not support any of the supported OpenGL versions.\n"
-								   "Please update your drivers or if you have a very old or integrated GPU, upgrade it.",
+								   "Please update your drivers or if you have a very old or integrated GPU, upgrade it.\n\n" +
+						gl_diagnostics,
 				"Unable to initialize Video driver");
 		return ERR_UNAVAILABLE;
 	}

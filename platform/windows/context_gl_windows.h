@@ -51,6 +51,7 @@ class ContextGL_Windows {
 	bool opengl_3_context;
 	bool use_vsync;
 	bool vsync_via_compositor;
+	String diagnostics; // Pixel format, GL strings, or the step that failed.
 
 	PFNWGLSWAPINTERVALEXTPROC wglSwapIntervalEXT;
 	PFNWGLGETSWAPINTERVALEXTPROC wglGetSwapIntervalEXT;
@@ -74,6 +75,7 @@ public:
 	void swap_buffers();
 
 	Error initialize();
+	String get_diagnostics() const;
 
 	void set_use_vsync(bool p_use);
 	bool is_using_vsync() const;
