@@ -275,6 +275,13 @@ public:
 	};
 	mutable RID_Owner<ReflectionProbeInstance> reflection_probe_instance_owner;
 	bool reflection_probes_enabled;
+	// Framebuffer object for probe faces (one, shared; the cube face is
+	// attached per pass). Without it faces render in the window corner.
+	GLuint probe_fbo = 0;
+	GLuint probe_depth_rb = 0;
+	int probe_fbo_size = 0;
+	bool probe_fbo_stencil = false;
+	bool _probe_fbo_bind(ReflectionProbeInstance *p_probe, int p_face);
 	virtual RID reflection_probe_instance_create(RID p_probe) {
 		ReflectionProbeInstance *rpi = memnew(ReflectionProbeInstance);
 		rpi->probe = p_probe;

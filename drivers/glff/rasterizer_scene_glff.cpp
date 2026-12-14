@@ -4540,14 +4540,21 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// scissored, copied into the probe's cube map at the end.
 	ReflectionProbeInstance *probe_render = nullptr;
 	GLuint probe_prev_fbo = 0;
+	bool probe_in_fbo = false;
 	if (p_reflection_probe.is_valid()) {
 		probe_render = reflection_probe_instance_owner.getornull(p_reflection_probe);
 		if (!probe_render || !probe_render->cube || p_reflection_probe_pass < 0 || p_reflection_probe_pass >= 6) {
 			return;
 		}
-		// The probe size is capped to the window, so render in the window.
+		// Straight into the cube face where framebuffer objects exist,
+		// else in the window's corner (size capped to the window) and
+		// copied at the end.
 		probe_prev_fbo = RasterizerStorageGLFF::bound_framebuffer;
-		RasterizerStorageGLFF::bind_framebuffer(0);
+		static const int face_of_step[6] = { 1, 0, 3, 2, 5, 4 };
+		probe_in_fbo = _probe_fbo_bind(probe_render, face_of_step[p_reflection_probe_pass]);
+		if (!probe_in_fbo) {
+			RasterizerStorageGLFF::bind_framebuffer(0);
+		}
 		glViewport(0, 0, probe_render->size, probe_render->size);
 		glEnable(GL_SCISSOR_TEST);
 		glScissor(0, 0, probe_render->size, probe_render->size);
@@ -4713,7 +4720,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 		primary_shadow_gl_light = GL_LIGHT0; // begin() puts it in slot 0
 		// A Viewport framebuffer object without stencil can't take
 		// stencil shadows.
-		primary_light_casts_shadow = light->shadow_enabled && (probe_render || storage->current_target_has_stencil());
+		primary_light_casts_shadow = light->shadow_enabled && (probe_render ? (!probe_in_fbo || probe_fbo_stencil) : storage->current_target_has_stencil());
 		primary_light_relight_subtractive = light->shadow_relight_mode == VS::SHADOW_RELIGHT_MODE_SUBTRACTIVE;
 		primary_light_max_distance_casters = light->shadow_max_distance_casters;
 		primary_light_max_priority_casters = light->shadow_max_priority_casters;
@@ -5673,9 +5680,15 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 		// Steps are -X, +X, -Y, +Y, -Z, +Z (VisualServerScene), as GLES2.
 		static const int face_of_step[6] = { 1, 0, 3, 2, 5, 4 };
 		glBindTexture(GL_TEXTURE_CUBE_MAP, probe_render->cube);
-		glCopyTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face_of_step[p_reflection_probe_pass], 0, 0, 0, 0, 0, probe_render->size, probe_render->size);
-		glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
+		if (!probe_in_fbo) {
+			glCopyTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face_of_step[p_reflection_probe_pass], 0, 0, 0, 0, 0, probe_render->size, probe_render->size);
+		}
 		probe_render->faces_done |= 1 << p_reflection_probe_pass;
+		if (probe_in_fbo && probe_render->faces_done == 0x3F && probe_render->levels > 1) {
+			// Rendering into level 0 doesn't trigger SGIS mipmap generation.
+			glGenerateMipmapEXT(GL_TEXTURE_CUBE_MAP);
+		}
+		glBindTexture(GL_TEXTURE_CUBE_MAP, 0);
 		glDisable(GL_SCISSOR_TEST);
 		RasterizerStorageGLFF::bind_framebuffer(probe_prev_fbo);
 	}
@@ -5718,7 +5731,7 @@ bool RasterizerSceneGLFF::reflection_probe_instance_begin_render(RID p_instance,
 		return false;
 	}
 	Size2 window = OS::get_singleton()->get_window_size();
-	int limit = MIN(256, (int)MIN(window.width, window.height));
+	int limit = RasterizerStorageGLFF::fbo_supported ? 256 : MIN(256, (int)MIN(window.width, window.height));
 	int size = 16;
 	while (size * 2 <= MIN(probe->resolution, limit)) {
 		size *= 2;
@@ -5753,6 +5766,49 @@ bool RasterizerSceneGLFF::reflection_probe_instance_begin_render(RID p_instance,
 		RasterizerStorageGLFF::track_texture_mem(rpi->mem, RasterizerStorageGLFF::estimate_gl_mem(size, size, GL_RGB, rpi->levels > 1) * 6);
 	}
 	rpi->faces_done = 0;
+	return true;
+}
+
+#define GLFF_DEPTH24_STENCIL8 0x88F0
+#define GLFF_DEPTH_COMPONENT24 0x81A6
+
+// Binds the shared probe framebuffer with face p_face of the probe's cube
+// as colour. The depth (+ stencil) renderbuffer follows the probe's size
+// (EXT_framebuffer_object wants equal attachment sizes). Returns false (nothing bound) when unsupported or incomplete.
+bool RasterizerSceneGLFF::_probe_fbo_bind(ReflectionProbeInstance *p_probe, int p_face) {
+	if (!RasterizerStorageGLFF::fbo_supported) {
+		return false;
+	}
+	if (!probe_fbo) {
+		glGenFramebuffersEXT(1, &probe_fbo);
+		glGenRenderbuffersEXT(1, &probe_depth_rb);
+	}
+	RasterizerStorageGLFF::bind_framebuffer(probe_fbo);
+	if (probe_fbo_size != p_probe->size) {
+		probe_fbo_size = p_probe->size;
+		glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, probe_depth_rb);
+		probe_fbo_stencil = RasterizerStorageGLFF::fbo_packed_depth_stencil;
+		glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, probe_fbo_stencil ? GLFF_DEPTH24_STENCIL8 : GLFF_DEPTH_COMPONENT24, probe_fbo_size, probe_fbo_size);
+		glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, 0);
+		glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_DEPTH_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, probe_depth_rb);
+		glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_STENCIL_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, probe_fbo_stencil ? probe_depth_rb : 0);
+	}
+	glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_CUBE_MAP_POSITIVE_X + p_face, p_probe->cube, 0);
+	GLenum status = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
+	if (status != GL_FRAMEBUFFER_COMPLETE_EXT && probe_fbo_stencil) {
+		// Packed depth-stencil refused here: depth only, no shadows.
+		probe_fbo_stencil = false;
+		glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_STENCIL_ATTACHMENT_EXT, GL_RENDERBUFFER_EXT, 0);
+		glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, probe_depth_rb);
+		glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GLFF_DEPTH_COMPONENT24, probe_fbo_size, probe_fbo_size);
+		glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, 0);
+		status = glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
+	}
+	if (status != GL_FRAMEBUFFER_COMPLETE_EXT) {
+		glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_CUBE_MAP_POSITIVE_X + p_face, 0, 0);
+		RasterizerStorageGLFF::bind_framebuffer(0);
+		return false;
+	}
 	return true;
 }
 
