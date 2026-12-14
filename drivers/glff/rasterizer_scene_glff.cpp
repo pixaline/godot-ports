@@ -4961,6 +4961,206 @@ static void _draw_cube_reflection(RasterizerStorageGLFF::Surface *p_surface, GLe
 	_set_tex_matrix_scale(nullptr);
 }
 
+// Instance batching (opaque pass): visible mesh instances of the same small
+// mesh with the same materials, layer mask and lights are drawn as one
+// world-space draw per surface, built on the CPU like a MultiMesh batch.
+// The first instance (in opaque order) runs the normal per-surface state
+// setup with an identity model matrix; at its draw, every member's
+// geometry goes out at once and the others are skipped. Only plain
+// opaque SpatialMaterials qualify: anything needing per-instance passes or
+// state (lightmaps, probes, reflections, Dot3, emission textures,
+// next_pass, grow, billboards, distance fade, vertex colours, ...) is
+// drawn per instance as before. Stencil shadows and their relight still
+// go per instance.
+static const int BATCH_MAX_SURFACE_VERTICES = 128;
+struct _GLFFInstanceBatch {
+	int head;
+	LocalVector<int> members; // cull indices, head first
+};
+static LocalVector<int> _batch_group_of; // per cull index, -1 = none
+static LocalVector<_GLFFInstanceBatch> _batch_groups;
+
+static bool _batch_material_ok(RasterizerStorageGLFF *p_storage, RID p_material, const RasterizerStorageGLFF::Surface *p_surface, bool p_reflections, bool p_normal_maps) {
+	if (p_surface->primitive != VS::PRIMITIVE_TRIANGLES || p_surface->vertex_count > BATCH_MAX_SURFACE_VERTICES || !p_surface->has_normals) {
+		return false;
+	}
+	const RasterizerStorageGLFF::Material *mat = p_storage->material_owner.getornull(p_material);
+	if (!mat) {
+		return true;
+	}
+	if (mat->ff_active || mat->next_pass.is_valid()) {
+		return false;
+	}
+	const RasterizerStorageGLFF::Shader *sh = mat->shader.is_valid() ? p_storage->shader_owner.getornull(mat->shader) : nullptr;
+	if (_surface_is_translucent(mat, sh, p_surface)) {
+		return false;
+	}
+	if (!sh) {
+		return true;
+	}
+	if (sh->depth_test_disabled || sh->alpha_blend || sh->depth_draw_mode != RasterizerStorageGLFF::Shader::DEPTH_DRAW_OPAQUE || sh->blend_mode != RasterizerStorageGLFF::GLFF_BLEND_MIX) {
+		return false;
+	}
+	if (sh->grow_enabled || sh->emission_texture || sh->uv1_triplanar || sh->distance_fade_alpha || sh->shadows_disabled || sh->albedo_from_vertex_color || sh->alpha_from_vertex_color || _shader_overrides_transform(sh)) {
+		return false;
+	}
+	if ((p_normal_maps && sh->normal_map) || (p_reflections && !sh->specular_disabled)) {
+		return false;
+	}
+	return true;
+}
+
+static uint64_t _batch_key(RasterizerStorageGLFF *p_storage, const RasterizerScene::InstanceBase *p_instance, const RasterizerStorageGLFF::Mesh *p_mesh) {
+	uint64_t h = hash_djb2_one_64(p_instance->base.get_id());
+	h = hash_djb2_one_64(p_instance->layer_mask, h);
+	for (int s = 0; s < p_mesh->surfaces.size(); s++) {
+		RID m = p_instance->material_override.is_valid() ? p_instance->material_override : ((s < p_instance->materials.size() && p_instance->materials[s].is_valid()) ? p_instance->materials[s] : p_mesh->surfaces[s]->material);
+		h = hash_djb2_one_64(m.get_id(), h);
+	}
+	h = hash_djb2_one_64(p_instance->light_instances.size(), h);
+	for (int l = 0; l < p_instance->light_instances.size(); l++) {
+		h = hash_djb2_one_64(p_instance->light_instances[l].get_id(), h);
+	}
+	return h;
+}
+
+// Same key, checked field by field (the hash may collide).
+static bool _batch_same(const RasterizerScene::InstanceBase *p_a, const RasterizerScene::InstanceBase *p_b, const RasterizerStorageGLFF::Mesh *p_mesh) {
+	if (p_a->base != p_b->base || p_a->layer_mask != p_b->layer_mask || p_a->material_override != p_b->material_override || p_a->light_instances.size() != p_b->light_instances.size()) {
+		return false;
+	}
+	for (int l = 0; l < p_a->light_instances.size(); l++) {
+		if (p_a->light_instances[l] != p_b->light_instances[l]) {
+			return false;
+		}
+	}
+	for (int s = 0; s < p_mesh->surfaces.size(); s++) {
+		RID ma = (s < p_a->materials.size()) ? p_a->materials[s] : RID();
+		RID mb = (s < p_b->materials.size()) ? p_b->materials[s] : RID();
+		if (ma != mb) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Groups the opaque-order instances; groups of one are dropped.
+static void _build_instance_batches(RasterizerStorageGLFF *p_storage, RasterizerScene::InstanceBase **p_cull_result, int p_cull_count, const Vector<int> &p_order, bool p_reflections, bool p_normal_maps, bool p_rendering_probe) {
+	_batch_group_of.resize(p_cull_count);
+	for (int i = 0; i < p_cull_count; i++) {
+		_batch_group_of[i] = -1;
+	}
+	_batch_groups.clear();
+	HashMap<uint64_t, int> group_by_key;
+	for (int o = 0; o < p_order.size(); o++) {
+		int ci = p_order[o];
+		const RasterizerScene::InstanceBase *inst = p_cull_result[ci];
+		if (!inst->visible || inst->base_type != VS::INSTANCE_MESH || inst->skeleton.is_valid() || inst->material_overlay.is_valid() || inst->lightmap.is_valid() || inst->lightmap_capture_data.size() == 12 || (!p_rendering_probe && inst->reflection_probe_instances.size() > 0)) {
+			continue;
+		}
+		const RasterizerStorageGLFF::Mesh *mesh = p_storage->mesh_owner.getornull(inst->base);
+		if (!mesh || mesh->surfaces.size() == 0) {
+			continue;
+		}
+		bool ok = true;
+		for (int s = 0; s < mesh->surfaces.size() && ok; s++) {
+			const RasterizerStorageGLFF::Surface *surface = mesh->surfaces[s];
+			if (surface->vertex_count == 0) {
+				continue;
+			}
+			RID m = inst->material_override.is_valid() ? inst->material_override : ((s < inst->materials.size() && inst->materials[s].is_valid()) ? inst->materials[s] : surface->material);
+			ok = _batch_material_ok(p_storage, m, surface, p_reflections, p_normal_maps);
+		}
+		if (!ok) {
+			continue;
+		}
+		uint64_t key = _batch_key(p_storage, inst, mesh);
+		const int *g = group_by_key.getptr(key);
+		if (g) {
+			_GLFFInstanceBatch &group = _batch_groups[*g];
+			if (_batch_same(p_cull_result[group.head], inst, mesh)) {
+				group.members.push_back(ci);
+				_batch_group_of[ci] = *g;
+			}
+		} else {
+			_GLFFInstanceBatch group;
+			group.head = ci;
+			group.members.push_back(ci);
+			_batch_group_of[ci] = _batch_groups.size();
+			group_by_key.set(key, _batch_groups.size());
+			_batch_groups.push_back(group);
+		}
+	}
+	for (uint32_t g = 0; g < _batch_groups.size(); g++) {
+		if (_batch_groups[g].members.size() < 2) {
+			_batch_group_of[_batch_groups[g].head] = -1;
+		}
+	}
+}
+
+// Draws surface p_surface_index of every member in world space (the
+// modelview is the view matrix), reusing the MultiMesh batch arrays.
+static void _draw_instance_batch(RasterizerStorageGLFF *p_storage, RasterizerScene::InstanceBase **p_cull_result, const LocalVector<int> &p_members, int p_surface_index, GLenum p_primitive) {
+	const RasterizerStorageGLFF::Mesh *mesh = p_storage->mesh_owner.getornull(p_cull_result[p_members[0]]->base);
+	RasterizerStorageGLFF::Surface *surface = mesh->surfaces[p_surface_index];
+	int vcount = surface->vertex_count;
+	int icount = surface->index_count > 0 ? surface->index_count : vcount;
+	bool want_uvs = surface->has_uvs;
+	PoolVector<Vector3>::Read vr = surface->vertices.read();
+	PoolVector<Vector3>::Read nr = surface->normals.read();
+	PoolVector<Vector2>::Read ur;
+	if (want_uvs) {
+		ur = surface->uvs.read();
+	}
+	PoolVector<uint8_t>::Read ir;
+	if (surface->index_count > 0) {
+		ir = surface->index_array.read();
+	}
+	bool index32 = surface->vertex_count >= (1 << 16);
+
+	for (uint32_t m = 0; m < p_members.size(); m++) {
+		const Transform &xform = p_cull_result[p_members[m]]->transform;
+		if ((int)_mm_vertices.size() + vcount > MM_BATCH_MAX_VERTICES) {
+			_flush_mm_batch(p_primitive, true, false, want_uvs);
+		}
+		real_t det = xform.basis.determinant();
+		Basis normal_basis = Math::is_zero_approx(det) ? xform.basis : xform.basis.inverse().transposed();
+		bool mirrored = det < 0;
+		uint32_t base = _mm_vertices.size();
+		for (int v = 0; v < vcount; v++) {
+			_mm_vertices.push_back(xform.xform(vr[v]));
+			_mm_normals.push_back(normal_basis.xform(nr[v]).normalized());
+			if (want_uvs) {
+				_mm_uvs.push_back(ur[v]);
+			}
+		}
+		for (int k = 0; k + 2 < icount; k += 3) {
+			uint32_t a, b, c;
+			if (surface->index_count > 0) {
+				if (index32) {
+					const uint32_t *ix = (const uint32_t *)ir.ptr();
+					a = ix[k];
+					b = ix[k + 1];
+					c = ix[k + 2];
+				} else {
+					const uint16_t *ix = (const uint16_t *)ir.ptr();
+					a = ix[k];
+					b = ix[k + 1];
+					c = ix[k + 2];
+				}
+			} else {
+				a = k;
+				b = k + 1;
+				c = k + 2;
+			}
+			_mm_indices.push_back(base + a);
+			_mm_indices.push_back(base + (mirrored ? c : b));
+			_mm_indices.push_back(base + (mirrored ? b : c));
+		}
+	}
+	_flush_mm_batch(p_primitive, true, false, want_uvs);
+}
+
 // Phase 3 (godot-ports#14 proposal): real mesh/material rendering, walking
 // p_cull_result instead of Phase 1's hardcoded test triangle. Scope
 // deliberately excludes (see rasterizer_storage_glff.h's Surface/Material
@@ -5280,9 +5480,25 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 		}
 	}
 
+	// Instance batches for the opaque pass (see _draw_instance_batch()).
+	_batch_groups.clear();
+	if (instance_batching_enabled && opaque_order.size() == p_cull_count) {
+		_build_instance_batches(storage, p_cull_result, p_cull_count, opaque_order, sky_reflection_cube || sky_reflection_sphere, normal_maps_enabled, probe_render != nullptr);
+	}
+
 	for (int pass = 0; pass < 3; pass++) {
 		for (int i = 0; i < p_cull_count; i++) {
 			InstanceBase *instance = p_cull_result[pass == 0 ? opaque_order[i] : (pass == 1 ? back_to_front[i] : i)];
+			const LocalVector<int> *batch_members = nullptr;
+			if (pass == 0 && _batch_groups.size()) {
+				int g = _batch_group_of[opaque_order[i]];
+				if (g >= 0) {
+					if (_batch_groups[g].head != opaque_order[i]) {
+						continue; // drawn with its batch's first instance
+					}
+					batch_members = &_batch_groups[g].members;
+				}
+			}
 			if (instance->visible && instance->base_type == VS::INSTANCE_IMMEDIATE) {
 				_render_immediate_instance(storage, &light_setup, p_cam_transform, p_cam_projection, instance, pass, scene_lit);
 				continue;
@@ -5420,7 +5636,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 					matrix_pushed = false;
 				}
 				if (!matrix_pushed) {
-					Transform draw_xform = _billboard_transform(instance->transform, shader, p_cam_transform, p_cam_projection);
+					Transform draw_xform = batch_members ? Transform() : _billboard_transform(instance->transform, shader, p_cam_transform, p_cam_projection);
 					fog_xform = draw_xform;
 					glPushMatrix();
 					GLfloat gl_model[16];
@@ -5851,7 +6067,11 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						}
 					}
 
-					glff_draw_surface(surface, gl_primitive, ir.ptr());
+					if (batch_members) {
+						_draw_instance_batch(storage, p_cull_result, *batch_members, _surface_elements[e].surface, gl_primitive);
+					} else {
+						glff_draw_surface(surface, gl_primitive, ir.ptr());
+					}
 				}
 				if (dot3_surface) {
 					_reset_dot3_units();
@@ -6320,6 +6540,8 @@ void RasterizerSceneGLFF::initialize() {
 	normalization_cube_tex = 0;
 	reflection_probes_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/reflection_probes", true) && has_cube_map && has_texgen_reflection_map;
 	sky_reflections_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/sky_reflections", true);
+	// Opaque mesh instances sharing a small mesh drawn as one batch.
+	instance_batching_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/instance_batching", true);
 	// Blurred, thresholded glow levels through framebuffer objects.
 	glow_fbo_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/glow_framebuffers", true);
 	// Height fog costs a CPU pass over every drawn vertex while enabled.

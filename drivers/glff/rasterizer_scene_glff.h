@@ -413,6 +413,7 @@ public:
 	// textures at a quarter of the capture's size; [0] ends up blurred
 	// and mipmapped, one mip per glow level.
 	bool glow_fbo_enabled = true;
+	bool instance_batching_enabled = true;
 	GLuint glow_fbo[2] = { 0, 0 };
 	GLuint glow_fbo_tex[2] = { 0, 0 };
 	int glow_fbo_w = 0;
