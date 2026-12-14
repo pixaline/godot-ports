@@ -6376,25 +6376,7 @@ void RasterizerStorageGLES2::initialize() {
 	}
 #endif
 
-#if defined(GLES_OVER_GL) && !defined(GLAD_ENABLED)
-	// Legacy desktop GL through system headers (old macOS targets): this
-	// hardware predates GL 3, so query features instead of assuming them.
-	config.float_texture_supported = config.extensions.has("GL_ARB_texture_float");
-	config.s3tc_supported = config.extensions.has("GL_EXT_texture_compression_s3tc");
-	config.pvrtc_supported = false;
-	config.etc1_supported = false;
-	// NPOT is core in GL 2.0, but GL 2.0-era GPUs that don't advertise the
-	// extension fall back to software for NPOT repeat/mipmaps.
-	config.support_npot_repeat_mipmap = config.extensions.has("GL_ARB_texture_non_power_of_two");
-	{
-		// GL 1.x drivers (e.g. Mac OS X 10.4's) without the extension reject
-		// any non-power-of-two texture size, even clamped and non-mipmapped.
-		const char *gl_version = (const char *)glGetString(GL_VERSION);
-		const int gl_major = gl_version ? atoi(gl_version) : 0;
-		config.support_npot = gl_major >= 2 || config.support_npot_repeat_mipmap;
-	}
-	config.depth_buffer_internalformat = GL_DEPTH_COMPONENT24;
-#elif defined(GLES_OVER_GL)
+#ifdef GLES_OVER_GL
 	config.float_texture_supported = true;
 	config.s3tc_supported = true;
 	config.pvrtc_supported = false;

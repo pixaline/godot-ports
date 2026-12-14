@@ -7,11 +7,9 @@
 #include "servers/visual/rasterizer.h"
 #include "servers/visual/shader_language.h"
 
-// Same platform GL header indirection GLES2 already uses successfully on
-// this hardware (drivers/gles2/shader_gles2.h) -- platform_config.h picks
-// <OpenGL/gl.h> (via platform/osx/glfixes.h) on OSX. GLFF never needs any
-// of glfixes.h's FBO/VAO APPLE/EXT renames (no FBO, no VBO/VAO under the
-// strict-GL-1.2 floor, see proposal §2), just the base GL 1.2 entry points.
+// The platform's GLES2 GL header (platform_config.h's GLES2_INCLUDE_H), as
+// in drivers/gles2/shader_gles2.h. GLFF only needs the GL 1.2 entry points
+// (strict-GL-1.2 floor, see proposal §2).
 #include "platform_config.h"
 #include GLES2_INCLUDE_H
 

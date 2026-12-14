@@ -39,9 +39,7 @@
 #ifdef GLFF_ENABLED
 #include "drivers/glff/rasterizer_glff.h"
 #endif
-#ifndef GLES3_DISABLED
 #include "drivers/gles3/rasterizer_gles3.h"
-#endif
 #include "main/main.h"
 #include "servers/visual/visual_server_raster.h"
 
