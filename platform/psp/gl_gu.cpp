@@ -335,9 +335,13 @@ bool gu_ready = false;
 
 const char *gl_vendor = "Sony / Godot";
 const char *gl_renderer = "PSP Graphics Engine (sceGu)";
-const char *gl_version = "1.2 sceGu";
+// 1.3 for glCompressedTexImage2D (GLFF wants it with S3TC); nothing else
+// in GLFF keys off 1.3.
+const char *gl_version = "1.3 sceGu";
 // Deliberately short: GLFF enables each feature from this list.
-const char *gl_extensions = "GL_ARB_texture_compression GL_EXT_texture_edge_clamp GL_SGIS_texture_edge_clamp";
+// NVX_gpu_memory_info reports the 2 MB of VRAM, which puts GLFF's automatic
+// texture budget at 512 px and 16-bit for everything.
+const char *gl_extensions = "GL_ARB_texture_compression GL_EXT_texture_compression_s3tc GL_EXT_texture_edge_clamp GL_SGIS_texture_edge_clamp GL_NVX_gpu_memory_info";
 
 void set_error(GLenum p_error) {
 	if (st.error == GL_NO_ERROR) {
@@ -420,7 +424,15 @@ void texture_free_all(Texture &p_tex) {
 	p_tex.flipped = false;
 }
 
+bool psm_is_dxt(int p_psm) {
+	return p_psm == GU_PSM_DXT1 || p_psm == GU_PSM_DXT3 || p_psm == GU_PSM_DXT5;
+}
+
+// Bytes per pixel; 0 for DXT (see dxt_level_size()).
 int psm_bpp(int p_psm) {
+	if (psm_is_dxt(p_psm)) {
+		return 0;
+	}
 	return p_psm == GU_PSM_8888 ? 4 : 2;
 }
 
@@ -430,9 +442,35 @@ int psm_for_internal_format(GLint p_internal_format) {
 			return GU_PSM_4444;
 		case GL_RGB5:
 			return GU_PSM_5650;
+		case GL_RGB5_A1:
+			return GU_PSM_5551;
 		default:
 			return GU_PSM_8888;
 	}
+}
+
+int psm_for_compressed_format(GLenum p_format) {
+	switch (p_format) {
+		case GL_COMPRESSED_RGB_S3TC_DXT1_EXT:
+		case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT:
+			return GU_PSM_DXT1;
+		case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT:
+			return GU_PSM_DXT3;
+		case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
+			return GU_PSM_DXT5;
+		default:
+			return -1;
+	}
+}
+
+int dxt_block_bytes(int p_psm) {
+	return p_psm == GU_PSM_DXT1 ? 8 : 16;
+}
+
+// DXT levels: rows of 4x4 blocks, the buffer width (stride) in pixels is
+// the width rounded up to a whole block.
+size_t dxt_level_size(int p_psm, int p_w, int p_h) {
+	return (size_t)((p_w + 3) / 4) * ((p_h + 3) / 4) * dxt_block_bytes(p_psm);
 }
 
 bool is_pot(int p_v) {
@@ -470,12 +508,13 @@ bool texture_alloc_level(Texture &p_tex, int p_level, int p_w, int p_h, int p_ps
 		set_error(GL_INVALID_OPERATION); // mip levels must share level 0's format
 		return false;
 	}
-	int stride = stride_for(p_w, p_tex.bpp);
+	bool dxt = psm_is_dxt(p_tex.psm);
+	int stride = dxt ? (p_w + 3) / 4 * 4 : stride_for(p_w, p_tex.bpp);
 	if (p_tex.level_data[p_level] && p_tex.level_w[p_level] == p_w && p_tex.level_h[p_level] == p_h) {
 		return true;
 	}
 	texture_free_level(p_tex, p_level);
-	size_t size = (size_t)stride * p_h * p_tex.bpp;
+	size_t size = dxt ? dxt_level_size(p_tex.psm, p_w, p_h) : (size_t)stride * p_h * p_tex.bpp;
 	p_tex.level_data[p_level] = memalign(16, size);
 	if (!p_tex.level_data[p_level]) {
 		set_error(GL_OUT_OF_MEMORY);
@@ -597,6 +636,10 @@ void texture_upload(Texture &p_tex, int p_level, int p_x, int p_y, int p_w, int 
 		set_error(GL_INVALID_ENUM);
 		return;
 	}
+	if (psm_is_dxt(p_tex.psm)) {
+		set_error(GL_INVALID_OPERATION); // no sub-images into compressed levels
+		return;
+	}
 	int comps = format_components(p_format);
 	if (!comps) {
 		set_error(GL_INVALID_ENUM);
@@ -634,7 +677,7 @@ void texture_upload(Texture &p_tex, int p_level, int p_x, int p_y, int p_w, int 
 
 // Box-filters level n into n + 1 down to 1x1 (RGBA8888 and 16-bit).
 void texture_generate_mipmaps(Texture &p_tex) {
-	if (!p_tex.level_data[0]) {
+	if (!p_tex.level_data[0] || psm_is_dxt(p_tex.psm)) {
 		return;
 	}
 	texture_wait_idle(p_tex);
@@ -1745,6 +1788,9 @@ void glGetIntegerv(GLenum pname, GLint *data) {
 		case GL_DEPTH_BITS:
 			data[0] = 16;
 			break;
+		case 0x9047: // GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX, in KB
+			data[0] = 2048;
+			break;
 		default:
 			// Unknown or vendor queries (memory info...): leave untouched.
 			set_error(GL_INVALID_ENUM);
@@ -2367,8 +2413,104 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, G
 	st.texture_dirty = true;
 }
 
+// S3TC blocks to the GE's layout (PPSSPP GPU/Common/TextureDecoder.h): the
+// colour block has its halves swapped (indices first, then the two 565
+// endpoints), DXT3/5 put the alpha block after the colour block, and DXT5
+// stores its two alpha endpoints after the 48 index bits.
+static void dxt_block_to_ge(uint8_t *d, const uint8_t *s, int p_psm) {
+	const uint8_t *color = p_psm == GU_PSM_DXT1 ? s : s + 8;
+	memcpy(d, color + 4, 4);
+	memcpy(d + 4, color, 4);
+	if (p_psm == GU_PSM_DXT3) {
+		memcpy(d + 8, s, 8);
+	} else if (p_psm == GU_PSM_DXT5) {
+		memcpy(d + 8, s + 2, 6);
+		d[14] = s[0];
+		d[15] = s[1];
+	}
+}
+
 void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const void *data) {
-	set_error(GL_INVALID_ENUM); // S3TC isn't advertised; GLFF decompresses
+	Texture *t = bound_texture();
+	if (target != GL_TEXTURE_2D || st.active_unit != 0 || !t) {
+		set_error(GL_INVALID_OPERATION);
+		return;
+	}
+	int psm = psm_for_compressed_format(internalformat);
+	if (psm < 0) {
+		set_error(GL_INVALID_ENUM);
+		return;
+	}
+	if (!is_pot(width) || !is_pot(height)) {
+		set_error(GL_INVALID_VALUE);
+		return;
+	}
+	if (!data || (size_t)imageSize != dxt_level_size(psm, width, height)) {
+		set_error(GL_INVALID_VALUE);
+		return;
+	}
+	if (!texture_alloc_level(*t, level, width, height, psm)) {
+		return;
+	}
+	int block = dxt_block_bytes(psm);
+	int blocks = imageSize / block;
+	const uint8_t *src = (const uint8_t *)data;
+	uint8_t *dst = (uint8_t *)t->level_data[level];
+	for (int i = 0; i < blocks; i++) {
+		dxt_block_to_ge(dst + i * block, src + i * block, psm);
+	}
+	sceKernelDcacheWritebackRange(dst, imageSize);
+	if (level == 0) {
+		t->flipped = false;
+	}
+	st.texture_dirty = true;
+}
+
+// One texel of a GE-layout DXT block, for glGetTexImage. Like the GE (and
+// PPSSPP), DXT3/5 colour blocks also use the 3-colour mode when c0 <= c1.
+static void dxt_decode_texel(const uint8_t *b, int p_psm, int x, int y, uint8_t *r_rgba) {
+	uint16_t c[2] = { (uint16_t)(b[4] | (b[5] << 8)), (uint16_t)(b[6] | (b[7] << 8)) };
+	int rgb[4][3];
+	for (int i = 0; i < 2; i++) {
+		rgb[i][0] = (c[i] >> 8) & 0xF8;
+		rgb[i][1] = (c[i] >> 3) & 0xFC;
+		rgb[i][2] = (c[i] << 3) & 0xF8;
+	}
+	bool four = c[0] > c[1];
+	for (int k = 0; k < 3; k++) {
+		rgb[2][k] = four ? (2 * rgb[0][k] + rgb[1][k]) / 3 : (rgb[0][k] + rgb[1][k]) / 2;
+		rgb[3][k] = four ? (rgb[0][k] + 2 * rgb[1][k]) / 3 : 0;
+	}
+	int idx = (b[y] >> (x * 2)) & 3;
+	r_rgba[0] = rgb[idx][0];
+	r_rgba[1] = rgb[idx][1];
+	r_rgba[2] = rgb[idx][2];
+	r_rgba[3] = (p_psm == GU_PSM_DXT1 && !four && idx == 3) ? 0 : 255;
+	if (p_psm == GU_PSM_DXT3) {
+		int row = b[8 + y * 2] | (b[9 + y * 2] << 8);
+		r_rgba[3] = ((row >> (x * 4)) & 0xF) * 17;
+	} else if (p_psm == GU_PSM_DXT5) {
+		uint64_t bits = 0;
+		for (int i = 0; i < 6; i++) {
+			bits |= (uint64_t)b[8 + i] << (8 * i);
+		}
+		int a0 = b[14];
+		int a1 = b[15];
+		int i = (int)((bits >> (12 * y + 3 * x)) & 7);
+		int a;
+		if (i == 0) {
+			a = a0;
+		} else if (i == 1) {
+			a = a1;
+		} else if (a0 > a1) {
+			a = ((8 - i) * a0 + (i - 1) * a1) / 7;
+		} else if (i < 6) {
+			a = ((6 - i) * a0 + (i - 1) * a1) / 5;
+		} else {
+			a = i == 6 ? 0 : 255;
+		}
+		r_rgba[3] = (uint8_t)a;
+	}
 }
 
 // GE transfer from the current draw buffer into a level; flips via the texture matrix.
@@ -2399,6 +2541,10 @@ static void copy_framebuffer(Texture &p_tex, int p_level, int p_dx, int p_dy, in
 		p_h = lh - p_dy;
 	}
 	if (p_w <= 0 || p_h <= 0) {
+		return;
+	}
+	if (psm_is_dxt(p_tex.psm)) {
+		set_error(GL_INVALID_OPERATION);
 		return;
 	}
 	int sy = SCR_H - p_y - p_h; // top row in GE coordinates
@@ -2469,6 +2615,18 @@ void glGetTexImage(GLenum target, GLint level, GLenum format, GLenum type, void 
 	list_restart(); // the GE may still be copying into it
 	int w = t->level_w[level];
 	int h = t->level_h[level];
+	if (psm_is_dxt(t->psm)) {
+		int block = dxt_block_bytes(t->psm);
+		int blocks_w = (w + 3) / 4;
+		const uint8_t *src = (const uint8_t *)t->level_data[level];
+		uint8_t *dst = (uint8_t *)pixels;
+		for (int y = 0; y < h; y++) {
+			for (int x = 0; x < w; x++) {
+				dxt_decode_texel(src + ((size_t)(y / 4) * blocks_w + x / 4) * block, t->psm, x & 3, y & 3, dst + ((size_t)y * w + x) * 4);
+			}
+		}
+		return;
+	}
 	int stride_bytes = t->level_stride[level] * t->bpp;
 	const unsigned char *src = (const unsigned char *)t->level_data[level];
 	sceKernelDcacheInvalidateRange((void *)src, (size_t)h * stride_bytes);
