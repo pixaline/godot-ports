@@ -52,6 +52,7 @@ def get_flags():
         ("tools", False),
         # Modules that can't work here (no sockets, dlopen, SSE, editor-only)
         # or are too heavy for 32/64 MB. Enable explicitly if needed.
+        ("builtin_pcre2_with_jit", False),
         ("module_bullet_enabled", False),
         ("module_denoise_enabled", False),
         ("module_enet_enabled", False),
@@ -116,6 +117,9 @@ def configure(env):
 
     # -G0: no small-data section; a binary this size overflows the $gp range.
     env.Append(CCFLAGS=["-G0"])
+    # int32_t is long here; int and long are both 32-bit, so int*/long* mixups in
+    # thirdparty C (pcre2, ...) are harmless. GCC 14+ makes them errors by default.
+    env.Append(CFLAGS=["-Wno-error=incompatible-pointer-types"])
 
     env.Append(CPPPATH=["#platform/psp"])
     env.Append(CPPPATH=[os.path.join(pspdev, "psp", "include"), os.path.join(pspdev, "psp", "sdk", "include")])
