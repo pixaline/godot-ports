@@ -11,6 +11,63 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef __APPLE__
+#include <AvailabilityMacros.h>
+#include <OpenGL/OpenGL.h>
+// The 10.4 SDK's CGL takes long where 10.5+ takes GLint.
+#if MAC_OS_X_VERSION_MAX_ALLOWED < 1050
+typedef long GLFFCGLInt;
+#else
+typedef GLint GLFFCGLInt;
+#endif
+#endif
+
+// Video memory of the current renderer in MB, 0 if unknown. GL 1.x has no
+// query for it: CGL renderer info on macOS, NVX_gpu_memory_info /
+// ATI_meminfo elsewhere.
+static int _glff_video_memory_mb(const char *p_ext) {
+#ifdef __APPLE__
+	CGLContextObj ctx = CGLGetCurrentContext();
+	GLFFCGLInt current_id = 0;
+	if (ctx && CGLGetParameter(ctx, kCGLCPCurrentRendererID, &current_id) == kCGLNoError) {
+		CGLRendererInfoObj info = nullptr;
+		GLFFCGLInt count = 0;
+		if (CGLQueryRendererInfo(0xFFFFFFFF, &info, &count) == kCGLNoError && info) {
+			int mb = 0;
+			for (GLFFCGLInt i = 0; i < count && mb == 0; i++) {
+				GLFFCGLInt id = 0, bytes = 0;
+				if (CGLDescribeRenderer(info, i, kCGLRPRendererID, &id) == kCGLNoError && (id & kCGLRendererIDMatchingMask) == (current_id & kCGLRendererIDMatchingMask)) {
+					if (CGLDescribeRenderer(info, i, kCGLRPVideoMemory, &bytes) == kCGLNoError && bytes > 0) {
+						mb = (int)((unsigned int)bytes >> 20);
+					}
+				}
+			}
+			CGLDestroyRendererInfo(info);
+			if (mb > 0) {
+				return mb;
+			}
+		}
+	}
+#endif
+	if (p_ext && strstr(p_ext, "GL_NVX_gpu_memory_info")) {
+		GLint kb = 0;
+		glGetIntegerv(0x9047, &kb); // GPU_MEMORY_INFO_DEDICATED_VIDMEM_NVX
+		if (kb > 0) {
+			return kb / 1024;
+		}
+	}
+	if (p_ext && strstr(p_ext, "GL_ATI_meminfo")) {
+		GLint free_kb[4] = { 0, 0, 0, 0 };
+		glGetIntegerv(0x87FC, free_kb); // TEXTURE_FREE_MEMORY_ATI (free, not total)
+		if (free_kb[0] > 0) {
+			return free_kb[0] / 1024;
+		}
+	}
+	while (glGetError() != GL_NO_ERROR) {
+	}
+	return 0;
+}
+
 // glad loads GL 1.4/1.5 entry points only when GL_VERSION says so, and
 // wasn't generated with the ARB/EXT variants. Old drivers (Radeon 9200 on
 // OS X 10.4: GL 1.3) still offer VBOs, separate blending and fog
@@ -1849,9 +1906,38 @@ void RasterizerStorageGLFF::initialize() {
 	// (normal maps etc.) out of video memory; the size cap and 16-bit
 	// formats are for cards with little memory (Rage 128, GMA).
 	texture_config.upload_on_first_use = GLOBAL_DEF("rendering/quality/gl_fixed_function/upload_textures_on_first_use", true);
-	texture_config.size_limit = GLOBAL_DEF("rendering/quality/gl_fixed_function/max_texture_size", 0);
-	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/max_texture_size", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/max_texture_size", PROPERTY_HINT_ENUM, "GPU Limit:0,256:256,512:512,1024:1024,2048:2048"));
-	texture_config.use_16bit = GLOBAL_DEF("rendering/quality/gl_fixed_function/16_bit_textures", false);
+	// Automatic (the defaults): picked from the video memory where it can
+	// be read, else from the target GPU tier.
+	int size_setting = GLOBAL_DEF("rendering/quality/gl_fixed_function/max_texture_size", -1);
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/max_texture_size", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/max_texture_size", PROPERTY_HINT_ENUM, "Automatic:-1,GPU Limit:0,256:256,512:512,1024:1024,2048:2048"));
+	int bit16_setting = GLOBAL_DEF("rendering/quality/gl_fixed_function/16_bit_textures", 2);
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/16_bit_textures", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/16_bit_textures", PROPERTY_HINT_ENUM, "Off,On,Automatic"));
+	{
+		int vram_mb = _glff_video_memory_mb((const char *)glGetString(GL_EXTENSIONS));
+		int tier = GLOBAL_GET("rendering/quality/gl_fixed_function/target_gpu");
+		int auto_size = 0;
+		bool auto_16bit = false;
+		if (vram_mb > 0) {
+			if (vram_mb <= 32) {
+				auto_size = 512;
+				auto_16bit = true;
+			} else if (vram_mb <= 64) {
+				auto_size = 1024;
+				auto_16bit = true;
+			} else if (vram_mb <= 128) {
+				auto_size = 1024;
+			}
+		} else if (tier <= 0) {
+			auto_size = 256;
+			auto_16bit = true;
+		} else if (tier == 1) {
+			auto_size = 512;
+			auto_16bit = true;
+		}
+		texture_config.size_limit = size_setting < 0 ? auto_size : size_setting;
+		texture_config.use_16bit = bit16_setting == 2 ? auto_16bit : bit16_setting != 0;
+		print_verbose(vformat("GLFF: video memory %s, texture size limit %s%s, 16-bit textures %s%s.", vram_mb > 0 ? itos(vram_mb) + " MB" : String("unknown"), texture_config.size_limit > 0 ? itos(texture_config.size_limit) : String("GPU limit"), size_setting < 0 ? " (automatic)" : "", texture_config.use_16bit ? "on" : "off", bit16_setting == 2 ? " (automatic)" : ""));
+	}
 
 	// Vertex buffers need GL 1.5 or ARB_vertex_buffer_object. The setting
 	// is there to compare against client arrays on real hardware.
