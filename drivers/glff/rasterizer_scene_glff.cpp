@@ -957,7 +957,174 @@ float RasterizerSceneGLFF::_get_glow_amount(const Environment *p_env) {
 	return feedback * p_env->glow_strength * p_env->glow_intensity * levels;
 }
 
-void RasterizerSceneGLFF::_draw_glow(float p_amount, VS::EnvironmentGlowBlendMode p_blend_mode) {
+// Full-target quad (ortho 0..1) sampling the bound texture over
+// p_uv0..p_uv1, shifted by p_offset.
+static void _glow_quad(const Vector2 &p_uv0, const Vector2 &p_uv1, const Vector2 &p_offset = Vector2()) {
+	const GLfloat pos[8] = { 0, 0, 1, 0, 1, 1, 0, 1 };
+	float u0 = p_uv0.x + p_offset.x, v0 = p_uv0.y + p_offset.y;
+	float u1 = p_uv1.x + p_offset.x, v1 = p_uv1.y + p_offset.y;
+	const GLfloat uv[8] = { u0, v0, u1, v0, u1, v1, u0, v1 };
+	glEnableClientState(GL_VERTEX_ARRAY);
+	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+	glVertexPointer(2, GL_FLOAT, 0, glff_client_ptr(pos));
+	glTexCoordPointer(2, GL_FLOAT, 0, glff_client_ptr(uv));
+	glff_draw_arrays(GL_TRIANGLE_FAN, 0, 4);
+}
+
+bool RasterizerSceneGLFF::_glow_fbo_prepare(int p_w, int p_h) {
+	if (glow_fbo[0] && glow_fbo_w == p_w && glow_fbo_h == p_h) {
+		return glow_fbo_ok;
+	}
+	if (!glow_fbo[0]) {
+		glGenFramebuffersEXT(2, glow_fbo);
+		glGenTextures(2, glow_fbo_tex);
+	}
+	glow_fbo_w = p_w;
+	glow_fbo_h = p_h;
+	glow_fbo_ok = true;
+	GLuint prev = RasterizerStorageGLFF::bound_framebuffer;
+	for (int i = 0; i < 2; i++) {
+		glBindTexture(GL_TEXTURE_2D, glow_fbo_tex[i]);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, p_w, p_h, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+		RasterizerStorageGLFF::bind_framebuffer(glow_fbo[i]);
+		glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, glow_fbo_tex[i], 0);
+		if (glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT) != GL_FRAMEBUFFER_COMPLETE_EXT) {
+			glow_fbo_ok = false;
+		}
+	}
+	RasterizerStorageGLFF::bind_framebuffer(prev);
+	glBindTexture(GL_TEXTURE_2D, 0);
+	RasterizerStorageGLFF::track_texture_mem(glow_fbo_mem, RasterizerStorageGLFF::estimate_gl_mem(p_w, p_h, GL_RGB, true) + RasterizerStorageGLFF::estimate_gl_mem(p_w, p_h, GL_RGB, false));
+	if (!glow_fbo_ok) {
+		print_verbose("GLFF: glow framebuffer objects incomplete, using mipmap glow.");
+	}
+	return glow_fbo_ok;
+}
+
+// Glow with framebuffer objects, closer to GLES2 than the mipmap trick:
+//  1. bright pass into [0] at 1/4 size (capture mip 2):
+//     max(colour x bloom, (colour - hdr_threshold) / hdr_scale)
+//     -- the threshold part per channel with REVERSE_SUBTRACT and MAX
+//     blending, where available (GLES2 gates on luminance instead);
+//  2. 5-tap Gaussian blur, horizontal [0] -> [1], vertical [1] -> [0];
+//  3. mipmaps of [0]: glow level n (1/2^n size) is mip n - 2.
+// Leaves the previous framebuffer, viewport and projection as found.
+// r_content_uv: the part of [0] holding the frame.
+bool RasterizerSceneGLFF::_glow_fbo_blur(const Environment *p_env, int p_pot_w, int p_pot_h, int p_vp_w, int p_vp_h, float p_u_max, float p_v_max, Vector2 &r_content_uv) {
+	int a_w = MAX(1, p_pot_w >> 2);
+	int a_h = MAX(1, p_pot_h >> 2);
+	if (!_glow_fbo_prepare(a_w, a_h)) {
+		return false;
+	}
+	int c_w = MAX(1, (p_vp_w + 3) >> 2);
+	int c_h = MAX(1, (p_vp_h + 3) >> 2);
+	r_content_uv = Vector2((float)c_w / a_w, (float)c_h / a_h);
+	GLuint prev_fbo = RasterizerStorageGLFF::bound_framebuffer;
+	GLint prev_viewport[4];
+	glGetIntegerv(GL_VIEWPORT, prev_viewport);
+	glDisable(GL_SCISSOR_TEST);
+	glClearColor(0, 0, 0, 1);
+
+	int capture_level = 0;
+	for (int w = p_pot_w, h = p_pot_h; capture_level < 2 && w > 1 && h > 1; w >>= 1, h >>= 1) {
+		capture_level++;
+	}
+	const Vector2 capture_uv(p_u_max, p_v_max);
+
+	// 1. Bright pass.
+	RasterizerStorageGLFF::bind_framebuffer(glow_fbo[0]);
+	glViewport(0, 0, c_w, c_h);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glBindTexture(GL_TEXTURE_2D, glow_capture_tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, capture_level);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, capture_level);
+	glDisable(GL_BLEND);
+	float bloom = CLAMP(p_env->glow_bloom, 0.0f, 1.0f);
+	if (bloom > 0.0f) {
+		glColor4f(bloom, bloom, bloom, 1.0f);
+		_glow_quad(Vector2(), capture_uv);
+	}
+	float threshold = MAX(p_env->glow_hdr_threshold, 0.0f);
+	if (threshold < 1.0f && RasterizerStorageGLFF::blend_minmax_subtract_supported) {
+		// [1] = max(colour - threshold, 0)
+		RasterizerStorageGLFF::bind_framebuffer(glow_fbo[1]);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glColor4f(1, 1, 1, 1);
+		_glow_quad(Vector2(), capture_uv);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_ONE, GL_ONE);
+		glBlendEquation(GL_FUNC_REVERSE_SUBTRACT);
+		glDisable(GL_TEXTURE_2D);
+		glColor4f(threshold, threshold, threshold, 1.0f);
+		_glow_quad(Vector2(), capture_uv);
+		glEnable(GL_TEXTURE_2D);
+		// [0] = max([0], [1] / hdr_scale)
+		RasterizerStorageGLFF::bind_framebuffer(glow_fbo[0]);
+		glBlendEquation(GL_MAX);
+		float k = 1.0f / MAX(p_env->glow_hdr_scale, 0.01f);
+		float scale = k > 2.0f ? 4.0f : (k > 1.0f ? 2.0f : 1.0f);
+		if (scale > 1.0f) {
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+			glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+			glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
+			glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR);
+			glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_PRIMARY_COLOR);
+			glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_SRC_COLOR);
+			glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, scale);
+		}
+		float c = MIN(k / scale, 1.0f);
+		glColor4f(c, c, c, 1.0f);
+		glBindTexture(GL_TEXTURE_2D, glow_fbo_tex[1]);
+		_glow_quad(Vector2(), r_content_uv);
+		if (scale > 1.0f) {
+			glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 1.0f);
+			glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+		}
+		glBlendEquation(GL_FUNC_ADD);
+		glDisable(GL_BLEND);
+	}
+	glBindTexture(GL_TEXTURE_2D, glow_capture_tex);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000);
+
+	// 2. Blur.
+	static const float weights[5] = { 0.0625f, 0.25f, 0.375f, 0.25f, 0.0625f };
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_ONE, GL_ONE);
+	for (int dir = 0; dir < 2; dir++) {
+		RasterizerStorageGLFF::bind_framebuffer(glow_fbo[dir == 0 ? 1 : 0]);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glBindTexture(GL_TEXTURE_2D, glow_fbo_tex[dir == 0 ? 0 : 1]);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+		Vector2 step = dir == 0 ? Vector2(1.0f / a_w, 0.0f) : Vector2(0.0f, 1.0f / a_h);
+		for (int t = 0; t < 5; t++) {
+			glColor4f(weights[t], weights[t], weights[t], 1.0f);
+			_glow_quad(Vector2(), r_content_uv, step * (float)(t - 2));
+		}
+	}
+	glDisable(GL_BLEND);
+	glColor4f(1, 1, 1, 1);
+
+	// 3. Mipmaps for the levels.
+	glBindTexture(GL_TEXTURE_2D, glow_fbo_tex[0]);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000);
+	glGenerateMipmapEXT(GL_TEXTURE_2D);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+
+	RasterizerStorageGLFF::bind_framebuffer(prev_fbo);
+	glViewport(prev_viewport[0], prev_viewport[1], prev_viewport[2], prev_viewport[3]);
+	return true;
+}
+
+void RasterizerSceneGLFF::_draw_glow(float p_amount, VS::EnvironmentGlowBlendMode p_blend_mode, const Environment *p_env) {
 	if (!has_generate_mipmap || p_amount <= 0.001f) {
 		return;
 	}
@@ -1045,6 +1212,18 @@ void RasterizerSceneGLFF::_draw_glow(float p_amount, VS::EnvironmentGlowBlendMod
 	glEnable(GL_TEXTURE_2D);
 	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 
+	// With framebuffer objects: thresholded, blurred levels (see
+	// _glow_fbo_blur()); the amount is then strength x intensity per
+	// enabled level, since bloom/threshold were applied per pixel.
+	Vector2 fbo_uv;
+	bool fbo_glow = p_env && glow_fbo_enabled && RasterizerStorageGLFF::fbo_supported && _glow_fbo_blur(p_env, pot_w, pot_h, vp_w, vp_h, (float)vp_w / pot_w, (float)vp_h / pot_h, fbo_uv);
+	if (fbo_glow) {
+		p_amount = p_env->glow_strength * p_env->glow_intensity;
+		glBindTexture(GL_TEXTURE_2D, glow_fbo_tex[0]);
+	} else {
+		glBindTexture(GL_TEXTURE_2D, glow_capture_tex);
+	}
+
 	// Blend-mode approximations (dst = scene, src = glow):
 	//   additive:  dst + src                 (GL_ONE, GL_ONE)
 	//   screen:    dst + src * (1 - dst)     (exact)
@@ -1087,10 +1266,34 @@ void RasterizerSceneGLFF::_draw_glow(float p_amount, VS::EnvironmentGlowBlendMod
 	const GLfloat quad_uv[8] = { 0, 0, u_max, 0, u_max, v_max, 0, v_max };
 	glEnableClientState(GL_VERTEX_ARRAY);
 	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-	glVertexPointer(2, GL_FLOAT, 0, glff_client_ptr(quad_pos));
-	glTexCoordPointer(2, GL_FLOAT, 0, glff_client_ptr(quad_uv));
-	for (int i = 0; i < passes; i++) {
-		glff_draw_arrays(GL_TRIANGLE_FAN, 0, 4);
+	if (fbo_glow) {
+		int max_mip = 0;
+		for (int mw = glow_fbo_w, mh = glow_fbo_h; mw > 1 || mh > 1; mw = MAX(1, mw >> 1), mh = MAX(1, mh >> 1)) {
+			max_mip++;
+		}
+		bool first = true;
+		for (int n = 0; n < 7; n++) {
+			if (!(p_env->glow_level_flags & (1 << n))) {
+				continue;
+			}
+			// Level n + 1 is 1/2^(n+1) of the frame; [0] is 1/4.
+			int mip = CLAMP(n - 1, 0, max_mip);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, mip);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, mip);
+			for (int i = 0; i < passes; i++) {
+				_glow_quad(Vector2(), fbo_uv);
+				if (first && p_blend_mode == VS::GLOW_BLEND_MODE_REPLACE) {
+					glBlendFunc(GL_ONE, GL_ONE); // later levels add
+				}
+				first = false;
+			}
+		}
+	} else {
+		glVertexPointer(2, GL_FLOAT, 0, glff_client_ptr(quad_pos));
+		glTexCoordPointer(2, GL_FLOAT, 0, glff_client_ptr(quad_uv));
+		for (int i = 0; i < passes; i++) {
+			glff_draw_arrays(GL_TRIANGLE_FAN, 0, 4);
+		}
 	}
 
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -5671,7 +5874,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 	// before the 2D canvas pass that runs after render_scene() returns.
 	_fog_end();
 	if (env && env->glow_enabled && !probe_render) {
-		_draw_glow(_get_glow_amount(env), env->glow_blend_mode);
+		_draw_glow(_get_glow_amount(env), env->glow_blend_mode, env);
 	}
 	if (env && env->adjustments_enabled && !probe_render) {
 		_draw_adjustments(env->adjustments_brightness, env->adjustments_contrast, storage->is_current_target_transparent());
@@ -5880,6 +6083,8 @@ void RasterizerSceneGLFF::initialize() {
 	normalization_cube_tex = 0;
 	reflection_probes_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/reflection_probes", true) && has_cube_map && has_texgen_reflection_map;
 	sky_reflections_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/sky_reflections", true);
+	// Blurred, thresholded glow levels through framebuffer objects.
+	glow_fbo_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/glow_framebuffers", true);
 	// Height fog costs a CPU pass over every drawn vertex while enabled.
 	_fog_height_fog_setting = GLOBAL_DEF("rendering/quality/gl_fixed_function/height_fog", true);
 	// Lightmaps and emission textures on extra texture units instead of

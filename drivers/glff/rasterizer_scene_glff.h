@@ -407,7 +407,20 @@ public:
 	// blended scene (but not the 2D canvas pass, which runs after
 	// render_scene() returns).
 	static float _get_glow_amount(const Environment *p_env);
-	void _draw_glow(float p_amount, VS::EnvironmentGlowBlendMode p_blend_mode);
+	void _draw_glow(float p_amount, VS::EnvironmentGlowBlendMode p_blend_mode, const Environment *p_env = nullptr);
+
+	// Glow through framebuffer objects (see _glow_fbo_blur()): two RGB
+	// textures at a quarter of the capture's size; [0] ends up blurred
+	// and mipmapped, one mip per glow level.
+	bool glow_fbo_enabled = true;
+	GLuint glow_fbo[2] = { 0, 0 };
+	GLuint glow_fbo_tex[2] = { 0, 0 };
+	int glow_fbo_w = 0;
+	int glow_fbo_h = 0;
+	bool glow_fbo_ok = false;
+	uint64_t glow_fbo_mem = 0;
+	bool _glow_fbo_prepare(int p_w, int p_h);
+	bool _glow_fbo_blur(const Environment *p_env, int p_pot_w, int p_pot_h, int p_vp_w, int p_vp_h, float p_u_max, float p_v_max, Vector2 &r_content_uv);
 	void _draw_adjustments(float p_brightness, float p_contrast, bool p_keep_alpha);
 
 	void initialize();
