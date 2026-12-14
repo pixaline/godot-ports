@@ -63,9 +63,13 @@ struct MemoryPool {
 		}
 	};
 
-	static Alloc *allocs;
+	// Alloc records are created in chunks as needed (up to max_allocs)
+	// instead of one fixed table, which cost 1.5 MB at startup.
+	struct Chunk;
+	static Chunk *chunks;
 	static Alloc *free_list;
-	static uint32_t alloc_count;
+	static uint32_t alloc_count; // records created so far
+	static uint32_t max_allocs;
 	static uint32_t allocs_used;
 	static Mutex alloc_mutex;
 	static size_t total_memory;
@@ -73,6 +77,9 @@ struct MemoryPool {
 
 	static void setup(uint32_t p_max_allocs = (1 << 16));
 	static void cleanup();
+	// Call with alloc_mutex held. False when max_allocs is reached.
+	static bool grow();
+	static _FORCE_INLINE_ bool has_free() { return free_list != nullptr || grow(); }
 };
 
 template <class T>
@@ -94,7 +101,7 @@ class PoolVector {
 		//must allocate something
 
 		MemoryPool::alloc_mutex.lock();
-		if (MemoryPool::allocs_used == MemoryPool::alloc_count) {
+		if (!MemoryPool::has_free()) {
 			MemoryPool::alloc_mutex.unlock();
 			ERR_FAIL_MSG("All memory pool allocations are in use, can't COW.");
 		}
@@ -569,7 +576,7 @@ Error PoolVector<T>::resize(int p_size) {
 
 		//must allocate something
 		MemoryPool::alloc_mutex.lock();
-		if (MemoryPool::allocs_used == MemoryPool::alloc_count) {
+		if (!MemoryPool::has_free()) {
 			MemoryPool::alloc_mutex.unlock();
 			ERR_FAIL_V_MSG(ERR_OUT_OF_MEMORY, "All memory pool allocations are in use.");
 		}
