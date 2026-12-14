@@ -8,6 +8,242 @@
 #include <stdio.h>
 #include <string.h>
 
+// Redundant state filter for render_scene() (godot-ports perf round): the
+// per-surface code sets its whole state explicitly every draw, which on
+// sorted scenes mostly repeats the previous surface's values. Inside
+// render_scene() (_GLFFStateCacheScope) these wrappers skip calls that
+// don't change anything; everywhere else they pass straight through.
+// Only state that nothing outside this file touches during render_scene()
+// is cached. Texture-unit state (GL_TEXTURE_2D, texgen) isn't cached.
+static _FORCE_INLINE_ void _glc_gl_enable(GLenum p_cap) { glEnable(p_cap); }
+static _FORCE_INLINE_ void _glc_gl_disable(GLenum p_cap) { glDisable(p_cap); }
+static _FORCE_INLINE_ void _glc_gl_blend_func(GLenum p_s, GLenum p_d) { glBlendFunc(p_s, p_d); }
+static _FORCE_INLINE_ void _glc_gl_depth_mask(GLboolean p_flag) { glDepthMask(p_flag); }
+static _FORCE_INLINE_ void _glc_gl_depth_func(GLenum p_func) { glDepthFunc(p_func); }
+static _FORCE_INLINE_ void _glc_gl_alpha_func(GLenum p_func, GLclampf p_ref) { glAlphaFunc(p_func, p_ref); }
+static _FORCE_INLINE_ void _glc_gl_cull_face(GLenum p_mode) { glCullFace(p_mode); }
+static _FORCE_INLINE_ void _glc_gl_materialfv(GLenum p_face, GLenum p_pname, const GLfloat *p_params) { glMaterialfv(p_face, p_pname, p_params); }
+static _FORCE_INLINE_ void _glc_gl_materialf(GLenum p_face, GLenum p_pname, GLfloat p_param) { glMaterialf(p_face, p_pname, p_param); }
+
+static struct _GLFFStateCache {
+	bool active = false;
+	// Capabilities: 0 unknown, 1 off, 2 on.
+	enum {
+		CAP_LIGHTING,
+		CAP_BLEND,
+		CAP_ALPHA_TEST,
+		CAP_CULL_FACE,
+		CAP_COLOR_MATERIAL,
+		CAP_DEPTH_TEST,
+		CAP_POLYGON_OFFSET_FILL,
+		CAP_STENCIL_TEST,
+		CAP_NORMALIZE,
+		CAP_FOG,
+		CAP_SCISSOR_TEST,
+		CAP_LIGHT0, // .. + 7
+		CAP_MAX = CAP_LIGHT0 + 8
+	};
+	uint8_t caps[CAP_MAX];
+	GLenum blend_s, blend_d;
+	int depth_mask; // -1 unknown
+	GLenum depth_func, alpha_func, cull_face;
+	GLclampf alpha_ref;
+	// Material (GL_FRONT_AND_BACK), valid only while colour material is
+	// known to be off (it rewrites ambient/diffuse with every vertex).
+	enum {
+		MAT_AMBIENT,
+		MAT_DIFFUSE,
+		MAT_SPECULAR,
+		MAT_EMISSION,
+		MAT_MAX
+	};
+	bool mat_known[MAT_MAX];
+	GLfloat mat[MAT_MAX][4];
+	bool shininess_known;
+	GLfloat shininess;
+
+	void reset() {
+		memset(caps, 0, sizeof(caps));
+		blend_s = blend_d = GL_INVALID_ENUM;
+		depth_mask = -1;
+		depth_func = alpha_func = cull_face = GL_INVALID_ENUM;
+		alpha_ref = -1.0f;
+		forget_material();
+	}
+	void forget_material() {
+		for (int i = 0; i < MAT_MAX; i++) {
+			mat_known[i] = false;
+		}
+		shininess_known = false;
+	}
+	static int cap_index(GLenum p_cap) {
+		switch (p_cap) {
+			case GL_LIGHTING:
+				return CAP_LIGHTING;
+			case GL_BLEND:
+				return CAP_BLEND;
+			case GL_ALPHA_TEST:
+				return CAP_ALPHA_TEST;
+			case GL_CULL_FACE:
+				return CAP_CULL_FACE;
+			case GL_COLOR_MATERIAL:
+				return CAP_COLOR_MATERIAL;
+			case GL_DEPTH_TEST:
+				return CAP_DEPTH_TEST;
+			case GL_POLYGON_OFFSET_FILL:
+				return CAP_POLYGON_OFFSET_FILL;
+			case GL_STENCIL_TEST:
+				return CAP_STENCIL_TEST;
+			case GL_NORMALIZE:
+				return CAP_NORMALIZE;
+			case GL_FOG:
+				return CAP_FOG;
+			case GL_SCISSOR_TEST:
+				return CAP_SCISSOR_TEST;
+			default:
+				if (p_cap >= GL_LIGHT0 && p_cap < GL_LIGHT0 + 8) {
+					return CAP_LIGHT0 + (p_cap - GL_LIGHT0);
+				}
+				return -1;
+		}
+	}
+	void set_cap(GLenum p_cap, bool p_on) {
+		int i = active ? cap_index(p_cap) : -1;
+		if (i == CAP_COLOR_MATERIAL) {
+			// Material values change under colour material: forget them
+			// whenever it's (or may have been) on.
+			forget_material();
+		}
+		if (i >= 0 && caps[i] == (p_on ? 2 : 1)) {
+			return;
+		}
+		if (p_on) {
+			_glc_gl_enable(p_cap);
+		} else {
+			_glc_gl_disable(p_cap);
+		}
+		if (i >= 0) {
+			caps[i] = p_on ? 2 : 1;
+		}
+	}
+	void material(GLenum p_face, GLenum p_pname, const GLfloat *p_params) {
+		int slot = -1;
+		int slot2 = -1;
+		switch (p_pname) {
+			case GL_AMBIENT:
+				slot = MAT_AMBIENT;
+				break;
+			case GL_DIFFUSE:
+				slot = MAT_DIFFUSE;
+				break;
+			case GL_SPECULAR:
+				slot = MAT_SPECULAR;
+				break;
+			case GL_EMISSION:
+				slot = MAT_EMISSION;
+				break;
+			case GL_AMBIENT_AND_DIFFUSE:
+				slot = MAT_AMBIENT;
+				slot2 = MAT_DIFFUSE;
+				break;
+			default:
+				break;
+		}
+		bool cacheable = active && p_face == GL_FRONT_AND_BACK && slot >= 0 && caps[CAP_COLOR_MATERIAL] == 1;
+		if (cacheable && mat_known[slot] && memcmp(mat[slot], p_params, sizeof(GLfloat) * 4) == 0 && (slot2 < 0 || (mat_known[slot2] && memcmp(mat[slot2], p_params, sizeof(GLfloat) * 4) == 0))) {
+			return;
+		}
+		_glc_gl_materialfv(p_face, p_pname, p_params);
+		if (cacheable) {
+			memcpy(mat[slot], p_params, sizeof(GLfloat) * 4);
+			mat_known[slot] = true;
+			if (slot2 >= 0) {
+				memcpy(mat[slot2], p_params, sizeof(GLfloat) * 4);
+				mat_known[slot2] = true;
+			}
+		} else if (slot >= 0 || p_face != GL_FRONT_AND_BACK) {
+			forget_material();
+		}
+	}
+	void material_f(GLenum p_face, GLenum p_pname, GLfloat p_param) {
+		bool cacheable = active && p_face == GL_FRONT_AND_BACK && p_pname == GL_SHININESS;
+		if (cacheable && shininess_known && shininess == p_param) {
+			return;
+		}
+		_glc_gl_materialf(p_face, p_pname, p_param);
+		shininess_known = cacheable;
+		shininess = p_param;
+	}
+} _glc;
+
+static _FORCE_INLINE_ void _glc_blend_func(GLenum p_s, GLenum p_d) {
+	if (_glc.active && _glc.blend_s == p_s && _glc.blend_d == p_d) {
+		return;
+	}
+	_glc_gl_blend_func(p_s, p_d);
+	_glc.blend_s = p_s;
+	_glc.blend_d = p_d;
+}
+static _FORCE_INLINE_ void _glc_depth_mask(GLboolean p_flag) {
+	if (_glc.active && _glc.depth_mask == (p_flag ? 1 : 0)) {
+		return;
+	}
+	_glc_gl_depth_mask(p_flag);
+	_glc.depth_mask = p_flag ? 1 : 0;
+}
+static _FORCE_INLINE_ void _glc_depth_func(GLenum p_func) {
+	if (_glc.active && _glc.depth_func == p_func) {
+		return;
+	}
+	_glc_gl_depth_func(p_func);
+	_glc.depth_func = p_func;
+}
+static _FORCE_INLINE_ void _glc_alpha_func(GLenum p_func, GLclampf p_ref) {
+	if (_glc.active && _glc.alpha_func == p_func && _glc.alpha_ref == p_ref) {
+		return;
+	}
+	_glc_gl_alpha_func(p_func, p_ref);
+	_glc.alpha_func = p_func;
+	_glc.alpha_ref = p_ref;
+}
+static _FORCE_INLINE_ void _glc_cull_face(GLenum p_mode) {
+	if (_glc.active && _glc.cull_face == p_mode) {
+		return;
+	}
+	_glc_gl_cull_face(p_mode);
+	_glc.cull_face = p_mode;
+}
+
+// Active (and reset) for the lifetime of one render_scene() call.
+struct _GLFFStateCacheScope {
+	_GLFFStateCacheScope() {
+		_glc.reset();
+		_glc.active = true;
+	}
+	~_GLFFStateCacheScope() {
+		_glc.active = false;
+	}
+};
+
+#undef glEnable
+#undef glDisable
+#undef glBlendFunc
+#undef glDepthMask
+#undef glDepthFunc
+#undef glAlphaFunc
+#undef glCullFace
+#undef glMaterialfv
+#undef glMaterialf
+#define glEnable(m_cap) _glc.set_cap(m_cap, true)
+#define glDisable(m_cap) _glc.set_cap(m_cap, false)
+#define glBlendFunc(m_s, m_d) _glc_blend_func(m_s, m_d)
+#define glDepthMask(m_flag) _glc_depth_mask(m_flag)
+#define glDepthFunc(m_func) _glc_depth_func(m_func)
+#define glAlphaFunc(m_func, m_ref) _glc_alpha_func(m_func, m_ref)
+#define glCullFace(m_mode) _glc_cull_face(m_mode)
+#define glMaterialfv(m_face, m_pname, m_params) _glc.material(m_face, m_pname, m_params)
+#define glMaterialf(m_face, m_pname, m_param) _glc.material_f(m_face, m_pname, m_param)
+
 // Texture units a normal-mapped (Dot3) draw uses, see _setup_dot3_units().
 static const int DOT3_UNITS = 5;
 
@@ -4739,6 +4975,7 @@ static void _draw_cube_reflection(RasterizerStorageGLFF::Surface *p_surface, GLe
 // guaranteed minimum) driven directly off RasterizerStorageGLFF::Light's
 // already-real color/type/param storage.
 void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, const int p_eye, bool p_cam_ortogonal, InstanceBase **p_cull_result, int p_cull_count, RID *p_light_cull_result, int p_light_cull_count, RID *p_reflection_probe_cull_result, int p_reflection_probe_cull_count, RID p_environment, RID p_shadow_atlas, RID p_reflection_atlas, RID p_reflection_probe, int p_reflection_probe_pass) {
+	_GLFFStateCacheScope state_cache_scope;
 	// Rendering one face of a reflection probe: into the window's corner,
 	// scissored, copied into the probe's cube map at the end.
 	ReflectionProbeInstance *probe_render = nullptr;
