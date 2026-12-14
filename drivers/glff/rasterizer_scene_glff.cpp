@@ -5097,7 +5097,26 @@ bool RasterizerSceneGLFF::_shadow_map_prepare() {
 	return shadow_map_fbo_ok;
 }
 
-bool RasterizerSceneGLFF::_render_shadow_map(const Transform &p_light_xform, float p_max_distance, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, InstanceBase **p_cull_result, int p_cull_count, CameraMatrix &r_world_to_shadow) {
+void RasterizerSceneGLFF::render_shadow(RID p_light, RID p_shadow_atlas, int p_pass, InstanceBase **p_cull_result, int p_cull_count) {
+	LightInstance *li = light_instance_owner.getornull(p_light);
+	if (!li || !shadow_maps_enabled) {
+		return;
+	}
+	if (li->shadow_casters_tag != render_scene_tag) {
+		li->shadow_casters_tag = render_scene_tag;
+		li->shadow_casters.clear();
+	}
+	// Splits overlap; keep each instance once.
+	for (int i = 0; i < p_cull_count; i++) {
+		InstanceBase *inst = p_cull_result[i];
+		if (inst->base_type != VS::INSTANCE_MESH || li->shadow_casters.find(inst) >= 0) {
+			continue;
+		}
+		li->shadow_casters.push_back(inst);
+	}
+}
+
+bool RasterizerSceneGLFF::_render_shadow_map(const Transform &p_light_xform, float p_max_distance, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, InstanceBase *const *p_cull_result, int p_cull_count, CameraMatrix &r_world_to_shadow) {
 	if (!_shadow_map_prepare()) {
 		return false;
 	}
@@ -5506,6 +5525,11 @@ static void _draw_instance_batch(RasterizerStorageGLFF *p_storage, RasterizerSce
 // already-real color/type/param storage.
 void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, const int p_eye, bool p_cam_ortogonal, InstanceBase **p_cull_result, int p_cull_count, RID *p_light_cull_result, int p_light_cull_count, RID *p_reflection_probe_cull_result, int p_reflection_probe_cull_count, RID p_environment, RID p_shadow_atlas, RID p_reflection_atlas, RID p_reflection_probe, int p_reflection_probe_pass) {
 	_GLFFStateCacheScope state_cache_scope;
+	// render_shadow() calls after this belong to the next render_scene().
+	struct TagBump {
+		uint64_t &tag;
+		~TagBump() { tag++; }
+	} tag_bump{ render_scene_tag };
 	// Rendering one face of a reflection probe: into the window's corner,
 	// scissored, copied into the probe's cube map at the end.
 	ReflectionProbeInstance *probe_render = nullptr;
@@ -6656,7 +6680,11 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 			const RasterizerStorageGLFF::Light *light = storage->light_owner.getornull(primary_li->light);
 			shadow_map.texture = shadow_map_tex;
 			shadow_map.unit = max_texture_units - 1;
-			use_shadow_map = light && _render_shadow_map(primary_li->transform, light->param[VS::LIGHT_PARAM_SHADOW_MAX_DISTANCE], p_cam_transform, p_cam_projection, p_cull_result, p_cull_count, shadow_map.world_to_shadow);
+			// The engine's light-space cull where it gave one, else the
+			// camera's visible instances.
+			LightInstance *pli = const_cast<LightInstance *>(primary_li);
+			bool engine_casters = pli->shadow_casters_tag == render_scene_tag && pli->shadow_casters.size() > 0;
+			use_shadow_map = light && _render_shadow_map(primary_li->transform, light->param[VS::LIGHT_PARAM_SHADOW_MAX_DISTANCE], p_cam_transform, p_cam_projection, engine_casters ? pli->shadow_casters.ptr() : p_cull_result, engine_casters ? (int)pli->shadow_casters.size() : p_cull_count, shadow_map.world_to_shadow);
 			shadow_map.texture = shadow_map_tex;
 		}
 		_render_primary_shadow_and_relight(storage, &light_setup, primary_shadow_gl_light, primary_directional_light_dir_world, p_cam_transform, p_cam_projection, p_cull_result, p_cull_count, primary_light_relight_subtractive, ambient_color, primary_light_max_distance_casters, primary_light_max_priority_casters, use_shadow_map ? &shadow_map : nullptr);

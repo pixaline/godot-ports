@@ -1,6 +1,7 @@
 #ifndef RASTERIZER_SCENE_GLFF_H
 #define RASTERIZER_SCENE_GLFF_H
 
+#include "core/local_vector.h"
 #include "core/rid.h"
 #include "servers/visual/rasterizer.h"
 
@@ -235,6 +236,11 @@ public:
 	struct LightInstance : public RID_Data {
 		RID light;
 		Transform transform;
+		// Shadow casters the engine culled for this light since the last
+		// render_scene() (render_shadow(), directional lights), so casters
+		// outside the view still go into the shadow map.
+		LocalVector<InstanceBase *> shadow_casters;
+		uint64_t shadow_casters_tag = 0;
 	};
 	mutable RID_Owner<LightInstance> light_instance_owner;
 
@@ -319,7 +325,9 @@ public:
 	/* FRAME */
 
 	virtual void render_scene(const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, const int p_eye, bool p_cam_ortogonal, InstanceBase **p_cull_result, int p_cull_count, RID *p_light_cull_result, int p_light_cull_count, RID *p_reflection_probe_cull_result, int p_reflection_probe_cull_count, RID p_environment, RID p_shadow_atlas, RID p_reflection_atlas, RID p_reflection_probe, int p_reflection_probe_pass);
-	virtual void render_shadow(RID p_light, RID p_shadow_atlas, int p_pass, InstanceBase **p_cull_result, int p_cull_count) {}
+	// Counts render_scene() calls; see LightInstance::shadow_casters.
+	uint64_t render_scene_tag = 1;
+	virtual void render_shadow(RID p_light, RID p_shadow_atlas, int p_pass, InstanceBase **p_cull_result, int p_cull_count);
 
 	virtual void set_scene_pass(uint64_t p_pass) {}
 	virtual void set_debug_draw_mode(VS::ViewportDebugDraw p_debug_draw) {}
@@ -427,7 +435,7 @@ public:
 	bool shadow_map_fbo_ok = false;
 	uint64_t shadow_map_mem = 0;
 	bool _shadow_map_prepare();
-	bool _render_shadow_map(const Transform &p_light_xform, float p_max_distance, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, InstanceBase **p_cull_result, int p_cull_count, CameraMatrix &r_world_to_shadow);
+	bool _render_shadow_map(const Transform &p_light_xform, float p_max_distance, const Transform &p_cam_transform, const CameraMatrix &p_cam_projection, InstanceBase *const *p_casters, int p_caster_count, CameraMatrix &r_world_to_shadow);
 	GLuint glow_fbo[2] = { 0, 0 };
 	GLuint glow_fbo_tex[2] = { 0, 0 };
 	int glow_fbo_w = 0;
