@@ -23,7 +23,11 @@ SConscript("coremidi/SCsub")
 SConscript("winmidi/SCsub")
 
 # Graphics drivers
-if env["platform"] not in ["server", "psp"]:
+if env["platform"] == "psp":
+    # GLFF only, on platform/psp/gl_gu (sceGu); no GL library.
+    SConscript("glff/SCsub")
+    SConscript("gles_common/SCsub")
+elif env["platform"] != "server":
     SConscript("gles3/SCsub")
     SConscript("gles2/SCsub")
     SConscript("gles_common/SCsub")

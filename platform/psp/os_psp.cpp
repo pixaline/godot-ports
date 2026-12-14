@@ -35,11 +35,13 @@
 #include "core/os/dir_access.h"
 #include "core/os/file_access.h"
 #include "core/print_string.h"
-#include "drivers/dummy/rasterizer_dummy.h"
+#include "drivers/glff/rasterizer_glff.h"
 #include "drivers/unix/dir_access_unix.h"
 #include "drivers/unix/file_access_unix.h"
 #include "main/main.h"
 #include "servers/visual/visual_server_raster.h"
+
+#include "gl_gu.h"
 
 #include <pspdebug.h>
 #include <pspdisplay.h>
@@ -49,18 +51,26 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/time.h>
 #include <time.h>
 
 SafeFlag OS_PSP::exit_requested;
 
+#ifndef PSP_GU_LIST_KB
+#define PSP_GU_LIST_KB 1024
+#endif
+
+// pspDebugScreen writes into VRAM where the GE's framebuffers live, so it
+// stops once the renderer is up.
+static bool psp_debug_screen_active = true;
+
 #ifdef PSP_DEBUG_SCREEN_ENABLED
-// Mirrors the engine log onto the screen. Only useful while there is no
-// renderer; GU output will draw over it.
+// Mirrors the engine log onto the screen until the renderer starts.
 class PSPDebugScreenLogger : public Logger {
 public:
 	virtual void logv(const char *p_format, va_list p_list, bool p_err) _PRINTF_FORMAT_ATTRIBUTE_2_0 {
-		if (!should_log(p_err)) {
+		if (!psp_debug_screen_active || !should_log(p_err)) {
 			return;
 		}
 		char buf[512];
@@ -76,8 +86,15 @@ void OS_PSP::request_exit() {
 
 void OS_PSP::show_fatal_error(const char *p_message) {
 	fprintf(stderr, "FATAL: %s\n", p_message);
+	if (!psp_debug_screen_active) {
+		gl_gu_shutdown(); // hand VRAM back to the debug screen
+		psp_debug_screen_active = true;
+		pspDebugScreenInit();
+	}
 #ifndef PSP_DEBUG_SCREEN_ENABLED
-	pspDebugScreenInit();
+	else {
+		pspDebugScreenInit();
+	}
 #endif
 	pspDebugScreenPrintf("\nFATAL: %s\n", p_message);
 	sceKernelDelayThread(5 * 1000 * 1000);
@@ -85,22 +102,39 @@ void OS_PSP::show_fatal_error(const char *p_message) {
 
 /* Drivers */
 
+// Indices follow OS::VideoDriver so project settings naming GLES2/GLES3
+// resolve; GLFF is used whatever is picked.
 int OS_PSP::get_video_driver_count() const {
-	return 1;
+	return VIDEO_DRIVER_GLFF + 1;
 }
 
 const char *OS_PSP::get_video_driver_name(int p_driver) const {
-	return "Dummy";
+	switch (p_driver) {
+		case VIDEO_DRIVER_GLES3:
+			return "GLES3";
+		case VIDEO_DRIVER_GLES2:
+			return "GLES2";
+		default:
+			return "GLFF";
+	}
 }
 
 int OS_PSP::get_current_video_driver() const {
-	return 0;
+	return VIDEO_DRIVER_GLFF;
 }
 
 /* Lifecycle */
 
 void OS_PSP::initialize_core() {
 	ticks_start = sceKernelGetSystemTimeWide();
+
+	// getcwd() is "host0:" (no slash) for games started from a host folder,
+	// and DirAccessUnix can't chdir back to that. Re-enter it with a slash.
+	char cwd[256];
+	if (getcwd(cwd, sizeof(cwd) - 1) && cwd[0] && cwd[strlen(cwd) - 1] == ':') {
+		strcat(cwd, "/");
+		chdir(cwd);
+	}
 
 	FileAccess::make_default<FileAccessUnix>(FileAccess::ACCESS_RESOURCES);
 	FileAccess::make_default<FileAccessUnix>(FileAccess::ACCESS_USERDATA);
@@ -118,7 +152,14 @@ Error OS_PSP::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 	current_videomode.fullscreen = true;
 	current_videomode.resizable = false;
 
-	RasterizerDummy::make_current();
+	psp_debug_screen_active = false;
+	gl_gu_init(PSP_GU_LIST_KB * 1024);
+	if (RasterizerGLFF::is_viable() != OK) {
+		show_fatal_error("GLFF can't run on the sceGu GL layer.");
+		return ERR_UNAVAILABLE;
+	}
+	RasterizerGLFF::register_config();
+	RasterizerGLFF::make_current();
 	visual_server = memnew(VisualServerRaster);
 	visual_server->init();
 
@@ -126,9 +167,6 @@ Error OS_PSP::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 
 	input = memnew(InputDefault);
 	joypad = memnew(JoypadPSP(input));
-
-	resource_loader_dummy.instance();
-	ResourceLoader::add_resource_format_loader(resource_loader_dummy);
 
 	return OK;
 }
@@ -139,14 +177,12 @@ void OS_PSP::finalize() {
 	visual_server->finish();
 	memdelete(visual_server);
 	visual_server = nullptr;
+	gl_gu_shutdown();
 
 	memdelete(joypad);
 	joypad = nullptr;
 	memdelete(input);
 	input = nullptr;
-
-	ResourceLoader::remove_resource_format_loader(resource_loader_dummy);
-	resource_loader_dummy.unref();
 }
 
 void OS_PSP::finalize_core() {
@@ -177,12 +213,11 @@ void OS_PSP::run() {
 
 	while (!exit_requested.is_set()) {
 		joypad->process();
+		// Frames are paced by swap_buffers() (vsync), which also lets
+		// lower-priority threads run while the GE finishes.
 		if (Main::iteration()) {
 			break;
 		}
-		// Pace to the 60 Hz display; also yields the CPU to lower-priority
-		// threads (audio runs higher, but loaders and the like don't).
-		sceDisplayWaitVblankStart();
 	}
 
 	main_loop->finish();
@@ -271,7 +306,9 @@ Error OS_PSP::set_cwd(const String &p_cwd) {
 void OS_PSP::alert(const String &p_alert, const String &p_title) {
 	fprintf(stderr, "ALERT: %s: %s\n", p_title.utf8().get_data(), p_alert.utf8().get_data());
 #ifdef PSP_DEBUG_SCREEN_ENABLED
-	pspDebugScreenPrintf("ALERT: %s: %s\n", p_title.utf8().get_data(), p_alert.utf8().get_data());
+	if (psp_debug_screen_active) {
+		pspDebugScreenPrintf("ALERT: %s: %s\n", p_title.utf8().get_data(), p_alert.utf8().get_data());
+	}
 #endif
 }
 
@@ -308,7 +345,11 @@ Size2 OS_PSP::get_window_size() const {
 }
 
 bool OS_PSP::can_draw() const {
-	return false; // Dummy rasterizer for now.
+	return true;
+}
+
+void OS_PSP::swap_buffers() {
+	gl_gu_swap_buffers(is_vsync_enabled() ? 1 : 0);
 }
 
 /* Processes and environment */

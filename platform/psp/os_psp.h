@@ -37,7 +37,6 @@
 
 #include "core/os/os.h"
 #include "core/safe_refcount.h"
-#include "drivers/dummy/texture_loader_dummy.h"
 #include "main/input_default.h"
 #include "servers/audio_server.h"
 #include "servers/visual_server.h"
@@ -54,7 +53,6 @@ class OS_PSP : public OS {
 	InputDefault *input = nullptr;
 	JoypadPSP *joypad = nullptr;
 	AudioDriverPSP audio_driver;
-	Ref<ResourceFormatDummyTexture> resource_loader_dummy;
 
 	uint64_t ticks_start = 0;
 
@@ -99,6 +97,7 @@ public:
 	virtual void get_fullscreen_mode_list(List<VideoMode> *p_list, int p_screen = 0) const;
 	virtual Size2 get_window_size() const;
 	virtual bool can_draw() const;
+	virtual void swap_buffers();
 
 	virtual MainLoop *get_main_loop() const;
 

@@ -4,12 +4,12 @@ Export templates for Sony PSP homebrew, built with the PSPDEV toolchain.
 Untested: written against the pspsdk/pspdev sources (GCC 15.2 `allegrex-v15.2.0`,
 newlib 4.6, binutils 2.44) and Godot 3.6, but never compiled.
 
-## Status (milestone 1: boot)
+## Status (milestone 2: rendering through GLFF)
 
 | Part | State |
 |---|---|
 | Boot, main loop, GDScript, `.pck` loading | Implemented |
-| Rendering | **Dummy** (nothing drawn; the engine log is printed on screen instead) |
+| Rendering | GLFF on `gl_gu` (OpenGL 1.2 subset on sceGu). First version: untested on hardware |
 | Audio | sceAudio channel, 16-bit stereo, 44.1 kHz |
 | Input | Built-in buttons and analog stick as joypad 0 (Sony layout: Cross = `ui_accept`) |
 | `user://` | `<EBOOT folder>/userdata` |
@@ -24,6 +24,7 @@ newlib 4.6, binutils 2.44) and Godot 3.6, but never compiled.
 | `detect.py` | Toolchain, flags, options, module defaults |
 | `SCsub` | Builds `bin/godot.psp.<target>.elf`, runs `psp-fixup-imports`, packages `bin/godot.psp.<target>.pbp` |
 | `godot_psp.cpp` | `main()`, module info, heap/stack sizes, CPU clock, HOME exit callback |
+| `gl_gu.h` / `gl_gu.cpp` | The GL 1.2 subset GLFF uses, on sceGu (see the comment at the top of `gl_gu.cpp`) |
 | `os_psp.*` | `OS` implementation (time, files via newlib, power, locale, run loop) |
 | `audio_driver_psp.*` | Audio output thread |
 | `joypad_psp.*` | Controls → Godot joypad events |
@@ -99,6 +100,7 @@ PSP options (`scons platform=psp --help` lists them):
 | `psp_main_stack_kb` | `1024` | Main thread stack |
 | `psp_thread_stack_kb` | `256` | Stack for `std::thread` threads |
 | `psp_heap_reserve_kb` | `4096` | Memory kept out of the heap for thread stacks |
+| `psp_gu_list_kb` | `1024` | GE display list; a frame's converted vertices live in it |
 | `psp_debug_screen` | `yes` | Print the engine log on screen |
 | `psp_prx` | `no` | Package a PRX (needed for PSPLink) |
 
@@ -128,6 +130,19 @@ Keep *Texture Format → S3TC* on: the GE samples DXT directly (once there is a 
 A good first test project: one scene whose script prints a few lines, plays a WAV
 on Cross and prints joypad events. Success = text on screen, sound, and input
 events in the log.
+
+## Renderer notes (gl_gu)
+
+- Framebuffer RGBA8888 double-buffered, 16-bit depth; stencil is the framebuffer alpha.
+- Textures: power of two, max 512, in main RAM. S3TC isn't passed through yet
+  (GLFF decompresses), so keep an eye on memory.
+- Vertex arrays are converted to the GE format every draw: fine for 2D, slow for
+  big 3D meshes until GLFF gets a GE-native mesh path.
+- Four lights (GE limit); GLFF lights 4-7 are ignored.
+- Sphere-map texgen is approximated from the eye-space normal.
+- If every 3D mesh draws inside out, swap `GU_CW`/`GU_CCW` in `apply_cull()`.
+- The GE rejects triangles that reach far outside the screen (guard band),
+  so huge triangles close to the camera can vanish.
 
 ## Likely first-build issues
 

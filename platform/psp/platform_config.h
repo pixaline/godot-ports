@@ -34,3 +34,6 @@
 
 // drivers/unix/file_access_unix.cpp uses the MSVC name without UNIX_ENABLED.
 #define _access access
+
+// GLFF's GL header: the sceGu shim instead of glad.
+#define GLES2_INCLUDE_H "platform/psp/gl_gu.h"

@@ -6,6 +6,7 @@ Import("env")
 
 psp_files = [
     "godot_psp.cpp",
+    "gl_gu.cpp",
     "os_psp.cpp",
     "audio_driver_psp.cpp",
     "joypad_psp.cpp",

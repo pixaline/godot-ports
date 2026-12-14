@@ -41,6 +41,7 @@ def get_opts():
         ("psp_main_stack_kb", "Main thread stack in KB", "1024"),
         ("psp_thread_stack_kb", "Default stack in KB for threads created without attributes (std::thread)", "256"),
         ("psp_heap_reserve_kb", "Memory in KB kept out of the malloc heap for thread stacks and the system", "4096"),
+        ("psp_gu_list_kb", "GE display list size in KB (vertex data for a frame lives in it)", "1024"),
         BoolVariable("psp_prx", "Package a PRX instead of an ELF (needed for PSPLink debugging)", False),
         BoolVariable("psp_debug_screen", "Also print the engine log on screen (pspDebugScreen)", True),
         BoolVariable("debug_symbols", "Add debugging symbols to release/release_debug builds", False),
@@ -50,6 +51,7 @@ def get_opts():
 def get_flags():
     return [
         ("tools", False),
+        ("glff", True),
         # Modules that can't work here (no sockets, dlopen, SSE, editor-only)
         # or are too heavy for 32/64 MB. Enable explicitly if needed.
         ("builtin_pcre2_with_jit", False),
@@ -141,6 +143,7 @@ def configure(env):
             ("PSP_MAIN_STACK_KB", env["psp_main_stack_kb"]),
             ("PSP_THREAD_STACK_KB", env["psp_thread_stack_kb"]),
             ("PSP_HEAP_RESERVE_KB", env["psp_heap_reserve_kb"]),
+            ("PSP_GU_LIST_KB", env["psp_gu_list_kb"]),
         ]
     )
     if env["psp_debug_screen"]:
@@ -162,4 +165,4 @@ def configure(env):
 
     # libc, libm, pthread, libcglue, utility, rtc, net and user stubs come
     # from psp-gcc's own LIB_SPEC.
-    env.Append(LIBS=["pspdebug", "pspdisplay", "pspge", "pspctrl", "pspaudio", "psppower"])
+    env.Append(LIBS=["pspgu", "pspdebug", "pspdisplay", "pspge", "pspctrl", "pspaudio", "psppower"])
