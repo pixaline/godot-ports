@@ -604,8 +604,17 @@ static void _generate_contacts_from_supports(const Vector3 *p_points_A, int p_po
 	contacts_func(points_A, pointcount_A, points_B, pointcount_B, p_callback);
 }
 
-template <class ShapeA, class ShapeB, bool withMargin = false>
+// test_axis() is expanded at many call sites; with optimize=size, let the
+// compiler keep one copy per shape pair.
+#ifdef OPTIMIZE_SIZE
+#define SAT_INLINE inline
+#else
+#define SAT_INLINE _FORCE_INLINE_
+#endif
+
+template <class ShapeA, class ShapeB>
 class SeparatorAxisTest {
+	bool withMargin;
 	const ShapeA *shape_A;
 	const ShapeB *shape_B;
 	const Transform *transform_A;
@@ -626,7 +635,7 @@ public:
 		}
 	}
 
-	_FORCE_INLINE_ bool test_axis(const Vector3 &p_axis) {
+	SAT_INLINE bool test_axis(const Vector3 &p_axis) {
 		Vector3 axis = p_axis;
 
 		if (Math::abs(axis.x) < CMP_EPSILON &&
@@ -681,7 +690,7 @@ public:
 	}
 
 	static _FORCE_INLINE_ void test_contact_points(const Vector3 &p_point_A, const Vector3 &p_point_B, void *p_userdata) {
-		SeparatorAxisTest<ShapeA, ShapeB, withMargin> *separator = (SeparatorAxisTest<ShapeA, ShapeB, withMargin> *)p_userdata;
+		SeparatorAxisTest<ShapeA, ShapeB> *separator = (SeparatorAxisTest<ShapeA, ShapeB> *)p_userdata;
 		Vector3 axis = (p_point_B - p_point_A);
 		real_t depth = axis.length();
 
@@ -691,7 +700,7 @@ public:
 		}
 	}
 
-	_FORCE_INLINE_ void generate_contacts() {
+	SAT_INLINE void generate_contacts() {
 		// nothing to do, don't generate
 		if (best_axis == Vector3(0.0, 0.0, 0.0)) {
 			return;
@@ -745,7 +754,8 @@ public:
 		callback->collided = true;
 	}
 
-	_FORCE_INLINE_ SeparatorAxisTest(const ShapeA *p_shape_A, const Transform &p_transform_A, const ShapeB *p_shape_B, const Transform &p_transform_B, _CollectorCallback *p_callback, real_t p_margin_A = 0, real_t p_margin_B = 0) {
+	_FORCE_INLINE_ SeparatorAxisTest(bool p_with_margin, const ShapeA *p_shape_A, const Transform &p_transform_A, const ShapeB *p_shape_B, const Transform &p_transform_B, _CollectorCallback *p_callback, real_t p_margin_A = 0, real_t p_margin_B = 0) {
+		withMargin = p_with_margin;
 		best_depth = 1e15;
 		shape_A = p_shape_A;
 		shape_B = p_shape_B;
@@ -759,14 +769,13 @@ public:
 
 /****** SAT TESTS *******/
 
-typedef void (*CollisionFunc)(const ShapeSW *, const Transform &, const ShapeSW *, const Transform &, _CollectorCallback *p_callback, real_t, real_t);
+typedef void (*CollisionFunc)(const ShapeSW *, const Transform &, const ShapeSW *, const Transform &, _CollectorCallback *p_callback, real_t, real_t, bool);
 
-template <bool withMargin>
-static void _collision_sphere_sphere(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_sphere_sphere(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const SphereShapeSW *sphere_A = static_cast<const SphereShapeSW *>(p_a);
 	const SphereShapeSW *sphere_B = static_cast<const SphereShapeSW *>(p_b);
 
-	SeparatorAxisTest<SphereShapeSW, SphereShapeSW, withMargin> separator(sphere_A, p_transform_a, sphere_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<SphereShapeSW, SphereShapeSW> separator(withMargin, sphere_A, p_transform_a, sphere_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	// previous axis
 
@@ -781,12 +790,11 @@ static void _collision_sphere_sphere(const ShapeSW *p_a, const Transform &p_tran
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_sphere_box(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_sphere_box(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const SphereShapeSW *sphere_A = static_cast<const SphereShapeSW *>(p_a);
 	const BoxShapeSW *box_B = static_cast<const BoxShapeSW *>(p_b);
 
-	SeparatorAxisTest<SphereShapeSW, BoxShapeSW, withMargin> separator(sphere_A, p_transform_a, box_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<SphereShapeSW, BoxShapeSW> separator(withMargin, sphere_A, p_transform_a, box_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	if (!separator.test_previous_axis()) {
 		return;
@@ -832,12 +840,11 @@ static void _collision_sphere_box(const ShapeSW *p_a, const Transform &p_transfo
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_sphere_capsule(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_sphere_capsule(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const SphereShapeSW *sphere_A = static_cast<const SphereShapeSW *>(p_a);
 	const CapsuleShapeSW *capsule_B = static_cast<const CapsuleShapeSW *>(p_b);
 
-	SeparatorAxisTest<SphereShapeSW, CapsuleShapeSW, withMargin> separator(sphere_A, p_transform_a, capsule_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<SphereShapeSW, CapsuleShapeSW> separator(withMargin, sphere_A, p_transform_a, capsule_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	if (!separator.test_previous_axis()) {
 		return;
@@ -874,12 +881,11 @@ static void _collision_sphere_capsule(const ShapeSW *p_a, const Transform &p_tra
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_sphere_cylinder(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_sphere_cylinder(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const SphereShapeSW *sphere_A = static_cast<const SphereShapeSW *>(p_a);
 	const CylinderShapeSW *cylinder_B = static_cast<const CylinderShapeSW *>(p_b);
 
-	SeparatorAxisTest<SphereShapeSW, CylinderShapeSW, withMargin> separator(sphere_A, p_transform_a, cylinder_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<SphereShapeSW, CylinderShapeSW> separator(withMargin, sphere_A, p_transform_a, cylinder_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	if (!separator.test_previous_axis()) {
 		return;
@@ -933,12 +939,11 @@ static void _collision_sphere_cylinder(const ShapeSW *p_a, const Transform &p_tr
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_sphere_convex_polygon(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_sphere_convex_polygon(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const SphereShapeSW *sphere_A = static_cast<const SphereShapeSW *>(p_a);
 	const ConvexPolygonShapeSW *convex_polygon_B = static_cast<const ConvexPolygonShapeSW *>(p_b);
 
-	SeparatorAxisTest<SphereShapeSW, ConvexPolygonShapeSW, withMargin> separator(sphere_A, p_transform_a, convex_polygon_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<SphereShapeSW, ConvexPolygonShapeSW> separator(withMargin, sphere_A, p_transform_a, convex_polygon_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	if (!separator.test_previous_axis()) {
 		return;
@@ -996,12 +1001,11 @@ static void _collision_sphere_convex_polygon(const ShapeSW *p_a, const Transform
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_sphere_face(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_sphere_face(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const SphereShapeSW *sphere_A = static_cast<const SphereShapeSW *>(p_a);
 	const FaceShapeSW *face_B = static_cast<const FaceShapeSW *>(p_b);
 
-	SeparatorAxisTest<SphereShapeSW, FaceShapeSW, withMargin> separator(sphere_A, p_transform_a, face_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<SphereShapeSW, FaceShapeSW> separator(withMargin, sphere_A, p_transform_a, face_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	Vector3 vertex[3] = {
 		p_transform_b.xform(face_B->vertex[0]),
@@ -1033,12 +1037,11 @@ static void _collision_sphere_face(const ShapeSW *p_a, const Transform &p_transf
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_box_box(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_box_box(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const BoxShapeSW *box_A = static_cast<const BoxShapeSW *>(p_a);
 	const BoxShapeSW *box_B = static_cast<const BoxShapeSW *>(p_b);
 
-	SeparatorAxisTest<BoxShapeSW, BoxShapeSW, withMargin> separator(box_A, p_transform_a, box_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<BoxShapeSW, BoxShapeSW> separator(withMargin, box_A, p_transform_a, box_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	if (!separator.test_previous_axis()) {
 		return;
@@ -1131,12 +1134,11 @@ static void _collision_box_box(const ShapeSW *p_a, const Transform &p_transform_
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_box_capsule(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_box_capsule(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const BoxShapeSW *box_A = static_cast<const BoxShapeSW *>(p_a);
 	const CapsuleShapeSW *capsule_B = static_cast<const CapsuleShapeSW *>(p_b);
 
-	SeparatorAxisTest<BoxShapeSW, CapsuleShapeSW, withMargin> separator(box_A, p_transform_a, capsule_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<BoxShapeSW, CapsuleShapeSW> separator(withMargin, box_A, p_transform_a, capsule_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	if (!separator.test_previous_axis()) {
 		return;
@@ -1230,12 +1232,11 @@ static void _collision_box_capsule(const ShapeSW *p_a, const Transform &p_transf
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_box_cylinder(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_box_cylinder(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const BoxShapeSW *box_A = static_cast<const BoxShapeSW *>(p_a);
 	const CylinderShapeSW *cylinder_B = static_cast<const CylinderShapeSW *>(p_b);
 
-	SeparatorAxisTest<BoxShapeSW, CylinderShapeSW, withMargin> separator(box_A, p_transform_a, cylinder_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<BoxShapeSW, CylinderShapeSW> separator(withMargin, box_A, p_transform_a, cylinder_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	if (!separator.test_previous_axis()) {
 		return;
@@ -1343,12 +1344,11 @@ static void _collision_box_cylinder(const ShapeSW *p_a, const Transform &p_trans
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_box_convex_polygon(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_box_convex_polygon(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const BoxShapeSW *box_A = static_cast<const BoxShapeSW *>(p_a);
 	const ConvexPolygonShapeSW *convex_polygon_B = static_cast<const ConvexPolygonShapeSW *>(p_b);
 
-	SeparatorAxisTest<BoxShapeSW, ConvexPolygonShapeSW, withMargin> separator(box_A, p_transform_a, convex_polygon_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<BoxShapeSW, ConvexPolygonShapeSW> separator(withMargin, box_A, p_transform_a, convex_polygon_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	if (!separator.test_previous_axis()) {
 		return;
@@ -1461,12 +1461,11 @@ static void _collision_box_convex_polygon(const ShapeSW *p_a, const Transform &p
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_box_face(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_box_face(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const BoxShapeSW *box_A = static_cast<const BoxShapeSW *>(p_a);
 	const FaceShapeSW *face_B = static_cast<const FaceShapeSW *>(p_b);
 
-	SeparatorAxisTest<BoxShapeSW, FaceShapeSW, withMargin> separator(box_A, p_transform_a, face_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<BoxShapeSW, FaceShapeSW> separator(withMargin, box_A, p_transform_a, face_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	Vector3 vertex[3] = {
 		p_transform_b.xform(face_B->vertex[0]),
@@ -1563,12 +1562,11 @@ static void _collision_box_face(const ShapeSW *p_a, const Transform &p_transform
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_capsule_capsule(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_capsule_capsule(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const CapsuleShapeSW *capsule_A = static_cast<const CapsuleShapeSW *>(p_a);
 	const CapsuleShapeSW *capsule_B = static_cast<const CapsuleShapeSW *>(p_b);
 
-	SeparatorAxisTest<CapsuleShapeSW, CapsuleShapeSW, withMargin> separator(capsule_A, p_transform_a, capsule_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<CapsuleShapeSW, CapsuleShapeSW> separator(withMargin, capsule_A, p_transform_a, capsule_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	if (!separator.test_previous_axis()) {
 		return;
@@ -1627,12 +1625,11 @@ static void _collision_capsule_capsule(const ShapeSW *p_a, const Transform &p_tr
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_capsule_cylinder(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_capsule_cylinder(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const CapsuleShapeSW *capsule_A = static_cast<const CapsuleShapeSW *>(p_a);
 	const CylinderShapeSW *cylinder_B = static_cast<const CylinderShapeSW *>(p_b);
 
-	SeparatorAxisTest<CapsuleShapeSW, CylinderShapeSW, withMargin> separator(capsule_A, p_transform_a, cylinder_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<CapsuleShapeSW, CylinderShapeSW> separator(withMargin, capsule_A, p_transform_a, cylinder_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	if (!separator.test_previous_axis()) {
 		return;
@@ -1679,7 +1676,7 @@ static void _collision_capsule_cylinder(const ShapeSW *p_a, const Transform &p_t
 		return;
 	}
 
-	CollisionSolverSW::CallbackResult callback = SeparatorAxisTest<CapsuleShapeSW, CylinderShapeSW, withMargin>::test_contact_points;
+	CollisionSolverSW::CallbackResult callback = SeparatorAxisTest<CapsuleShapeSW, CylinderShapeSW>::test_contact_points;
 
 	// Fallback to generic algorithm to find the best separating axis.
 	if (!fallback_collision_solver(p_a, p_transform_a, p_b, p_transform_b, callback, &separator, false, p_margin_a, p_margin_b)) {
@@ -1689,12 +1686,11 @@ static void _collision_capsule_cylinder(const ShapeSW *p_a, const Transform &p_t
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_capsule_convex_polygon(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_capsule_convex_polygon(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const CapsuleShapeSW *capsule_A = static_cast<const CapsuleShapeSW *>(p_a);
 	const ConvexPolygonShapeSW *convex_polygon_B = static_cast<const ConvexPolygonShapeSW *>(p_b);
 
-	SeparatorAxisTest<CapsuleShapeSW, ConvexPolygonShapeSW, withMargin> separator(capsule_A, p_transform_a, convex_polygon_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<CapsuleShapeSW, ConvexPolygonShapeSW> separator(withMargin, capsule_A, p_transform_a, convex_polygon_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	if (!separator.test_previous_axis()) {
 		return;
@@ -1756,12 +1752,11 @@ static void _collision_capsule_convex_polygon(const ShapeSW *p_a, const Transfor
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_capsule_face(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_capsule_face(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const CapsuleShapeSW *capsule_A = static_cast<const CapsuleShapeSW *>(p_a);
 	const FaceShapeSW *face_B = static_cast<const FaceShapeSW *>(p_b);
 
-	SeparatorAxisTest<CapsuleShapeSW, FaceShapeSW, withMargin> separator(capsule_A, p_transform_a, face_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<CapsuleShapeSW, FaceShapeSW> separator(withMargin, capsule_A, p_transform_a, face_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	Vector3 vertex[3] = {
 		p_transform_b.xform(face_B->vertex[0]),
@@ -1813,12 +1808,11 @@ static void _collision_capsule_face(const ShapeSW *p_a, const Transform &p_trans
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_cylinder_cylinder(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_cylinder_cylinder(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const CylinderShapeSW *cylinder_A = static_cast<const CylinderShapeSW *>(p_a);
 	const CylinderShapeSW *cylinder_B = static_cast<const CylinderShapeSW *>(p_b);
 
-	SeparatorAxisTest<CylinderShapeSW, CylinderShapeSW, withMargin> separator(cylinder_A, p_transform_a, cylinder_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<CylinderShapeSW, CylinderShapeSW> separator(withMargin, cylinder_A, p_transform_a, cylinder_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	Vector3 cylinder_A_axis = p_transform_a.basis.get_axis(1);
 	Vector3 cylinder_B_axis = p_transform_b.basis.get_axis(1);
@@ -1857,7 +1851,7 @@ static void _collision_cylinder_cylinder(const ShapeSW *p_a, const Transform &p_
 		return;
 	}
 
-	CollisionSolverSW::CallbackResult callback = SeparatorAxisTest<CylinderShapeSW, CylinderShapeSW, withMargin>::test_contact_points;
+	CollisionSolverSW::CallbackResult callback = SeparatorAxisTest<CylinderShapeSW, CylinderShapeSW>::test_contact_points;
 
 	// Fallback to generic algorithm to find the best separating axis.
 	if (!fallback_collision_solver(p_a, p_transform_a, p_b, p_transform_b, callback, &separator, false, p_margin_a, p_margin_b)) {
@@ -1867,14 +1861,13 @@ static void _collision_cylinder_cylinder(const ShapeSW *p_a, const Transform &p_
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_cylinder_convex_polygon(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_cylinder_convex_polygon(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const CylinderShapeSW *cylinder_A = static_cast<const CylinderShapeSW *>(p_a);
 	const ConvexPolygonShapeSW *convex_polygon_B = static_cast<const ConvexPolygonShapeSW *>(p_b);
 
-	SeparatorAxisTest<CylinderShapeSW, ConvexPolygonShapeSW, withMargin> separator(cylinder_A, p_transform_a, convex_polygon_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<CylinderShapeSW, ConvexPolygonShapeSW> separator(withMargin, cylinder_A, p_transform_a, convex_polygon_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
-	CollisionSolverSW::CallbackResult callback = SeparatorAxisTest<CylinderShapeSW, ConvexPolygonShapeSW, withMargin>::test_contact_points;
+	CollisionSolverSW::CallbackResult callback = SeparatorAxisTest<CylinderShapeSW, ConvexPolygonShapeSW>::test_contact_points;
 
 	// Fallback to generic algorithm to find the best separating axis.
 	if (!fallback_collision_solver(p_a, p_transform_a, p_b, p_transform_b, callback, &separator, false, p_margin_a, p_margin_b)) {
@@ -1884,12 +1877,11 @@ static void _collision_cylinder_convex_polygon(const ShapeSW *p_a, const Transfo
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_cylinder_face(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_cylinder_face(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const CylinderShapeSW *cylinder_A = static_cast<const CylinderShapeSW *>(p_a);
 	const FaceShapeSW *face_B = static_cast<const FaceShapeSW *>(p_b);
 
-	SeparatorAxisTest<CylinderShapeSW, FaceShapeSW, withMargin> separator(cylinder_A, p_transform_a, face_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<CylinderShapeSW, FaceShapeSW> separator(withMargin, cylinder_A, p_transform_a, face_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	if (!separator.test_previous_axis()) {
 		return;
@@ -1976,12 +1968,11 @@ static void _collision_cylinder_face(const ShapeSW *p_a, const Transform &p_tran
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_convex_polygon_convex_polygon(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_convex_polygon_convex_polygon(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const ConvexPolygonShapeSW *convex_polygon_A = static_cast<const ConvexPolygonShapeSW *>(p_a);
 	const ConvexPolygonShapeSW *convex_polygon_B = static_cast<const ConvexPolygonShapeSW *>(p_b);
 
-	SeparatorAxisTest<ConvexPolygonShapeSW, ConvexPolygonShapeSW, withMargin> separator(convex_polygon_A, p_transform_a, convex_polygon_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<ConvexPolygonShapeSW, ConvexPolygonShapeSW> separator(withMargin, convex_polygon_A, p_transform_a, convex_polygon_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	if (!separator.test_previous_axis()) {
 		return;
@@ -2089,12 +2080,11 @@ static void _collision_convex_polygon_convex_polygon(const ShapeSW *p_a, const T
 	separator.generate_contacts();
 }
 
-template <bool withMargin>
-static void _collision_convex_polygon_face(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b) {
+static void _collision_convex_polygon_face(const ShapeSW *p_a, const Transform &p_transform_a, const ShapeSW *p_b, const Transform &p_transform_b, _CollectorCallback *p_collector, real_t p_margin_a, real_t p_margin_b, bool withMargin) {
 	const ConvexPolygonShapeSW *convex_polygon_A = static_cast<const ConvexPolygonShapeSW *>(p_a);
 	const FaceShapeSW *face_B = static_cast<const FaceShapeSW *>(p_b);
 
-	SeparatorAxisTest<ConvexPolygonShapeSW, FaceShapeSW, withMargin> separator(convex_polygon_A, p_transform_a, face_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
+	SeparatorAxisTest<ConvexPolygonShapeSW, FaceShapeSW> separator(withMargin, convex_polygon_A, p_transform_a, face_B, p_transform_b, p_collector, p_margin_a, p_margin_b);
 
 	const Geometry::MeshData &mesh = convex_polygon_A->get_mesh();
 
@@ -2199,75 +2189,36 @@ bool sat_calculate_penetration(const ShapeSW *p_shape_A, const Transform &p_tran
 	ERR_FAIL_COND_V(p_shape_B->is_concave(), false);
 
 	static const CollisionFunc collision_table[6][6] = {
-		{ _collision_sphere_sphere<false>,
-				_collision_sphere_box<false>,
-				_collision_sphere_capsule<false>,
-				_collision_sphere_cylinder<false>,
-				_collision_sphere_convex_polygon<false>,
-				_collision_sphere_face<false> },
+		{ _collision_sphere_sphere,
+				_collision_sphere_box,
+				_collision_sphere_capsule,
+				_collision_sphere_cylinder,
+				_collision_sphere_convex_polygon,
+				_collision_sphere_face },
 		{ nullptr,
-				_collision_box_box<false>,
-				_collision_box_capsule<false>,
-				_collision_box_cylinder<false>,
-				_collision_box_convex_polygon<false>,
-				_collision_box_face<false> },
-		{ nullptr,
-				nullptr,
-				_collision_capsule_capsule<false>,
-				_collision_capsule_cylinder<false>,
-				_collision_capsule_convex_polygon<false>,
-				_collision_capsule_face<false> },
+				_collision_box_box,
+				_collision_box_capsule,
+				_collision_box_cylinder,
+				_collision_box_convex_polygon,
+				_collision_box_face },
 		{ nullptr,
 				nullptr,
-				nullptr,
-				_collision_cylinder_cylinder<false>,
-				_collision_cylinder_convex_polygon<false>,
-				_collision_cylinder_face<false> },
+				_collision_capsule_capsule,
+				_collision_capsule_cylinder,
+				_collision_capsule_convex_polygon,
+				_collision_capsule_face },
 		{ nullptr,
 				nullptr,
 				nullptr,
-				nullptr,
-				_collision_convex_polygon_convex_polygon<false>,
-				_collision_convex_polygon_face<false> },
+				_collision_cylinder_cylinder,
+				_collision_cylinder_convex_polygon,
+				_collision_cylinder_face },
 		{ nullptr,
 				nullptr,
 				nullptr,
 				nullptr,
-				nullptr,
-				nullptr },
-	};
-
-	static const CollisionFunc collision_table_margin[6][6] = {
-		{ _collision_sphere_sphere<true>,
-				_collision_sphere_box<true>,
-				_collision_sphere_capsule<true>,
-				_collision_sphere_cylinder<true>,
-				_collision_sphere_convex_polygon<true>,
-				_collision_sphere_face<true> },
-		{ nullptr,
-				_collision_box_box<true>,
-				_collision_box_capsule<true>,
-				_collision_box_cylinder<true>,
-				_collision_box_convex_polygon<true>,
-				_collision_box_face<true> },
-		{ nullptr,
-				nullptr,
-				_collision_capsule_capsule<true>,
-				_collision_capsule_cylinder<true>,
-				_collision_capsule_convex_polygon<true>,
-				_collision_capsule_face<true> },
-		{ nullptr,
-				nullptr,
-				nullptr,
-				_collision_cylinder_cylinder<true>,
-				_collision_cylinder_convex_polygon<true>,
-				_collision_cylinder_face<true> },
-		{ nullptr,
-				nullptr,
-				nullptr,
-				nullptr,
-				_collision_convex_polygon_convex_polygon<true>,
-				_collision_convex_polygon_face<true> },
+				_collision_convex_polygon_convex_polygon,
+				_collision_convex_polygon_face },
 		{ nullptr,
 				nullptr,
 				nullptr,
@@ -2275,7 +2226,6 @@ bool sat_calculate_penetration(const ShapeSW *p_shape_A, const Transform &p_tran
 				nullptr,
 				nullptr },
 	};
-
 	_CollectorCallback callback;
 	callback.callback = p_result_callback;
 	callback.swap = p_swap;
@@ -2298,16 +2248,13 @@ bool sat_calculate_penetration(const ShapeSW *p_shape_A, const Transform &p_tran
 		callback.swap = !callback.swap;
 	}
 
-	CollisionFunc collision_func;
-	if (margin_A != 0.0 || margin_B != 0.0) {
-		collision_func = collision_table_margin[type_A - 2][type_B - 2];
-
-	} else {
-		collision_func = collision_table[type_A - 2][type_B - 2];
-	}
+	// The margin flag used to pick one of two template instantiations; it is a
+	// runtime flag now.
+	const bool with_margin = margin_A != 0.0 || margin_B != 0.0;
+	CollisionFunc collision_func = collision_table[type_A - 2][type_B - 2];
 	ERR_FAIL_COND_V(!collision_func, false);
 
-	collision_func(A, *transform_A, B, *transform_B, &callback, margin_A, margin_B);
+	collision_func(A, *transform_A, B, *transform_B, &callback, margin_A, margin_B, with_margin);
 
 	return callback.collided;
 }
