@@ -77,6 +77,9 @@ int Compression::compress(uint8_t *p_dst, const uint8_t *p_src, int p_src_size, 
 
 		} break;
 		case MODE_ZSTD: {
+#ifdef ZSTD_COMPRESSOR_DISABLED
+			ERR_FAIL_V_MSG(-1, "Zstandard compression is not available in this build (zstd_compressor=no).");
+#else
 			ZSTD_CCtx *cctx = ZSTD_createCCtx();
 			ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, zstd_level);
 			if (zstd_long_distance_matching) {
@@ -87,6 +90,7 @@ int Compression::compress(uint8_t *p_dst, const uint8_t *p_src, int p_src_size, 
 			int ret = ZSTD_compressCCtx(cctx, p_dst, max_dst_size, p_src, p_src_size, zstd_level);
 			ZSTD_freeCCtx(cctx);
 			return ret;
+#endif
 		} break;
 	}
 
@@ -120,7 +124,7 @@ int Compression::get_max_compressed_buffer_size(int p_src_size, Mode p_mode) {
 			return aout;
 		} break;
 		case MODE_ZSTD: {
-			return ZSTD_compressBound(p_src_size);
+			return ZSTD_COMPRESSBOUND(p_src_size);
 		} break;
 	}
 

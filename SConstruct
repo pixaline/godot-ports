@@ -155,6 +155,13 @@ opts.Add(
 opts.Add(BoolVariable("disable_3d", "Disable 3D nodes for a smaller executable", False))
 opts.Add(BoolVariable("disable_advanced_gui", "Disable advanced GUI nodes and behaviors", False))
 opts.Add(BoolVariable("modules_enabled_by_default", "If no, disable all modules except ones explicitly enabled", True))
+opts.Add(
+    BoolVariable(
+        "unwind_tables", "Emit unwind tables (Godot has no exceptions; used for crash backtraces on some platforms)", True
+    )
+)
+opts.Add(BoolVariable("zstd_compressor", "Include the Zstandard compressor (decompression is always included)", True))
+opts.Add(BoolVariable("hq2x", "Include the hq2x image upscaler (nearest-neighbour fallback otherwise)", True))
 opts.Add(BoolVariable("no_editor_splash", "Don't use the custom splash screen for the editor", True))
 opts.Add("system_certs_path", "Use this path as SSL certificates default for editor (for package maintainers)", "")
 opts.Add(BoolVariable("use_precise_math_checks", "Math checks use very precise epsilon (debug option)", False))
@@ -464,6 +471,16 @@ if selected_platform in platform_list:
     # Must happen after the flags' definition, as configure is when most flags
     # are actually handled to change compile options, etc.
     detect.configure(env)
+
+    # Size trade-offs for small targets (consoles, retro hardware).
+    if env["optimize"] == "size":
+        env.Append(CPPDEFINES=["OPTIMIZE_SIZE"])
+    if not env["unwind_tables"] and not env.msvc:
+        env.Append(CCFLAGS=["-fno-asynchronous-unwind-tables", "-fno-unwind-tables"])
+    if not env["zstd_compressor"]:
+        env.Append(CPPDEFINES=["ZSTD_COMPRESSOR_DISABLED"])
+    if not env["hq2x"]:
+        env.Append(CPPDEFINES=["HQ2X_DISABLED"])
 
     # Needs to happen after configure to handle "auto".
     if env["lto"] != "none":
