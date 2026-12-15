@@ -40,7 +40,7 @@ def get_opts():
         ("psp_cpu_mhz", "CPU clock at startup (222, 266 or 333)", "333"),
         ("psp_main_stack_kb", "Main thread stack in KB", "1024"),
         ("psp_thread_stack_kb", "Default stack in KB for threads created without attributes (std::thread)", "256"),
-        ("psp_heap_reserve_kb", "Memory in KB kept out of the malloc heap for thread stacks and the system", "4096"),
+        ("psp_heap_reserve_kb", "Memory in KB kept out of the malloc heap for thread stacks and the system", "1024"),
         ("psp_gu_list_kb", "GE display list size in KB (vertex data for a frame lives in it)", "1024"),
         BoolVariable("psp_prx", "Package a PRX instead of an ELF (needed for PSPLink debugging)", False),
         BoolVariable("psp_debug_screen", "Also print the engine log on screen (pspDebugScreen)", True),

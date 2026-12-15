@@ -35,6 +35,15 @@
 #include "core/os/dir_access.h"
 #include "core/os/file_access.h"
 #include "core/print_string.h"
+#include "core/object.h"
+#include "core/resource.h"
+#include "core/script_language.h"
+#include "core/image.h"
+#include "scene/resources/animation.h"
+#include "scene/resources/concave_polygon_shape.h"
+#include "drivers/glff/rasterizer_storage_glff.h"
+#include <malloc.h>
+#include <pspsysmem.h>
 #include "drivers/glff/rasterizer_glff.h"
 #include "drivers/unix/dir_access_unix.h"
 #include "drivers/unix/file_access_unix.h"
@@ -204,6 +213,79 @@ MainLoop *OS_PSP::get_main_loop() const {
 	return main_loop;
 }
 
+// Memory report, printed with --verbose (verbose_stdout) once the main
+// scene has run a second, and at exit with the peak: where the 64 MB go.
+static void _psp_memory_report(const char *p_when) {
+	extern char __executable_start[];
+	extern char _end[];
+	struct mallinfo mi = mallinfo();
+	const double MB = 1024.0 * 1024.0;
+	print_line(vformat("PSP memory (%s):", p_when));
+	print_line(vformat("  program (code, data, bss): %.2f MB", (double)(_end - __executable_start) / MB));
+	print_line(vformat("  heap: %.2f MB in use of %.2f MB arena (%.2f MB free in arena)",
+			(double)mi.uordblks / MB, (double)mi.arena / MB, (double)mi.fordblks / MB));
+	print_line(vformat("  kernel: %.2f MB free, largest block %.2f MB",
+			(double)sceKernelTotalFreeMemSize() / MB, (double)sceKernelMaxFreeMemSize() / MB));
+	print_line(vformat("  Godot allocations: %.2f MB now, %.2f MB peak; %d objects",
+			(double)Memory::get_mem_usage() / MB, (double)Memory::get_mem_max_usage() / MB, ObjectDB::get_object_count()));
+	// Loaded resources by class, with rough sizes where they're cheap to
+	// estimate (animation keys, script source kept as UTF-32, images).
+	{
+		Map<String, int> counts;
+		uint64_t anim_bytes = 0;
+		uint64_t script_bytes = 0;
+		uint64_t image_bytes = 0;
+		int concave_faces = 0;
+		List<Ref<Resource>> cached;
+		ResourceCache::get_cached_resources(&cached);
+		for (List<Ref<Resource>>::Element *E = cached.front(); E; E = E->next()) {
+			Ref<Resource> r = E->get();
+			counts[r->get_class()]++;
+			Ref<Animation> anim = r;
+			if (anim.is_valid()) {
+				for (int t = 0; t < anim->get_track_count(); t++) {
+					// Transform keys: time, transition, loc/rot/scale.
+					anim_bytes += (uint64_t)anim->track_get_key_count(t) * (anim->track_get_type(t) == Animation::TYPE_TRANSFORM ? 52 : 24);
+				}
+			}
+			Ref<Script> script = r;
+			if (script.is_valid()) {
+				script_bytes += (uint64_t)script->get_source_code().length() * sizeof(CharType);
+			}
+			Ref<ConcavePolygonShape> concave = r;
+			if (concave.is_valid()) {
+				concave_faces += concave->get_faces().size() / 3;
+			}
+			Ref<Image> img = r;
+			if (img.is_valid()) {
+				image_bytes += img->get_data().size();
+			}
+		}
+		String line = "  resources:";
+		for (Map<String, int>::Element *E = counts.front(); E; E = E->next()) {
+			line += " " + E->key() + " " + itos(E->get());
+		}
+		print_line(line);
+		print_line(vformat("  animation keys ~%.2f MB, script source %.2f MB, images %.2f MB",
+				(double)anim_bytes / MB, (double)script_bytes / MB, (double)image_bytes / MB));
+		print_line(vformat("  trimesh collision: %d faces", concave_faces));
+	}
+	RasterizerStorageGLFF *storage = RasterizerStorageGLFF::singleton;
+	if (storage) {
+		RasterizerStorageGLFF::MeshMemory m = storage->get_mesh_memory();
+		print_line(vformat("  textures (GL storage): %.2f MB; largest:", (double)storage->get_texture_memory() / MB));
+		Vector<RasterizerStorageGLFF::TextureMemory> textures = storage->get_texture_list(10);
+		for (int i = 0; i < textures.size(); i++) {
+			const RasterizerStorageGLFF::TextureMemory &t = textures[i];
+			String name = t.render_target ? String("(viewport)") : (t.path != String() ? t.path : String("(unnamed)"));
+			print_line(vformat("    %d KB  %s  %s stored %s", (int)(t.bytes / 1024), name, vformat("%dx%d", t.width, t.height), vformat("%dx%d", t.alloc_width, t.alloc_height)));
+		}
+		print_line(vformat("  meshes: %d meshes, %d surfaces, %d vertices", m.meshes, m.surfaces, m.vertices));
+		print_line(vformat("    raw %.2f MB, decoded %.2f MB, blend shapes %.2f MB, vertex buffers %.2f MB",
+				(double)m.raw / MB, (double)m.decoded / MB, (double)m.blend / MB, (double)m.vbo / MB));
+	}
+}
+
 void OS_PSP::run() {
 	if (!main_loop) {
 		return;
@@ -211,6 +293,7 @@ void OS_PSP::run() {
 
 	main_loop->init();
 
+	uint64_t frame = 0;
 	while (!exit_requested.is_set()) {
 		joypad->process();
 		// Frames are paced by swap_buffers() (vsync), which also lets
@@ -218,8 +301,14 @@ void OS_PSP::run() {
 		if (Main::iteration()) {
 			break;
 		}
+		if (++frame == 60 && is_stdout_verbose()) {
+			_psp_memory_report("main scene running");
+		}
 	}
 
+	if (is_stdout_verbose()) {
+		_psp_memory_report("exit");
+	}
 	main_loop->finish();
 }
 

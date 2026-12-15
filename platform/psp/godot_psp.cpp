@@ -44,7 +44,7 @@
 #define PSP_MAIN_STACK_KB 1024
 #endif
 #ifndef PSP_HEAP_RESERVE_KB
-#define PSP_HEAP_RESERVE_KB 4096
+#define PSP_HEAP_RESERVE_KB 1024 // thread stacks use ~0.25 MB at run time
 #endif
 #ifndef PSP_CPU_MHZ
 #define PSP_CPU_MHZ 333
