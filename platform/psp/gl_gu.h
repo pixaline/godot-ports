@@ -440,6 +440,20 @@ void gl_gu_init(unsigned int p_list_size);
 void gl_gu_swap_buffers(int p_vsync);
 void gl_gu_shutdown(void);
 
+// Counters for the frame the last swap finished (verbose PSP report).
+// Times are microseconds the CPU spent blocked in gl_gu_swap_buffers().
+typedef struct {
+	unsigned int draws; // sceGuDrawArray calls
+	unsigned int vertices; // vertices converted into the display list
+	unsigned int list_bytes; // display list used, restarts included
+	unsigned int list_restarts; // lists finished and waited for mid-frame
+	unsigned int ge_wait_us; // waiting for the GE to finish the frame
+	unsigned int vblank_wait_us; // waiting for vblank after that
+	unsigned int convert_us; // converting vertices into the display list
+	unsigned int render_us; // first draw of the frame to the swap
+} GLGUFrameStats;
+void gl_gu_get_frame_stats(GLGUFrameStats *r_stats);
+
 #ifdef __cplusplus
 }
 #endif

@@ -339,6 +339,9 @@ int texture_capacity = 0;
 void *display_list = nullptr;
 unsigned int display_list_size = 0;
 unsigned int list_serial = 1;
+GLGUFrameStats frame_stats; // the frame being built
+GLGUFrameStats last_frame_stats; // the frame last swapped
+unsigned int frame_first_draw_us = 0; // 0: no draw yet this frame
 unsigned int draw_buffer_vram = VRAM_FB0;
 unsigned int disp_buffer_vram = VRAM_FB1;
 bool gu_ready = false;
@@ -362,6 +365,8 @@ void set_error(GLenum p_error) {
 /* Display list */
 
 void list_restart() {
+	frame_stats.list_bytes += sceGuCheckList();
+	frame_stats.list_restarts++;
 	sceGuFinish();
 	sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
 	list_serial++;
@@ -1411,9 +1416,14 @@ void submit(GLenum p_mode, const Layout &p_layout, unsigned int p_color, int p_f
 		set_error(GL_OUT_OF_MEMORY);
 		return;
 	}
+	unsigned int c0 = sceKernelGetSystemTimeLow();
+	if (!frame_first_draw_us) {
+		frame_first_draw_us = c0 | 1;
+	}
 	for (int i = 0; i < p_count; i++) {
 		emit_vertex(verts + (size_t)i * p_layout.stride, p_layout, p_first + i, p_color);
 	}
+	frame_stats.convert_us += sceKernelGetSystemTimeLow() - c0;
 	if (p_indices) {
 		uint16_t *idx = (uint16_t *)(verts + vbytes);
 		memcpy(idx, p_indices, (size_t)p_index_count * 2);
@@ -1421,6 +1431,8 @@ void submit(GLenum p_mode, const Layout &p_layout, unsigned int p_color, int p_f
 	} else {
 		sceGuDrawArray(gu_primitive(p_mode), p_layout.vtype, p_count, nullptr, verts);
 	}
+	frame_stats.draws++;
+	frame_stats.vertices += p_count;
 }
 
 // Index lists for primitives the GE lacks, over vertices 0..p_count-1.
@@ -1571,12 +1583,19 @@ void draw_elements_internal(GLenum p_mode, int p_count, GLenum p_type, const voi
 			set_error(GL_OUT_OF_MEMORY);
 			return;
 		}
+		unsigned int c0 = sceKernelGetSystemTimeLow();
+		if (!frame_first_draw_us) {
+			frame_first_draw_us = c0 | 1;
+		}
 		for (int i = 0; i < n; i++) {
 			int k = done + i;
 			unsigned int v = p_type == GL_UNSIGNED_SHORT ? ((const uint16_t *)p_indices)[k] : (p_type == GL_UNSIGNED_INT ? ((const uint32_t *)p_indices)[k] : ((const uint8_t *)p_indices)[k]);
 			emit_vertex(verts + (size_t)i * layout.stride, layout, (int)v, color);
 		}
+		frame_stats.convert_us += sceKernelGetSystemTimeLow() - c0;
 		sceGuDrawArray(GU_TRIANGLES, layout.vtype, n, nullptr, verts);
+		frame_stats.draws++;
+		frame_stats.vertices += n;
 	}
 }
 
@@ -1735,17 +1754,30 @@ void gl_gu_swap_buffers(int p_vsync) {
 	if (!gu_ready) {
 		return;
 	}
+	frame_stats.list_bytes += sceGuCheckList();
 	sceGuFinish();
+	unsigned int t0 = sceKernelGetSystemTimeLow();
+	frame_stats.render_us = frame_first_draw_us ? t0 - frame_first_draw_us : 0;
+	frame_first_draw_us = 0;
 	sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
+	unsigned int t1 = sceKernelGetSystemTimeLow();
 	if (p_vsync) {
 		sceDisplayWaitVblankStart();
 	}
+	frame_stats.ge_wait_us = t1 - t0;
+	frame_stats.vblank_wait_us = sceKernelGetSystemTimeLow() - t1;
+	last_frame_stats = frame_stats;
+	memset(&frame_stats, 0, sizeof(frame_stats));
 	sceGuSwapBuffers();
 	unsigned int t = draw_buffer_vram;
 	draw_buffer_vram = disp_buffer_vram;
 	disp_buffer_vram = t;
 	list_serial++;
 	sceGuStart(GU_DIRECT, display_list);
+}
+
+void gl_gu_get_frame_stats(GLGUFrameStats *r_stats) {
+	*r_stats = last_frame_stats;
 }
 
 void gl_gu_shutdown(void) {

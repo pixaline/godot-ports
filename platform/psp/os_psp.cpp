@@ -48,6 +48,8 @@
 #include "drivers/unix/dir_access_unix.h"
 #include "drivers/unix/file_access_unix.h"
 #include "main/main.h"
+#include "main/performance.h"
+#include "core/engine.h"
 #include "servers/visual/visual_server_raster.h"
 
 #include "gl_gu.h"
@@ -286,6 +288,57 @@ static void _psp_memory_report(const char *p_when) {
 	}
 }
 
+// Frame timing, printed every 120 frames with verbose stdout. Everything
+// is the PSP's own clock (emulated time in PPSSPP: CPU cost is roughly
+// right, GE cost isn't modelled). The frame is split into time blocked at
+// the swap (GE, then vblank) and the CPU's own work; process/physics are
+// Godot's worst single frame of the last second (Performance monitors).
+struct _PSPFrameTiming {
+	static const int FRAMES = 120;
+	int n = 0;
+	uint64_t frame_us = 0;
+	uint64_t frame_max_us = 0;
+	uint64_t ge_us = 0;
+	uint64_t vblank_us = 0;
+	uint64_t draws = 0;
+	uint64_t vertices = 0;
+	uint64_t list_bytes = 0;
+	uint64_t list_restarts = 0;
+	uint64_t physics_steps = 0;
+	uint64_t convert_us = 0;
+	uint64_t render_us = 0;
+
+	void add(uint64_t p_frame_us, uint64_t p_physics_steps) {
+		GLGUFrameStats gs;
+		gl_gu_get_frame_stats(&gs);
+		frame_us += p_frame_us;
+		frame_max_us = MAX(frame_max_us, p_frame_us);
+		ge_us += gs.ge_wait_us;
+		vblank_us += gs.vblank_wait_us;
+		draws += gs.draws;
+		vertices += gs.vertices;
+		list_bytes += gs.list_bytes;
+		list_restarts += gs.list_restarts;
+		physics_steps += p_physics_steps;
+		convert_us += gs.convert_us;
+		render_us += gs.render_us;
+		if (++n < FRAMES) {
+			return;
+		}
+		Performance *perf = Performance::get_singleton();
+		double avg = (double)frame_us / n;
+		double cpu = (double)(frame_us - ge_us - vblank_us) / n;
+		print_line(vformat("PSP frames: %.1f fps, frame %.2f ms avg / %.2f ms max", 1000000.0 / avg, avg / 1000.0, (double)frame_max_us / 1000.0) +
+				vformat("; CPU %.2f ms, GE wait %.2f ms, vblank wait %.2f ms", cpu / 1000.0, (double)ge_us / n / 1000.0, (double)vblank_us / n / 1000.0));
+		print_line(vformat("  worst frame of last second: process %.2f ms, physics %.2f ms; physics steps/frame %.2f",
+				perf->get_monitor(Performance::TIME_PROCESS) * 1000.0, perf->get_monitor(Performance::TIME_PHYSICS_PROCESS) * 1000.0, (double)physics_steps / n));
+		print_line(vformat("  render (first draw to swap) %.2f ms, of which vertex conversion %.2f ms", (double)render_us / n / 1000.0, (double)convert_us / n / 1000.0));
+		print_line(vformat("  per frame: %d draws, %d vertices, %d KB display list, %.2f list restarts",
+				(int)(draws / n), (int)(vertices / n), (int)(list_bytes / n / 1024), (double)list_restarts / n));
+		*this = _PSPFrameTiming();
+	}
+};
+
 void OS_PSP::run() {
 	if (!main_loop) {
 		return;
@@ -294,6 +347,10 @@ void OS_PSP::run() {
 	main_loop->init();
 
 	uint64_t frame = 0;
+	bool verbose = is_stdout_verbose();
+	_PSPFrameTiming timing;
+	uint64_t last_ticks = get_ticks_usec();
+	uint64_t last_physics_frames = Engine::get_singleton()->get_physics_frames();
 	while (!exit_requested.is_set()) {
 		joypad->process();
 		// Frames are paced by swap_buffers() (vsync), which also lets
@@ -301,7 +358,14 @@ void OS_PSP::run() {
 		if (Main::iteration()) {
 			break;
 		}
-		if (++frame == 60 && is_stdout_verbose()) {
+		if (verbose) {
+			uint64_t now = get_ticks_usec();
+			uint64_t physics_frames = Engine::get_singleton()->get_physics_frames();
+			timing.add(now - last_ticks, physics_frames - last_physics_frames);
+			last_ticks = now;
+			last_physics_frames = physics_frames;
+		}
+		if (++frame == 60 && verbose) {
 			_psp_memory_report("main scene running");
 		}
 	}
