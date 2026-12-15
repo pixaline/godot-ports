@@ -618,13 +618,19 @@ Ref<Image> RasterizerStorageGLFF::_texture_fit_to_limit(const Texture *p_texture
 		}
 	}
 
-	// POT, so the upload takes exact-size storage (never padding).
+	// POT, so the upload takes exact-size storage (never padding), both
+	// sides halved together until the larger fits (a 1024x512 sky becomes
+	// 512x256, not 512x512).
 	int cap = (int)_next_pot(max_size);
 	if (cap > max_size) {
 		cap >>= 1;
 	}
-	int tw = MIN((int)_next_pot(w), cap);
-	int th = MIN((int)_next_pot(h), cap);
+	int tw = (int)_next_pot(w);
+	int th = (int)_next_pot(h);
+	while (tw > cap || th > cap) {
+		tw = MAX(1, tw >> 1);
+		th = MAX(1, th >> 1);
+	}
 	Image::Format format = p_image->get_format();
 	if (format == Image::FORMAT_RGBE9995 && !p_image->has_mipmaps()) {
 		return _rgbe_to_rgba8_resized(p_image, tw, th);
@@ -1011,6 +1017,11 @@ void RasterizerStorageGLFF::texture_set_size_override(RID p_texture, int p_width
 	ERR_FAIL_COND(!texture);
 	texture->width = p_width;
 	texture->height = p_height;
+	// Stored smaller than the new logical size (cut at export, see the
+	// export_budget module): sampled as resized, UVs stay logical.
+	if (texture->gl_storage_allocated && (texture->gl_alloc_width < texture->width || texture->gl_alloc_height < texture->height)) {
+		texture->gl_resized_pot = true;
+	}
 }
 
 void RasterizerStorageGLFF::texture_bind(RID p_texture, uint32_t p_texture_no) {
@@ -1312,6 +1323,70 @@ void RasterizerStorageGLFF::mesh_add_surface(RID p_mesh, uint32_t p_format, VS::
 		_mesh_queue_blend_update(mesh);
 	}
 	mesh->instance_change_notify(true, true);
+}
+
+Vector<RasterizerStorageGLFF::TextureMemory> RasterizerStorageGLFF::get_texture_list(int p_max) const {
+	struct BytesCompare {
+		bool operator()(const TextureMemory &a, const TextureMemory &b) const { return a.bytes > b.bytes; }
+	};
+	Vector<TextureMemory> list;
+	List<RID> owned;
+	texture_owner.get_owned_list(&owned);
+	for (List<RID>::Element *E = owned.front(); E; E = E->next()) {
+		const Texture *t = texture_owner.getornull(E->get());
+		if (!t || !t->gl_mem_size) {
+			continue;
+		}
+		TextureMemory m;
+		m.path = t->path;
+		m.width = t->width;
+		m.height = t->height;
+		m.alloc_width = t->gl_alloc_width;
+		m.alloc_height = t->gl_alloc_height;
+		m.bytes = t->gl_mem_size;
+		m.render_target = t->is_render_target;
+		list.push_back(m);
+	}
+	list.sort_custom<BytesCompare>();
+	if (p_max > 0 && list.size() > p_max) {
+		list.resize(p_max);
+	}
+	return list;
+}
+
+RasterizerStorageGLFF::MeshMemory RasterizerStorageGLFF::get_mesh_memory() const {
+	MeshMemory m;
+	List<RID> owned;
+	mesh_owner.get_owned_list(&owned);
+	for (List<RID>::Element *E = owned.front(); E; E = E->next()) {
+		const Mesh *mesh = mesh_owner.getornull(E->get());
+		if (!mesh) {
+			continue;
+		}
+		m.meshes++;
+		for (int i = 0; i < mesh->surfaces.size(); i++) {
+			const Surface *s = mesh->surfaces[i];
+			m.surfaces++;
+			m.vertices += s->vertex_count;
+			m.raw += s->array.size() + s->index_array.size();
+			m.decoded += (uint64_t)(s->vertices.size() + s->normals.size() + s->tangents.size() + s->dot3_light.size()) * sizeof(Vector3);
+			m.decoded += (uint64_t)(s->uvs.size() + s->uv2.size()) * sizeof(Vector2);
+			m.decoded += (uint64_t)(s->colors.size() + s->colors_tinted.size() + s->tangent_signs.size()) * 4;
+			m.decoded += (uint64_t)s->vertices_grown.size() * sizeof(Vector3);
+			for (int j = 0; j < s->blend_shapes.size(); j++) {
+				m.blend += s->blend_shapes[j].size();
+			}
+			for (int j = 0; j < s->blend_vertices.size(); j++) {
+				m.blend += (uint64_t)s->blend_vertices[j].size() * sizeof(Vector3);
+			}
+			for (int j = 0; j < s->blend_normals.size(); j++) {
+				m.blend += (uint64_t)s->blend_normals[j].size() * sizeof(Vector3);
+			}
+			m.blend += (uint64_t)(s->blend_base_vertices.size() + s->blend_base_normals.size()) * sizeof(Vector3);
+			m.vbo += s->vbo_mem;
+		}
+	}
+	return m;
 }
 
 bool RasterizerStorageGLFF::surface_ensure_tangents(Surface *surface) {

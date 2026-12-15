@@ -2221,19 +2221,30 @@ public:
 		}
 		rt->width = p_width;
 		rt->height = p_height;
-		if (p_width > 0 && p_height > 0) {
-			int pot_w = storage_size(p_width);
-			int pot_h = storage_size(p_height);
-			texture_allocate(rt->texture, pot_w, pot_h, 0, Image::FORMAT_RGBA8, VS::TEXTURE_TYPE_2D, VS::TEXTURE_FLAG_FILTER);
-			Texture *tex = texture_owner.getornull(rt->texture);
-			if (tex) {
-				tex->width = p_width;
-				tex->height = p_height;
-				tex->gl_alloc_width = pot_w;
-				tex->gl_alloc_height = pot_h;
-			}
-		}
+		_render_target_allocate(rt);
 		_render_target_update_fbo(rt);
+	}
+	// The target's texture storage. A target drawn straight to the screen
+	// (the root viewport) never fills its texture: 1x1 until the flag is
+	// turned off, instead of a window-sized RGBA8 texture (1 MB at 480x272).
+	void _render_target_allocate(RenderTarget *p_rt) {
+		if (p_rt->width <= 0 || p_rt->height <= 0) {
+			return;
+		}
+		int pot_w = p_rt->direct_to_screen ? 1 : storage_size(p_rt->width);
+		int pot_h = p_rt->direct_to_screen ? 1 : storage_size(p_rt->height);
+		Texture *tex = texture_owner.getornull(p_rt->texture);
+		if (tex && tex->gl_storage_allocated && (int)tex->gl_alloc_width == pot_w && (int)tex->gl_alloc_height == pot_h) {
+			return;
+		}
+		texture_allocate(p_rt->texture, pot_w, pot_h, 0, Image::FORMAT_RGBA8, VS::TEXTURE_TYPE_2D, VS::TEXTURE_FLAG_FILTER);
+		tex = texture_owner.getornull(p_rt->texture);
+		if (tex) {
+			tex->width = p_rt->width;
+			tex->height = p_rt->height;
+			tex->gl_alloc_width = pot_w;
+			tex->gl_alloc_height = pot_h;
+		}
 	}
 	// Framebuffer objects (see RenderTarget::fbo).
 	static bool fbo_supported;
@@ -2299,6 +2310,7 @@ public:
 			if (tex) {
 				tex->rt_direct_to_screen = p_value;
 			}
+			_render_target_allocate(rt);
 			_render_target_update_fbo(rt);
 		} else if (p_flag == RENDER_TARGET_TRANSPARENT) {
 			rt->transparent = p_value;
@@ -2415,6 +2427,31 @@ public:
 	static uint64_t vertex_mem_used;
 	static bool surface_ensure_vbo(Surface *p_surface);
 	static void surface_free_vbo(Surface *p_surface);
+	// CPU-side mesh memory, for platform memory reports: the arrays as the
+	// VisualServer gave them (raw), the decoded arrays drawn from, blend
+	// shapes (raw and decoded), and the vertex buffer copies.
+	struct MeshMemory {
+		uint64_t raw = 0;
+		uint64_t decoded = 0;
+		uint64_t blend = 0;
+		uint64_t vbo = 0;
+		int meshes = 0;
+		int surfaces = 0;
+		int vertices = 0;
+	};
+	MeshMemory get_mesh_memory() const;
+	// Textures by GL storage size, largest first (memory reports).
+	struct TextureMemory {
+		String path;
+		int width = 0;
+		int height = 0;
+		int alloc_width = 0;
+		int alloc_height = 0;
+		uint64_t bytes = 0;
+		bool render_target = false;
+	};
+	Vector<TextureMemory> get_texture_list(int p_max) const;
+	uint64_t get_texture_memory() const { return texture_mem_used; }
 	// Estimated GL storage size for one allocation; mipmapped adds the
 	// chain (~1/3). Drivers may pad RGB to 4 bytes; this counts 3.
 	static uint64_t estimate_gl_mem(int p_width, int p_height, GLenum p_internal_format, bool p_mipmaps) {
