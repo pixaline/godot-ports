@@ -13,7 +13,10 @@ SConscript("alsa/SCsub")
 SConscript("coreaudio/SCsub")
 SConscript("pulseaudio/SCsub")
 if env["platform"] == "windows":
-    SConscript("wasapi/SCsub")
+    # DirectSound is always available as a fallback; WASAPI needs Vista+.
+    SConscript("dsound/SCsub")
+    if not env["windows_legacy"]:
+        SConscript("wasapi/SCsub")
 if env["xaudio2"]:
     SConscript("xaudio2/SCsub")
 

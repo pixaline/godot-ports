@@ -70,7 +70,9 @@ RasterizerScene *RasterizerGLES3::get_scene() {
 #define _EXT_DEBUG_OUTPUT 0x92E0
 
 #if defined(MINGW_ENABLED) || defined(_MSC_VER)
+#ifndef NO_SECURE_CRT // XP-era msvcrt.dll has no *_s functions.
 #define strcpy strcpy_s
+#endif
 #endif
 
 #ifdef GLAD_ENABLED

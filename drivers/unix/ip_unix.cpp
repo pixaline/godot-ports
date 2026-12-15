@@ -89,7 +89,12 @@ void IP_Unix::_resolve_hostname(List<IP_Address> &r_addresses, const String &p_h
 		hints.ai_flags = 0;
 	} else {
 		hints.ai_family = AF_UNSPEC;
+#ifdef AI_ADDRCONFIG
 		hints.ai_flags = AI_ADDRCONFIG;
+#else
+		// Not declared for pre-Vista Windows targets.
+		hints.ai_flags = 0;
+#endif
 	};
 	hints.ai_flags &= ~AI_NUMERICHOST;
 

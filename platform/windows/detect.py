@@ -1,5 +1,6 @@
 import methods
 import os
+import sys
 
 # To match other platforms
 STACK_SIZE = 8388608
@@ -60,10 +61,10 @@ def get_opts():
     return [
         ("mingw_prefix_32", "MinGW prefix (Win32)", mingw32),
         ("mingw_prefix_64", "MinGW prefix (Win64)", mingw64),
-        # Targeted Windows version: 7 (and later), minimum supported version
-        # XP support dropped after EOL due to missing API for IPv6 and other issues
-        # Vista support dropped after EOL due to GH-10243
-        ("target_win_version", "Targeted Windows version, >= 0x0601 (Windows 7)", "0x0601"),
+        # Targeted Windows version: 7 (and later) by default. 0x0501 (XP) and
+        # 0x0600 (Vista) are supported by this branch: newer APIs are then
+        # loaded at runtime where possible, and DirectSound replaces WASAPI.
+        ("target_win_version", "Targeted Windows version (0x0601: Windows 7, 0x0600: Vista, 0x0501: XP)", "0x0601"),
         BoolVariable("debug_symbols", "Add debugging symbols to release/release_debug builds", True),
         EnumVariable("windows_subsystem", "Windows subsystem", "gui", ("gui", "console")),
         BoolVariable("separate_debug_symbols", "Create a separate file containing debugging symbols", False),
@@ -237,7 +238,7 @@ def configure_msvc(env, manual_msvc_config):
         CPPDEFINES=[
             "WINDOWS_ENABLED",
             "OPENGL_ENABLED",
-            "WASAPI_ENABLED",
+            "DSOUND_ENABLED",
             "WINMIDI_ENABLED",
             "TYPED_METHOD_BIND",
             "WIN32",
@@ -246,6 +247,8 @@ def configure_msvc(env, manual_msvc_config):
             "_WIN32_WINNT=%s" % env["target_win_version"],
         ]
     )
+    if not env["windows_legacy"]:
+        env.AppendUnique(CPPDEFINES=["WASAPI_ENABLED"])
     env.AppendUnique(CPPDEFINES=["NOMINMAX"])  # disable bogus min/max WinDef.h macros
     if env["bits"] == "64":
         env.AppendUnique(CPPDEFINES=["_WIN64"])
@@ -271,10 +274,12 @@ def configure_msvc(env, manual_msvc_config):
         "dinput8",
         "dxguid",
         "imm32",
-        "bcrypt",
-        "Avrt",
-        "dwmapi",
     ]
+
+    if not env["windows_legacy"]:
+        # Vista+ only; legacy targets load these at runtime when available.
+        LIBS += ["bcrypt", "Avrt", "dwmapi"]
+
     env.Append(LINKFLAGS=[p + env["LIBSUFFIX"] for p in LIBS])
 
     if manual_msvc_config:
@@ -427,7 +432,10 @@ def configure_mingw(env):
 
     env.Append(CCFLAGS=["-mwindows"])
     env.Append(LINKFLAGS=["-Wl,--nxcompat"])  # DEP protection. Not enabling ASLR for now, Mono crashes.
-    env.Append(CPPDEFINES=["WINDOWS_ENABLED", "OPENGL_ENABLED", "WASAPI_ENABLED", "WINMIDI_ENABLED"])
+    env.Append(CPPDEFINES=["WINDOWS_ENABLED", "OPENGL_ENABLED", "DSOUND_ENABLED", "WINMIDI_ENABLED"])
+    if not env["windows_legacy"]:
+        env.Append(CPPDEFINES=["WASAPI_ENABLED"])
+
     env.Append(CPPDEFINES=[("WINVER", env["target_win_version"]), ("_WIN32_WINNT", env["target_win_version"])])
     env.Append(
         LIBS=[
@@ -449,14 +457,20 @@ def configure_mingw(env):
             "dxguid",
             "ksuser",
             "imm32",
-            "bcrypt",
-            "avrt",
             "uuid",
-            "dwmapi",
         ]
     )
+    if not env["windows_legacy"]:
+        # Vista+ only; legacy targets load these at runtime when available.
+        env.Append(LIBS=["bcrypt", "avrt", "dwmapi"])
 
-    env.Append(CPPDEFINES=["MINGW_ENABLED", ("MINGW_HAS_SECURE_API", 1)])
+    env.Append(CPPDEFINES=["MINGW_ENABLED"])
+    if not env["windows_legacy"]:
+        env.Append(CPPDEFINES=[("MINGW_HAS_SECURE_API", 1)])
+    else:
+        # XP's msvcrt.dll has no *_s functions; make Godot and thirdparty code
+        # use the plain CRT functions instead (see NO_SECURE_CRT users).
+        env.Append(CPPDEFINES=["NO_SECURE_CRT"])
 
     # resrc
     env.Append(BUILDERS={"RES": env.Builder(action=build_res_file, suffix=".o", src_suffix=".rc")})
@@ -465,6 +479,14 @@ def configure_mingw(env):
 def configure(env):
     # At this point the env has been set up with basic tools/compilers.
     env.Prepend(CPPPATH=["#platform/windows"])
+
+    try:
+        win_version = int(str(env["target_win_version"]), 16)
+    except ValueError:
+        print("Invalid target_win_version '%s', expected e.g. 0x0601." % env["target_win_version"])
+        sys.exit(255)
+    # Pre-Vista targets: no WASAPI, bcrypt, DWM or MMCSS at link time.
+    env["windows_legacy"] = win_version < 0x0600
 
     print("Configuring for Windows: target=%s, bits=%s" % (env["target"], env["bits"]))
 

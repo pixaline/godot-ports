@@ -54,7 +54,9 @@
 #endif
 
 #if defined(MINGW_ENABLED) || defined(_MSC_VER)
+#ifndef NO_SECURE_CRT // XP-era msvcrt.dll has no *_s functions.
 #define snprintf _snprintf_s
+#endif
 #endif
 
 #define MAX_DIGITS 6

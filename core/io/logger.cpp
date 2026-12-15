@@ -48,7 +48,9 @@
 #endif
 
 #if defined(MINGW_ENABLED) || defined(_MSC_VER)
+#ifndef NO_SECURE_CRT // XP-era msvcrt.dll has no *_s functions.
 #define sprintf sprintf_s
+#endif
 #endif
 
 bool Logger::should_log(bool p_err) {
