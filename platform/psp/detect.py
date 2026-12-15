@@ -43,6 +43,7 @@ def get_opts():
         ("psp_heap_reserve_kb", "Memory in KB kept out of the malloc heap for thread stacks and the system", "1024"),
         ("psp_gu_list_kb", "GE display list size in KB (vertex data for a frame lives in it)", "1024"),
         BoolVariable("psp_prx", "Package a PRX instead of an ELF (needed for PSPLink debugging)", False),
+        BoolVariable("psp_gc_sections", "Drop unreferenced code and data at link time (ELF builds)", True),
         BoolVariable("psp_debug_screen", "Also print the engine log on screen (pspDebugScreen)", True),
         BoolVariable("debug_symbols", "Add debugging symbols to release/release_debug builds", False),
     ]
@@ -71,6 +72,41 @@ def get_flags():
         ("module_websocket_enabled", False),
         ("module_xatlas_unwrap_enabled", False),
     ]
+
+
+def _psp_gc_linker_script(pspdev):
+    import re
+    import subprocess
+
+    out = subprocess.check_output([os.path.join(pspdev, "bin", "psp-ld"), "--verbose"]).decode()
+    script = out.split("==================================================")[1]
+    kept = 0
+    for name in [
+        r"\.sceStub\.text",
+        r"\.lib\.ent\.top",
+        r"\.lib\.ent",
+        r"\.lib\.ent\.btm",
+        r"\.lib\.stub\.top",
+        r"\.lib\.stub",
+        r"\.lib\.stub\.btm",
+        r"\.rodata\.sceModuleInfo",
+        r"\.rodata\.sceResident",
+        r"\.rodata\.sceNid",
+        r"\.rodata\.sceVstub",
+    ]:
+        # "  .name   : { *(...) ... }" -> every input pattern inside KEEP().
+        pattern = re.compile(r"^(\s*" + name + r"\s*:\s*\{)(.*)(\})\s*$", re.M)
+        match = pattern.search(script)
+        if not match:
+            print("Error: psp-ld's default linker script has no " + name.replace("\\", "") + " section; build with psp_gc_sections=no.")
+            sys.exit(255)
+        body = re.sub(r"(\*\([^()]*(?:\([^()]*\))?[^()]*\))", r"KEEP(\1)", match.group(2))
+        script = script[: match.start()] + match.group(1) + body + match.group(3) + script[match.end() :]
+        kept += 1
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "psp_gc_sections.gen.ld")
+    with open(path, "w") as f:
+        f.write(script)
+    return path
 
 
 def configure(env):
@@ -158,9 +194,15 @@ def configure(env):
     env.Append(LINKFLAGS=["-Wl,--wrap=pthread_create"])
     env.Append(LINKFLAGS=["-Wl,-zmax-page-size=128"])
 
-    # Do NOT link with --gc-sections: the PSP linker script doesn't KEEP()
-    # .rodata.sceModuleInfo, .lib.ent or .lib.stub, so the module info and
-    # the firmware import tables would be discarded.
+    # --gc-sections needs the PSP sections kept: the toolchain's default
+    # script lists .lib.ent/.lib.stub, .rodata.sceModuleInfo etc. without
+    # KEEP(), so the module info and firmware import tables would be
+    # discarded. A copy of that script with KEEP() added is generated from
+    # psp-ld itself, so it follows the toolchain.
+    if env["psp_gc_sections"] and not env["psp_prx"]:
+        env.Append(CCFLAGS=["-ffunction-sections", "-fdata-sections"])
+        script = _psp_gc_linker_script(pspdev)
+        env.Append(LINKFLAGS=["-Wl,--gc-sections", "-Wl,-T," + script])
 
     if env["psp_prx"]:
         env.Append(LINKFLAGS=["-specs=" + os.path.join(pspdev, "psp", "sdk", "lib", "prxspecs")])
