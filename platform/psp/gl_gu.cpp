@@ -254,6 +254,16 @@ struct State {
 	int texture_depth = 0;
 	bool matrices_dirty = true;
 
+	// Stencil as GL set it, and the colour mask (see apply_alpha_write()).
+	bool stencil_test = false;
+	int stencil_func = GU_ALWAYS;
+	int stencil_ref = 0;
+	int stencil_mask = 0xff;
+	int stencil_ops[3] = { GU_KEEP, GU_KEEP, GU_KEEP };
+	bool mask_rgb = true; // any of R, G, B written
+	bool mask_alpha = true;
+	bool alpha_write = false; // GE stencil currently writes GL alpha
+
 	// Current vertex attributes
 	float color[4] = { 1, 1, 1, 1 };
 	float normal[3] = { 0, 0, 1 };
@@ -1344,6 +1354,26 @@ int gu_primitive(GLenum p_mode) {
 }
 
 // Applies all state for a draw. False: nothing should be drawn.
+// GL alpha writes. The GE keeps framebuffer alpha as the stencil value and
+// only clears and stencil ops write it. An alpha-only colour mask, with GL's
+// own stencil test off, is how GLFF writes alpha (rebuilding a viewport's
+// alpha before it is copied out): done as a stencil REPLACE with the current
+// colour's alpha, so it must be constant over the draw. Called per draw.
+void apply_alpha_write() {
+	bool want = st.mask_alpha && !st.mask_rgb && !st.stencil_test;
+	if (want) {
+		sceGuEnable(GU_STENCIL_TEST);
+		sceGuStencilFunc(GU_ALWAYS, clamp_byte(st.color[3]), 0xff);
+		sceGuStencilOp(GU_KEEP, GU_KEEP, GU_REPLACE);
+		st.alpha_write = true;
+	} else if (st.alpha_write) {
+		st.stencil_test ? sceGuEnable(GU_STENCIL_TEST) : sceGuDisable(GU_STENCIL_TEST);
+		sceGuStencilFunc(st.stencil_func, st.stencil_ref, st.stencil_mask);
+		sceGuStencilOp(st.stencil_ops[0], st.stencil_ops[1], st.stencil_ops[2]);
+		st.alpha_write = false;
+	}
+}
+
 bool prepare_draw(GLenum p_mode, Layout &r_layout, unsigned int &r_color) {
 	if (!gu_ready || !st.vertex_array.enabled || !st.vertex_array.ptr) {
 		return false;
@@ -1353,6 +1383,7 @@ bool prepare_draw(GLenum p_mode, Layout &r_layout, unsigned int &r_color) {
 	}
 
 	apply_matrices();
+	apply_alpha_write();
 	if (st.lighting) {
 		apply_lighting();
 	}
@@ -1782,8 +1813,13 @@ void glGetIntegerv(GLenum pname, GLint *data) {
 			data[0] = GE_LIGHTS;
 			break;
 		case GL_STENCIL_BITS:
-		case GL_ALPHA_BITS:
 			data[0] = 8;
+			break;
+		case GL_ALPHA_BITS:
+			// Alpha is the stencil buffer: clears and stencil ops write it,
+			// draws don't. 0 tells GLFF not to trust it (it rebuilds a
+			// viewport's alpha before copying it, see apply_alpha_write()).
+			data[0] = 0;
 			break;
 		case GL_DEPTH_BITS:
 			data[0] = 16;
@@ -1857,6 +1893,12 @@ static void set_cap(GLenum cap, bool p_on) {
 			p_on ? sceGuEnable(GU_SCISSOR_TEST) : sceGuDisable(GU_SCISSOR_TEST);
 			break;
 		case GL_STENCIL_TEST:
+			if (st.alpha_write) { // back to GL's stencil; re-applied per draw
+				sceGuStencilFunc(st.stencil_func, st.stencil_ref, st.stencil_mask);
+				sceGuStencilOp(st.stencil_ops[0], st.stencil_ops[1], st.stencil_ops[2]);
+				st.alpha_write = false;
+			}
+			st.stencil_test = p_on;
 			p_on ? sceGuEnable(GU_STENCIL_TEST) : sceGuDisable(GU_STENCIL_TEST);
 			break;
 		case GL_FOG:
@@ -1995,7 +2037,10 @@ void glColorMask(GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha
 	// Set bits are protected.
 	unsigned int mask = (red ? 0 : 0x000000ffu) | (green ? 0 : 0x0000ff00u) | (blue ? 0 : 0x00ff0000u) | (alpha ? 0 : 0xff000000u);
 	sceGuPixelMask(mask);
+	st.mask_rgb = red || green || blue;
+	st.mask_alpha = alpha;
 }
+
 
 void glDepthMask(GLboolean flag) {
 	sceGuDepthMask(flag ? 0 : 1);
@@ -2050,11 +2095,21 @@ void glPolygonOffset(GLfloat factor, GLfloat units) {
 }
 
 void glStencilFunc(GLenum func, GLint ref, GLuint mask) {
-	sceGuStencilFunc(gu_compare_func(func), ref & 0xff, mask & 0xff);
+	st.stencil_func = gu_compare_func(func);
+	st.stencil_ref = ref & 0xff;
+	st.stencil_mask = mask & 0xff;
+	if (!st.alpha_write) {
+		sceGuStencilFunc(st.stencil_func, st.stencil_ref, st.stencil_mask);
+	}
 }
 
 void glStencilOp(GLenum fail, GLenum zfail, GLenum zpass) {
-	sceGuStencilOp(gu_stencil_op(fail), gu_stencil_op(zfail), gu_stencil_op(zpass));
+	st.stencil_ops[0] = gu_stencil_op(fail);
+	st.stencil_ops[1] = gu_stencil_op(zfail);
+	st.stencil_ops[2] = gu_stencil_op(zpass);
+	if (!st.alpha_write) {
+		sceGuStencilOp(st.stencil_ops[0], st.stencil_ops[1], st.stencil_ops[2]);
+	}
 }
 
 void glLineWidth(GLfloat width) {
