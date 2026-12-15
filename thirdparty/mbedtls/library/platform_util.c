@@ -217,9 +217,28 @@ void (*mbedtls_test_hook_test_fail)(const char *, int, const char *);
 #include <time.h>
 #if defined(MBEDTLS_PLATFORM_IS_UNIXLIKE)
 #include <unistd.h>
+#endif \
+    /* !_WIN32 && (unix || __unix || __unix__ || (__APPLE__ && __MACH__) || __HAIKU__ || __midipix__) */
+#if defined(__APPLE__)
+#include <AvailabilityMacros.h>
 #endif
 
-#if (defined(_POSIX_VERSION) && _POSIX_VERSION >= 199309L) || defined(__HAIKU__)
+#if defined(__APPLE__) && defined(__MACH__) && \
+    defined(MAC_OS_X_VERSION_MIN_REQUIRED) && \
+    MAC_OS_X_VERSION_MIN_REQUIRED < 101200
+#include <mach/mach_time.h>
+mbedtls_ms_time_t mbedtls_ms_time(void)
+{
+    static mach_timebase_info_data_t tb;
+    uint64_t ticks_ns;
+
+    if (tb.denom == 0) {
+        mach_timebase_info(&tb);
+    }
+    ticks_ns = mach_absolute_time() * tb.numer / tb.denom;
+    return (mbedtls_ms_time_t) (ticks_ns / 1000000);
+}
+#elif (defined(_POSIX_VERSION) && _POSIX_VERSION >= 199309L) || defined(__HAIKU__)
 mbedtls_ms_time_t mbedtls_ms_time(void)
 {
     int ret;
