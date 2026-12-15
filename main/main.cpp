@@ -1192,11 +1192,12 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	GLOBAL_DEF("rendering/quality/gl_fixed_function/use_vertex_buffers", true);
 	GLOBAL_DEF("rendering/quality/gl_fixed_function/use_framebuffer_objects", true);
 	GLOBAL_DEF("rendering/quality/gl_fixed_function/use_npot_textures", true);
-	GLOBAL_DEF("rendering/quality/gl_fixed_function/upload_textures_on_first_use", true);
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/upload_textures_on_first_use", 2);
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/upload_textures_on_first_use", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/upload_textures_on_first_use", PROPERTY_HINT_ENUM, "Off,On,Automatic"));
 	GLOBAL_DEF("rendering/quality/gl_fixed_function/max_texture_size", -1);
 	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/max_texture_size", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/max_texture_size", PROPERTY_HINT_ENUM, "Automatic:-1,GPU Limit:0,256:256,512:512,1024:1024,2048:2048"));
 	GLOBAL_DEF("rendering/quality/gl_fixed_function/16_bit_textures", 2);
-	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/16_bit_textures", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/16_bit_textures", PROPERTY_HINT_ENUM, "Off,On,Automatic"));
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/16_bit_textures", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/16_bit_textures", PROPERTY_HINT_ENUM, "Off,3D Only,Automatic,All"));
 	GLOBAL_DEF("rendering/quality/gl_fixed_function/normal_maps", true);
 	GLOBAL_DEF("rendering/quality/gl_fixed_function/single_pass_lightmap_emission", true);
 	GLOBAL_DEF("rendering/quality/gl_fixed_function/height_fog", true);

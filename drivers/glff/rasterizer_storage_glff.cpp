@@ -176,6 +176,7 @@ bool RasterizerStorageGLFF::blend_func_separate_supported = false;
 bool RasterizerStorageGLFF::fog_coord_supported = false;
 bool RasterizerStorageGLFF::blend_minmax_subtract_supported = false;
 bool RasterizerStorageGLFF::fbo_supported = false;
+bool RasterizerStorageGLFF::rebuild_copied_alpha = false;
 bool RasterizerStorageGLFF::fbo_packed_depth_stencil = false;
 GLuint RasterizerStorageGLFF::bound_framebuffer = 0;
 GLuint RasterizerStorageGLFF::bound_array_buffer = 0;
@@ -528,13 +529,114 @@ bool RasterizerStorageGLFF::_texture_upload_compressed(Texture *p_texture, const
 	p_texture->cached_image = texture_config.keep_original ? p_image : Ref<Image>();
 	p_texture->gl_alloc_width = MAX(1, w >> base);
 	p_texture->gl_alloc_height = MAX(1, h >> base);
-	p_texture->gl_resized_pot = base > 0;
+	// Also when the image came in already shrunk (_texture_fit_to_limit()).
+	p_texture->gl_resized_pot = base > 0 || p_texture->gl_alloc_width < p_texture->width || p_texture->gl_alloc_height < p_texture->height;
 	p_texture->gl_mipmap_levels = levels;
 	p_texture->gl_storage_allocated = true;
 	p_texture->data_size = data.size();
 	track_texture_mem(p_texture->gl_mem_size, uploaded);
 	_texture_apply_params(p_texture);
 	return true;
+}
+
+// RGBE9995 has no Image::resize(); decode straight to RGBA8 at the target
+// size (box filter), so the full-size RGBA8 copy never exists.
+static Ref<Image> _rgbe_to_rgba8_resized(const Ref<Image> &p_image, int p_w, int p_h) {
+	int sw = p_image->get_width();
+	int sh = p_image->get_height();
+	PoolVector<uint8_t> src = p_image->get_data();
+	PoolVector<uint8_t> dst;
+	dst.resize(p_w * p_h * 4);
+	{
+		PoolVector<uint8_t>::Read r = src.read();
+		PoolVector<uint8_t>::Write w = dst.write();
+		const uint32_t *s = (const uint32_t *)r.ptr();
+		for (int y = 0; y < p_h; y++) {
+			int y0 = y * sh / p_h;
+			int y1 = MAX(y0 + 1, (y + 1) * sh / p_h);
+			for (int x = 0; x < p_w; x++) {
+				int x0 = x * sw / p_w;
+				int x1 = MAX(x0 + 1, (x + 1) * sw / p_w);
+				Color sum(0, 0, 0, 0);
+				for (int sy = y0; sy < y1; sy++) {
+					for (int sx = x0; sx < x1; sx++) {
+						sum += Color::from_rgbe9995(s[sy * sw + sx]);
+					}
+				}
+				uint32_t c = (sum / (float)((x1 - x0) * (y1 - y0))).to_rgba32();
+				uint8_t *o = w.ptr() + (y * p_w + x) * 4;
+				o[0] = c >> 24;
+				o[1] = c >> 16;
+				o[2] = c >> 8;
+				o[3] = c;
+			}
+		}
+	}
+	Ref<Image> out;
+	out.instance();
+	out->create(p_w, p_h, false, Image::FORMAT_RGBA8, dst);
+	return out;
+}
+
+// An image above the size cap, shrunk now to what _texture_upload() would
+// make of it, before it is kept (upload on first use) or converted. Without
+// this every pending 1024x1024 image holds 4 MB until the first frame, and
+// RGBE/float images are converted to RGBA8 at full size. Mipmapped images
+// start at the first level within the cap (no resampling, DXT stays
+// compressed); others are resized to the capped POT size. The uploads mark
+// the storage as resized (gl_resized_pot), so UVs stay logical.
+// keep_original (the editor) keeps the image as it is.
+Ref<Image> RasterizerStorageGLFF::_texture_fit_to_limit(const Texture *p_texture, const Ref<Image> &p_image) const {
+	int w = p_image->get_width();
+	int h = p_image->get_height();
+	int max_size = texture_config.max_size();
+	if (texture_config.keep_original || p_texture->is_render_target || (w <= max_size && h <= max_size)) {
+		return p_image;
+	}
+
+	if (p_image->has_mipmaps()) {
+		int base = _base_level_within(p_image, max_size);
+		int bw = MAX(1, w >> base);
+		int bh = MAX(1, h >> base);
+		if (base > 0 && bw <= max_size && bh <= max_size) {
+			int ofs, size, mw, mh;
+			p_image->get_mipmap_offset_size_and_dimensions(base, ofs, size, mw, mh);
+			PoolVector<uint8_t> src = p_image->get_data();
+			PoolVector<uint8_t> dst;
+			dst.resize(src.size() - ofs);
+			{
+				PoolVector<uint8_t>::Read r = src.read();
+				PoolVector<uint8_t>::Write wr = dst.write();
+				memcpy(wr.ptr(), r.ptr() + ofs, dst.size());
+			}
+			Ref<Image> out;
+			out.instance();
+			out->create(bw, bh, true, p_image->get_format(), dst);
+			if (!out->empty()) {
+				return out;
+			}
+		}
+	}
+
+	// POT, so the upload takes exact-size storage (never padding).
+	int cap = (int)_next_pot(max_size);
+	if (cap > max_size) {
+		cap >>= 1;
+	}
+	int tw = MIN((int)_next_pot(w), cap);
+	int th = MIN((int)_next_pot(h), cap);
+	Image::Format format = p_image->get_format();
+	if (format == Image::FORMAT_RGBE9995 && !p_image->has_mipmaps()) {
+		return _rgbe_to_rgba8_resized(p_image, tw, th);
+	}
+	bool resizable = (format >= Image::FORMAT_L8 && format <= Image::FORMAT_RGBA8) || (format >= Image::FORMAT_RF && format <= Image::FORMAT_RGBAH);
+	if (!resizable) {
+		return p_image; // compressed without mipmaps etc.: shrunk at upload
+	}
+	Ref<Image> out = p_image->duplicate(); // shares the pixels; resize() reads them
+	out->clear_mipmaps();
+	out->resize(tw, th, Image::INTERPOLATE_BILINEAR);
+	return out;
 }
 
 // Upload on first use (see Texture::upload_pending): keep the image, upload
@@ -545,13 +647,16 @@ void RasterizerStorageGLFF::texture_set_data(RID p_texture, const Ref<Image> &p_
 	ERR_FAIL_COND(!texture);
 	ERR_FAIL_COND(p_image.is_null());
 
+	Ref<Image> img = p_level == 0 ? _texture_fit_to_limit(texture, p_image) : p_image;
+
 	if (texture_config.upload_on_first_use && p_level == 0 && !texture->is_render_target) {
-		texture->cached_image = p_image->duplicate(); // shares the pixel data until written
+		// A duplicate shares the pixel data until written.
+		texture->cached_image = img == p_image ? Ref<Image>(p_image->duplicate()) : img;
 		texture->upload_pending = true;
 		return;
 	}
 	texture->upload_pending = false;
-	_texture_upload(texture, p_image, p_level);
+	_texture_upload(texture, img, p_level);
 }
 
 void RasterizerStorageGLFF::texture_upload_pending(Texture *p_texture) {
@@ -592,7 +697,22 @@ Ref<Image> RasterizerStorageGLFF::_texture_read_back(Texture *p_texture) const {
 
 Ref<Image> RasterizerStorageGLFF::texture_cpu_image(Texture *p_texture) const {
 	if (p_texture->cached_image.is_valid()) {
-		return p_texture->cached_image;
+		const Ref<Image> &kept = p_texture->cached_image;
+		if (kept->get_width() == (int)p_texture->width && kept->get_height() == (int)p_texture->height) {
+			return kept;
+		}
+		// Kept shrunk (_texture_fit_to_limit()): back to the logical size.
+		Ref<Image> img = kept->duplicate();
+		if (img->is_compressed()) {
+			img->decompress();
+		}
+		img->clear_mipmaps();
+		Image::Format format = img->get_format();
+		if (!((format >= Image::FORMAT_L8 && format <= Image::FORMAT_RGBA8) || (format >= Image::FORMAT_RF && format <= Image::FORMAT_RGBAH))) {
+			img->convert(Image::FORMAT_RGBA8);
+		}
+		img->resize(p_texture->width, p_texture->height, Image::INTERPOLATE_BILINEAR);
+		return img;
 	}
 	if (p_texture->is_render_target) {
 		return Ref<Image>();
@@ -698,7 +818,7 @@ void RasterizerStorageGLFF::_texture_upload(Texture *texture, const Ref<Image> &
 
 	texture->gl_alloc_width = MAX(1, up->get_width() >> base);
 	texture->gl_alloc_height = MAX(1, up->get_height() >> base);
-	texture->gl_resized_pot = resize || base > 0;
+	texture->gl_resized_pot = resize || base > 0 || texture->gl_alloc_width < texture->width || texture->gl_alloc_height < texture->height;
 	texture->gl_mipmap_levels = levels;
 	texture->gl_storage_allocated = true;
 	texture->data_size = data.size();
@@ -713,7 +833,7 @@ void RasterizerStorageGLFF::texture_set_data_partial(RID p_texture, const Ref<Im
 
 	// Not uploaded yet: update the kept image only.
 	if (texture->upload_pending && texture->cached_image.is_valid()) {
-		Ref<Image> full = texture->cached_image->duplicate();
+		Ref<Image> full = texture_cpu_image(texture)->duplicate(); // logical size
 		Ref<Image> src = p_image;
 		if (src->get_format() != full->get_format()) {
 			src = p_image->duplicate();
@@ -727,7 +847,7 @@ void RasterizerStorageGLFF::texture_set_data_partial(RID p_texture, const Ref<Im
 		}
 		full->clear_mipmaps();
 		full->blit_rect(src, Rect2(src_x, src_y, src_w, src_h), Point2(dst_x, dst_y));
-		texture->cached_image = full;
+		texture->cached_image = _texture_fit_to_limit(texture, full);
 		return;
 	}
 
@@ -1907,7 +2027,12 @@ void RasterizerStorageGLFF::initialize() {
 	// Texture budget. Upload on first use keeps never-sampled textures
 	// (normal maps etc.) out of video memory; the size cap and 16-bit
 	// formats are for cards with little memory (Rage 128, GMA).
-	texture_config.upload_on_first_use = GLOBAL_DEF("rendering/quality/gl_fixed_function/upload_textures_on_first_use", true);
+	// Automatic: off at 8 MB of video memory or less. Those are the
+	// machines short of RAM too (PSP), where every pending image would stay
+	// decoded until the first frame; uploading at once converts it to its
+	// 16-bit storage and frees it. Old bool values read as Off/On.
+	int upload_setting = GLOBAL_DEF("rendering/quality/gl_fixed_function/upload_textures_on_first_use", 2);
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/upload_textures_on_first_use", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/upload_textures_on_first_use", PROPERTY_HINT_ENUM, "Off,On,Automatic"));
 	// Automatic (the defaults): picked from the video memory where it can
 	// be read, else from the target GPU tier.
 	int size_setting = GLOBAL_DEF("rendering/quality/gl_fixed_function/max_texture_size", -1);
@@ -1941,10 +2066,12 @@ void RasterizerStorageGLFF::initialize() {
 			auto_size = 512;
 			auto_16bit = true;
 		}
+		texture_config.upload_on_first_use = upload_setting == 2 ? !(vram_mb > 0 && vram_mb <= 8) : upload_setting != 0;
 		texture_config.size_limit = size_setting < 0 ? auto_size : size_setting;
 		texture_config.use_16bit = bit16_setting == 2 ? auto_16bit : bit16_setting != 0;
 		texture_config.use_16bit_all = texture_config.use_16bit && (bit16_setting == 2 ? auto_16bit_all : bit16_setting == 3);
 		print_verbose(vformat("GLFF: video memory %s, texture size limit %s%s, 16-bit textures %s%s.", vram_mb > 0 ? itos(vram_mb) + " MB" : String("unknown"), texture_config.size_limit > 0 ? itos(texture_config.size_limit) : String("GPU limit"), size_setting < 0 ? " (automatic)" : "", texture_config.use_16bit_all ? "on (all)" : (texture_config.use_16bit ? "on (3D)" : "off"), bit16_setting == 2 ? " (automatic)" : ""));
+		print_verbose(vformat("GLFF: textures upload %s%s.", texture_config.upload_on_first_use ? "on first use" : "at load", upload_setting == 2 ? " (automatic)" : ""));
 	}
 
 	// Vertex buffers need GL 1.5 or ARB_vertex_buffer_object. The setting
@@ -1975,6 +2102,11 @@ void RasterizerStorageGLFF::initialize() {
 #endif
 	fbo_packed_depth_stencil = _glff_has_ext(ext, "GL_EXT_packed_depth_stencil");
 	bound_framebuffer = 0;
+	{
+		GLint alpha_bits = 0;
+		glGetIntegerv(GL_ALPHA_BITS, &alpha_bits);
+		rebuild_copied_alpha = !fbo_supported && alpha_bits == 0;
+	}
 	print_verbose(vformat("GLFF: Viewports %s.", fbo_supported ? (fbo_packed_depth_stencil ? "in framebuffer objects (depth + stencil)" : "in framebuffer objects (depth only)") : "copied from the window"));
 
 	texture_config.has_anisotropic = ext && strstr(ext, "GL_EXT_texture_filter_anisotropic") != nullptr;
@@ -1995,6 +2127,60 @@ void RasterizerStorageGLFF::initialize() {
 
 #define GLFF_DEPTH24_STENCIL8 0x88F0
 #define GLFF_DEPTH_COMPONENT24 0x81A6
+
+// A viewport copied out of the window takes the window's alpha as its
+// texture alpha, which can't be trusted here (GL_ALPHA_BITS == 0): on the
+// PSP GE alpha is the stencil buffer, written only by clears and stencil
+// ops, and every 3D pass clears stencil to 0. Rebuild it right before the
+// copy with an alpha-only pass: 1 everywhere for an opaque target; for a
+// transparent one, 1 where geometry wrote depth (a quad just inside the far
+// plane, passing GREATER) and the clear's 0 elsewhere. 2D drawn into a
+// transparent viewport writes no depth and stays transparent. The next
+// target's canvas_begin()/render_scene() set their own state.
+void RasterizerStorageGLFF::_render_target_rebuild_alpha(RenderTarget *p_rt) {
+	glDisable(GL_SCISSOR_TEST);
+	glDisable(GL_TEXTURE_2D);
+	glDisable(GL_LIGHTING);
+	glDisable(GL_FOG);
+	glDisable(GL_ALPHA_TEST);
+	glDisable(GL_BLEND);
+	glDisable(GL_CULL_FACE);
+	glDisable(GL_STENCIL_TEST);
+	glMatrixMode(GL_PROJECTION);
+	glPushMatrix();
+	glLoadIdentity();
+	glMatrixMode(GL_MODELVIEW);
+	glPushMatrix();
+	glLoadIdentity();
+
+	float z = 0.0f;
+	if (p_rt->transparent) {
+		glEnable(GL_DEPTH_TEST);
+		glDepthFunc(GL_GREATER);
+		z = 0.9998f; // window depth 0.9999: background (1.0) fails
+	} else {
+		glDisable(GL_DEPTH_TEST);
+	}
+	glDepthMask(GL_FALSE);
+	glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+	glColor4f(1, 1, 1, 1);
+	glTranslatef(0, 0, z); // identity projection: z is the NDC depth
+	glBegin(GL_QUADS);
+	glVertex2f(-1, -1);
+	glVertex2f(1, -1);
+	glVertex2f(1, 1);
+	glVertex2f(-1, 1);
+	glEnd();
+
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glDepthMask(GL_TRUE);
+	glDepthFunc(GL_LEQUAL);
+	glDisable(GL_DEPTH_TEST);
+	glMatrixMode(GL_PROJECTION);
+	glPopMatrix();
+	glMatrixMode(GL_MODELVIEW);
+	glPopMatrix();
+}
 
 void RasterizerStorageGLFF::bind_framebuffer(GLuint p_fbo) {
 	if (fbo_supported && bound_framebuffer != p_fbo) {

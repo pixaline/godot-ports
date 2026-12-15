@@ -219,6 +219,7 @@ public:
 
 	void _texture_apply_params(Texture *p_texture);
 	bool _texture_upload_compressed(Texture *p_texture, const Ref<Image> &p_image, int p_level);
+	Ref<Image> _texture_fit_to_limit(const Texture *p_texture, const Ref<Image> &p_image) const;
 	void _texture_upload(Texture *p_texture, const Ref<Image> &p_image, int p_level);
 	Ref<Image> _texture_read_back(Texture *p_texture) const;
 	// The texture's level 0 at its logical size: the kept image if there is
@@ -2239,6 +2240,10 @@ public:
 	static bool fbo_packed_depth_stencil;
 	static GLuint bound_framebuffer;
 	static void bind_framebuffer(GLuint p_fbo);
+	// GL_ALPHA_BITS == 0: the window's alpha isn't kept by drawing, so a
+	// viewport copied out of it gets its alpha rebuilt first.
+	static bool rebuild_copied_alpha;
+	void _render_target_rebuild_alpha(RenderTarget *p_rt);
 	void _render_target_update_fbo(RenderTarget *p_rt);
 	void _render_target_free_fbo(RenderTarget *p_rt);
 	// Stencil shadows need a stencil buffer in the current target.
@@ -2268,6 +2273,9 @@ public:
 		// earlier this project, see feedback_opengl_graphics_debugging).
 		// Bounded: a lost context can report errors forever.
 		for (int i = 0; i < 32 && glGetError() != GL_NO_ERROR; i++) {
+		}
+		if (rebuild_copied_alpha) {
+			_render_target_rebuild_alpha(rt);
 		}
 		glBindTexture(GL_TEXTURE_2D, tex->tex_id);
 		// Only the real (logical, possibly non-POT) width/height is ever
