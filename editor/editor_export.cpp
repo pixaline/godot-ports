@@ -460,7 +460,7 @@ Ref<EditorExportPreset> EditorExportPlatform::create_preset() {
 	preset->platform = Ref<EditorExportPlatform>(this);
 
 	List<ExportOption> options;
-	get_export_options(&options);
+	get_export_options_with_plugins(&options);
 
 	for (List<ExportOption>::Element *E = options.front(); E; E = E->next()) {
 		preset->properties.push_back(E->get().option);
@@ -469,6 +469,17 @@ Ref<EditorExportPreset> EditorExportPlatform::create_preset() {
 	}
 
 	return preset;
+}
+
+void EditorExportPlatform::get_export_options_with_plugins(List<ExportOption> *r_options) {
+	get_export_options(r_options);
+	Ref<EditorExportPlatform> self(this);
+	Vector<Ref<EditorExportPlugin>> export_plugins = EditorExport::get_singleton()->get_export_plugins();
+	for (int i = 0; i < export_plugins.size(); i++) {
+		if (!export_plugins[i]->get_script_instance()) {
+			export_plugins.write[i]->_get_export_options(self, r_options);
+		}
+	}
 }
 
 void EditorExportPlatform::_export_find_resources(EditorFileSystemDirectory *p_dir, Set<String> &p_paths) {
@@ -742,6 +753,7 @@ EditorExportPlatform::ExportNotifier::ExportNotifier(EditorExportPlatform &p_pla
 	Vector<Ref<EditorExportPlugin>> export_plugins = EditorExport::get_singleton()->get_export_plugins();
 	//initial export plugin callback
 	for (int i = 0; i < export_plugins.size(); i++) {
+		export_plugins.write[i]->set_export_preset(p_preset); // its options readable from _export_begin()
 		if (export_plugins[i]->get_script_instance()) { //script based
 			export_plugins.write[i]->_export_begin_script(features.features_pv, p_debug, p_path, p_flags);
 		} else {
@@ -1577,7 +1589,7 @@ void EditorExport::update_export_presets() {
 
 		if (platform->should_update_export_options()) {
 			List<EditorExportPlatform::ExportOption> options;
-			platform->get_export_options(&options);
+			platform->get_export_options_with_plugins(&options);
 
 			platform_options[platform->get_name()] = options;
 		}

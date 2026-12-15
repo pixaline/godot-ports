@@ -241,6 +241,9 @@ public:
 	};
 
 	virtual Ref<EditorExportPreset> create_preset();
+	// The platform's options followed by those of the C++ export plugins
+	// (EditorExportPlugin::_get_export_options()), as presets hold them.
+	void get_export_options_with_plugins(List<ExportOption> *r_options);
 
 	virtual void clear_messages() { messages.clear(); }
 	virtual void add_message(ExportMessageType p_type, const String &p_category, const String &p_message) {
@@ -406,6 +409,10 @@ public:
 	virtual bool _export_imported_file(const String &p_source_path, const String &p_imported_path, Vector<uint8_t> &r_data, const Set<String> &p_features) { return false; }
 	// C++ plugins only: every file has been exported (reports, summaries).
 	virtual void _export_finished(const Ref<EditorExportPreset> &p_preset, const String &p_path) {}
+	// C++ plugins only: options added to every preset of p_platform, shown
+	// and saved with the platform's own. Read them in the export callbacks
+	// with get_export_preset()->get(), set before _export_begin().
+	virtual void _get_export_options(const Ref<EditorExportPlatform> &p_platform, List<EditorExportPlatform::ExportOption> *r_options) {}
 
 protected:
 

@@ -10,7 +10,6 @@
 #include "core/io/resource_saver.h"
 #include "core/os/dir_access.h"
 #include "core/os/file_access.h"
-#include "core/project_settings.h"
 #include "editor/editor_settings.h"
 #include "editor/import/resource_importer_wav.h"
 #include "scene/resources/audio_stream_sample.h"
@@ -31,33 +30,24 @@ static String _size_text(int64_t p_bytes) {
 	return String::num((double)p_bytes / 1024.0, 1) + " KB";
 }
 
-void EditorExportBudget::register_settings() {
-	GLOBAL_DEF("export/budget/enabled", false);
-	GLOBAL_DEF("export/budget/max_texture_size", 0);
-	ProjectSettings::get_singleton()->set_custom_property_info("export/budget/max_texture_size", PropertyInfo(Variant::INT, "export/budget/max_texture_size", PROPERTY_HINT_ENUM, "Off:0,128:128,256:256,512:512,1024:1024,2048:2048"));
-	GLOBAL_DEF("export/budget/bake_dynamic_fonts", false);
-	GLOBAL_DEF("export/budget/font_characters", "");
-	ProjectSettings::get_singleton()->set_custom_property_info("export/budget/font_characters", PropertyInfo(Variant::STRING, "export/budget/font_characters", PROPERTY_HINT_MULTILINE_TEXT));
-	GLOBAL_DEF("export/budget/warn_mesh_vertices", 0);
-	ProjectSettings::get_singleton()->set_custom_property_info("export/budget/warn_mesh_vertices", PropertyInfo(Variant::INT, "export/budget/warn_mesh_vertices", PROPERTY_HINT_RANGE, "0,1000000,100"));
-	GLOBAL_DEF("export/budget/audio_force_mono", false);
-	GLOBAL_DEF("export/budget/audio_max_rate", 0);
-	ProjectSettings::get_singleton()->set_custom_property_info("export/budget/audio_max_rate", PropertyInfo(Variant::INT, "export/budget/audio_max_rate", PROPERTY_HINT_ENUM, "Off:0,11025:11025,16000:16000,22050:22050,32000:32000,44100:44100"));
-	GLOBAL_DEF("export/budget/audio_compress", false);
-	GLOBAL_DEF("export/budget/strip_mesh_library_previews", false);
+void EditorExportBudget::_get_export_options(const Ref<EditorExportPlatform> &p_platform, List<EditorExportPlatform::ExportOption> *r_options) {
+	typedef EditorExportPlatform::ExportOption Option;
+	r_options->push_back(Option(PropertyInfo(Variant::BOOL, "budget/enabled"), false));
+	r_options->push_back(Option(PropertyInfo(Variant::INT, "budget/max_texture_size", PROPERTY_HINT_ENUM, "Off:0,128:128,256:256,512:512,1024:1024,2048:2048"), 0));
+	r_options->push_back(Option(PropertyInfo(Variant::BOOL, "budget/bake_dynamic_fonts"), false));
+	r_options->push_back(Option(PropertyInfo(Variant::STRING, "budget/font_characters", PROPERTY_HINT_MULTILINE_TEXT), ""));
+	r_options->push_back(Option(PropertyInfo(Variant::BOOL, "budget/audio_force_mono"), false));
+	r_options->push_back(Option(PropertyInfo(Variant::INT, "budget/audio_max_rate", PROPERTY_HINT_ENUM, "Off:0,11025:11025,16000:16000,22050:22050,32000:32000,44100:44100"), 0));
+	r_options->push_back(Option(PropertyInfo(Variant::BOOL, "budget/audio_compress"), false));
+	r_options->push_back(Option(PropertyInfo(Variant::BOOL, "budget/strip_mesh_library_previews"), false));
+	r_options->push_back(Option(PropertyInfo(Variant::INT, "budget/warn_mesh_vertices", PROPERTY_HINT_RANGE, "0,1000000,100"), 0));
 }
 
-// A setting as this export sees it: the first "name.feature" override for
-// one of the export's features, else the setting itself.
-Variant EditorExportBudget::_setting(const String &p_name, const Variant &p_default) const {
-	ProjectSettings *ps = ProjectSettings::get_singleton();
-	for (Set<String>::Element *E = features.front(); E; E = E->next()) {
-		String name = p_name + "." + E->get();
-		if (ps->has_setting(name)) {
-			return ps->get(name);
-		}
-	}
-	return ps->has_setting(p_name) ? ps->get(p_name) : p_default;
+// An option of the preset being exported.
+Variant EditorExportBudget::_option(const String &p_name, const Variant &p_default) const {
+	Ref<EditorExportPreset> preset = get_export_preset();
+	String name = "budget/" + p_name;
+	return preset.is_valid() && preset->has(name) ? preset->get(name) : p_default;
 }
 
 void EditorExportBudget::_export_begin(const Set<String> &p_features, bool p_debug, const String &p_path, int p_flags) {
@@ -73,15 +63,15 @@ void EditorExportBudget::_export_begin(const Set<String> &p_features, bool p_deb
 	samples_seen = 0;
 	library_strips.clear();
 
-	enabled = _setting("export/budget/enabled", false);
-	max_texture_size = _setting("export/budget/max_texture_size", 0);
-	bake_fonts = _setting("export/budget/bake_dynamic_fonts", false);
-	font_characters = _setting("export/budget/font_characters", "");
-	warn_mesh_vertices = _setting("export/budget/warn_mesh_vertices", 0);
-	audio_force_mono = _setting("export/budget/audio_force_mono", false);
-	audio_max_rate = _setting("export/budget/audio_max_rate", 0);
-	audio_compress = _setting("export/budget/audio_compress", false);
-	strip_mesh_library_previews = _setting("export/budget/strip_mesh_library_previews", false);
+	enabled = _option("enabled", false);
+	max_texture_size = _option("max_texture_size", 0);
+	bake_fonts = _option("bake_dynamic_fonts", false);
+	font_characters = _option("font_characters", "");
+	warn_mesh_vertices = _option("warn_mesh_vertices", 0);
+	audio_force_mono = _option("audio_force_mono", false);
+	audio_max_rate = _option("audio_max_rate", 0);
+	audio_compress = _option("audio_compress", false);
+	strip_mesh_library_previews = _option("strip_mesh_library_previews", false);
 }
 
 bool EditorExportBudget::_export_imported_file(const String &p_source_path, const String &p_imported_path, Vector<uint8_t> &r_data, const Set<String> &p_features) {

@@ -26,7 +26,6 @@ static void _add_export_budget_plugin() {
 }
 
 void register_export_budget_types() {
-	EditorExportBudget::register_settings();
 	EditorNode::add_init_callback(_add_export_budget_plugin);
 }
 

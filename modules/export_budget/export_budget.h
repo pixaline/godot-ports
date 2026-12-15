@@ -9,8 +9,8 @@
 
 // Cuts assets down at export so a game fits a small machine, for any
 // platform, and lists every cut in a summary (printed, and written next to
-// the export as <name>.budget.txt). Settings live under export/budget/ and
-// take feature overrides like any project setting (export/budget/enabled.psp).
+// the export as <name>.budget.txt). Its options are in every export preset,
+// under Budget (budget/enabled, budget/max_texture_size, ...).
 //
 // - Textures above max_texture_size: mipmapped ones lose their top levels
 //   (no resampling, VRAM compression kept), others are resized and
@@ -82,7 +82,7 @@ class EditorExportBudget : public EditorExportPlugin {
 	int samples_seen = 0;
 	Vector<String> library_strips;
 
-	Variant _setting(const String &p_name, const Variant &p_default) const;
+	Variant _option(const String &p_name, const Variant &p_default) const;
 	bool _cut_texture(const String &p_source_path, Vector<uint8_t> &r_data);
 	void _list_scene_meshes(const String &p_source_path);
 	void _bake_font(const String &p_path);
@@ -96,8 +96,7 @@ protected:
 public:
 	virtual bool _export_imported_file(const String &p_source_path, const String &p_imported_path, Vector<uint8_t> &r_data, const Set<String> &p_features);
 	virtual void _export_finished(const Ref<EditorExportPreset> &p_preset, const String &p_path);
-
-	static void register_settings();
+	virtual void _get_export_options(const Ref<EditorExportPlatform> &p_platform, List<EditorExportPlatform::ExportOption> *r_options);
 };
 
 #endif // EXPORT_BUDGET_H
