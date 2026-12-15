@@ -1336,6 +1336,9 @@ void DynamicFont::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("remove_fallback", "idx"), &DynamicFont::remove_fallback);
 	ClassDB::bind_method(D_METHOD("get_fallback_count"), &DynamicFont::get_fallback_count);
 
+	ClassDB::bind_method(D_METHOD("set_export_characters", "characters"), &DynamicFont::set_export_characters);
+	ClassDB::bind_method(D_METHOD("get_export_characters"), &DynamicFont::get_export_characters);
+
 	ADD_GROUP("Settings", "");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "size", PROPERTY_HINT_RANGE, "1,1024,1"), "set_size", "get_size");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "outline_size", PROPERTY_HINT_RANGE, "0,255,1"), "set_outline_size", "get_outline_size");
@@ -1349,6 +1352,8 @@ void DynamicFont::_bind_methods() {
 	ADD_PROPERTYI(PropertyInfo(Variant::INT, "extra_spacing_space"), "set_spacing", "get_spacing", SPACING_SPACE);
 	ADD_GROUP("Font", "");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "font_data", PROPERTY_HINT_RESOURCE_TYPE, "DynamicFontData"), "set_font_data", "get_font_data");
+	ADD_GROUP("Export", "export_");
+	ADD_PROPERTY(PropertyInfo(Variant::STRING, "export_characters", PROPERTY_HINT_MULTILINE_TEXT), "set_export_characters", "get_export_characters");
 
 	BIND_ENUM_CONSTANT(SPACING_TOP);
 	BIND_ENUM_CONSTANT(SPACING_BOTTOM);
@@ -1462,5 +1467,286 @@ String ResourceFormatLoaderDynamicFont::get_resource_type(const String &p_path) 
 	}
 	return "";
 }
+
+void DynamicFont::set_export_characters(const String &p_chars) {
+	export_characters = p_chars;
+}
+
+String DynamicFont::get_export_characters() const {
+	return export_characters;
+}
+
+String DynamicFont::get_default_export_characters() {
+	String chars;
+	for (int c = 0x20; c < 0x7f; c++) {
+		chars += String::chr(c);
+	}
+	for (int c = 0xa0; c <= 0xff; c++) {
+		chars += String::chr(c);
+	}
+	return chars;
+}
+
+#ifdef TOOLS_ENABLED
+namespace {
+// One glyph layer of a baked character: where it sits relative to the pen
+// on the baseline, and the glyph page it is read from.
+struct BakeLayer {
+	bool has_pixels = false;
+	Point2i ofs;
+	Size2i size;
+	Point2i src;
+	int page_width = 0;
+	int bpp = 2; // LA8 or RGBA8 page
+	PoolVector<uint8_t> page;
+};
+
+struct BakeCell {
+	int32_t ch = 0;
+	Point2i ofs; // top-left relative to the pen on the baseline
+	Size2i size;
+	PoolVector<uint8_t> rgba;
+	float advance = 0;
+	int page = -1;
+	Point2i pos;
+};
+
+void bake_read(const BakeLayer &p_layer, int p_x, int p_y, uint8_t r_rgba[4]) {
+	const uint8_t *px = p_layer.page.read().ptr() + ((p_layer.src.y + p_y) * p_layer.page_width + p_layer.src.x + p_x) * p_layer.bpp;
+	if (p_layer.bpp == 2) {
+		r_rgba[0] = r_rgba[1] = r_rgba[2] = px[0];
+		r_rgba[3] = px[1];
+	} else {
+		for (int i = 0; i < 4; i++) {
+			r_rgba[i] = px[i];
+		}
+	}
+}
+
+// A cell holding one layer's glyph as RGBA8.
+BakeCell bake_cell(int32_t p_char, const BakeLayer &p_layer, float p_advance) {
+	BakeCell cell;
+	cell.ch = p_char;
+	cell.advance = p_advance;
+	if (!p_layer.has_pixels || p_layer.size.x <= 0 || p_layer.size.y <= 0) {
+		return cell;
+	}
+	cell.ofs = p_layer.ofs;
+	cell.size = p_layer.size;
+	cell.rgba.resize(p_layer.size.x * p_layer.size.y * 4);
+	PoolVector<uint8_t>::Write w = cell.rgba.write();
+	for (int y = 0; y < p_layer.size.y; y++) {
+		for (int x = 0; x < p_layer.size.x; x++) {
+			bake_read(p_layer, x, y, w.ptr() + (y * p_layer.size.x + x) * 4);
+		}
+	}
+	return cell;
+}
+
+// Cells packed on shelves (tallest first, 1 px apart for filtering) into
+// square pages, the last one only as tall as it is filled; a BitmapFont of
+// them. r_notes gets the page layout.
+Ref<BitmapFont> bake_pack(Vector<BakeCell> &p_cells, bool p_rgba, uint32_t p_flags, float p_height, float p_ascent, String *r_layout) {
+	struct HeightCompare {
+		bool operator()(const BakeCell *a, const BakeCell *b) const { return a->size.y > b->size.y; }
+	};
+	Vector<BakeCell *> order;
+	int area = 0;
+	for (int i = 0; i < p_cells.size(); i++) {
+		if (p_cells[i].rgba.size()) {
+			order.push_back(&p_cells.write[i]);
+			area += (p_cells[i].size.x + 1) * (p_cells[i].size.y + 1);
+		}
+	}
+	order.sort_custom<HeightCompare>();
+	int page_size = 64;
+	while (page_size < 512 && page_size * page_size < area * 5 / 4) {
+		page_size *= 2;
+	}
+	int page = -1;
+	int px = 0, py = 0, shelf_h = 0;
+	for (int i = 0; i < order.size(); i++) {
+		BakeCell *c = order[i];
+		if (page < 0 || px + c->size.x + 1 > page_size) {
+			px = 0;
+			py += shelf_h;
+			shelf_h = 0;
+		}
+		if (page < 0 || py + c->size.y + 1 > page_size) {
+			page++;
+			px = py = shelf_h = 0;
+		}
+		c->page = page;
+		c->pos = Point2i(px + 1, py + 1);
+		px += c->size.x + 1;
+		shelf_h = MAX(shelf_h, c->size.y + 1);
+	}
+	int last_used = 1;
+	for (int i = 0; i < order.size(); i++) {
+		if (order[i]->page == page) {
+			last_used = MAX(last_used, order[i]->pos.y + order[i]->size.y + 1);
+		}
+	}
+	int last_height = MIN((int)next_power_of_2(last_used), page_size);
+
+	Ref<BitmapFont> bf;
+	bf.instance();
+	bf->set_height(p_height);
+	bf->set_ascent(p_ascent);
+	for (int p = 0; p <= page; p++) {
+		int page_height = p == page ? last_height : page_size;
+		PoolVector<uint8_t> data;
+		data.resize(page_size * page_height * 4);
+		{
+			PoolVector<uint8_t>::Write w = data.write();
+			memset(w.ptr(), 0, data.size());
+			for (int i = 0; i < order.size(); i++) {
+				const BakeCell *c = order[i];
+				if (c->page != p) {
+					continue;
+				}
+				PoolVector<uint8_t>::Read r = c->rgba.read();
+				for (int y = 0; y < c->size.y; y++) {
+					memcpy(w.ptr() + ((c->pos.y + y) * page_size + c->pos.x) * 4, r.ptr() + y * c->size.x * 4, c->size.x * 4);
+				}
+			}
+		}
+		Ref<Image> img;
+		img.instance();
+		img->create(page_size, page_height, false, Image::FORMAT_RGBA8, data);
+		if (!p_rgba) {
+			img->convert(Image::FORMAT_LA8); // white glyphs: coverage in alpha
+		}
+		Ref<ImageTexture> tex;
+		tex.instance();
+		tex->create_from_image(img, p_flags);
+		bf->add_texture(tex);
+	}
+	for (int i = 0; i < p_cells.size(); i++) {
+		const BakeCell &c = p_cells[i];
+		if (c.page >= 0) {
+			bf->add_char(c.ch, c.page, Rect2(c.pos, c.size), Size2(c.ofs.x, c.ofs.y + p_ascent), c.advance);
+		} else {
+			bf->add_char(c.ch, -1, Rect2(), Size2(), c.advance);
+		}
+	}
+	if (r_layout) {
+		*r_layout = vformat("%d page(s) of %s %s", page + 1, page > 0 ? vformat("%dx%d", page_size, page_size) : vformat("%dx%d", page_size, last_height), p_rgba ? "RGBA8" : "LA8");
+	}
+	return bf;
+}
+} // namespace
+
+// This font as a BitmapFont holding p_chars, drawn the same way: glyph
+// pages read at oversampling 1; an outline (if any) kept as its own layer
+// (BitmapFont::outline, drawn in the outline pass with outline_color and
+// the caller's outline modulate, as DynamicFont does); extra spacing folded
+// into advances, ascent and height; kerning kept between the baked
+// characters. Characters the font and its fallbacks lack are left out and
+// listed in r_notes.
+Ref<BitmapFont> DynamicFont::bake_bitmap_font(const String &p_chars, Vector<String> *r_notes) const {
+	ERR_FAIL_COND_V(!data_at_size.is_valid() || !data_at_size->valid, Ref<BitmapFont>());
+
+	float prev_oversampling = DynamicFontAtSize::font_oversampling;
+	if (prev_oversampling != 1.0f) {
+		DynamicFontAtSize::font_oversampling = 1.0f;
+		DynamicFont::update_oversampling();
+	}
+
+	bool outline = outline_cache_id.outline_size > 0 && outline_data_at_size.is_valid() && outline_data_at_size->valid;
+	bool rgba = false;
+
+	auto layer_for = [](DynamicFontAtSize *p_at, const Vector<Ref<DynamicFontAtSize>> &p_fallbacks, int32_t p_char, float *r_advance) -> BakeLayer {
+		BakeLayer l;
+		p_at->_update_char(p_char);
+		Pair<const DynamicFontAtSize::Character *, DynamicFontAtSize *> found = p_at->_find_char_with_font(p_char, p_fallbacks);
+		const DynamicFontAtSize::Character *c = found.first;
+		if (!c || !c->found) {
+			*r_advance = -1;
+			return l;
+		}
+		*r_advance = c->advance;
+		DynamicFontAtSize *f = found.second;
+		if (c->texture_idx < 0 || c->texture_idx >= f->textures.size()) {
+			return l;
+		}
+		const DynamicFontAtSize::ShelfPackTexture &tex = f->textures[c->texture_idx];
+		l.has_pixels = true;
+		l.ofs = Point2i(Math::round(c->h_align), Math::round(c->v_align - f->get_ascent()));
+		l.size = Size2i(c->rect_uv.size.x, c->rect_uv.size.y);
+		l.src = Point2i(c->rect_uv.position.x, c->rect_uv.position.y);
+		l.page_width = tex.texture_size;
+		l.bpp = tex.format == Image::FORMAT_LA8 ? 2 : 4;
+		l.page = tex.imgdata;
+		return l;
+	};
+
+	Vector<BakeCell> fill_cells;
+	Vector<BakeCell> outline_cells;
+	String missing;
+	int missing_count = 0;
+	Set<int32_t> seen;
+	for (int i = 0; i < p_chars.length(); i++) {
+		int32_t ch = p_chars[i];
+		if (ch < 0x20 || seen.has(ch)) {
+			continue;
+		}
+		seen.insert(ch);
+
+		float advance = 0;
+		BakeLayer fill = layer_for(const_cast<DynamicFontAtSize *>(data_at_size.ptr()), fallback_data_at_size, ch, &advance);
+		if (advance < 0) {
+			if (missing_count < 16) {
+				missing += String::chr(ch);
+			}
+			missing_count++;
+			continue;
+		}
+		rgba = rgba || (fill.has_pixels && fill.bpp == 4);
+		fill_cells.push_back(bake_cell(ch, fill, advance + spacing_char + (ch == ' ' ? spacing_space : 0)));
+		if (outline) {
+			float outline_advance = 0;
+			BakeLayer edge = layer_for(const_cast<DynamicFontAtSize *>(outline_data_at_size.ptr()), fallback_outline_data_at_size, ch, &outline_advance);
+			outline_cells.push_back(bake_cell(ch, edge, advance));
+		}
+	}
+
+	uint32_t flags = (cache_id.filter ? Texture::FLAG_FILTER : 0) | (cache_id.mipmaps ? Texture::FLAG_MIPMAPS : 0);
+	String layout;
+	Ref<BitmapFont> bf = bake_pack(fill_cells, rgba, flags, get_height(), get_ascent(), &layout);
+	String outline_layout;
+	if (outline) {
+		Ref<BitmapFont> of = bake_pack(outline_cells, false, flags, get_height(), get_ascent(), &outline_layout);
+		bf->set_outline(of);
+		bf->set_outline_color(outline_color);
+	}
+	if (FT_HAS_KERNING(data_at_size->face)) {
+		for (int i = 0; i < fill_cells.size(); i++) {
+			for (int j = 0; j < fill_cells.size(); j++) {
+				int k = Math::round(data_at_size->_get_kerning_advance(data_at_size.ptr(), fill_cells[i].ch, fill_cells[j].ch));
+				if (k != 0) {
+					bf->add_kerning_pair(fill_cells[i].ch, fill_cells[j].ch, -k);
+				}
+			}
+		}
+	}
+
+	if (prev_oversampling != 1.0f) {
+		DynamicFontAtSize::font_oversampling = prev_oversampling;
+		DynamicFont::update_oversampling();
+	}
+
+	if (r_notes) {
+		r_notes->push_back(vformat("%d characters, %s", fill_cells.size(), layout));
+		if (outline) {
+			r_notes->push_back("outline layer " + outline_layout);
+		}
+		if (missing_count) {
+			r_notes->push_back(vformat("%d characters not in the font, left out: \"%s\"%s", missing_count, missing, missing_count > 16 ? "..." : ""));
+		}
+	}
+	return bf;
+}
+#endif // TOOLS_ENABLED
 
 #endif

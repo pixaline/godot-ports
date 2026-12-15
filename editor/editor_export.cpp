@@ -736,6 +736,8 @@ EditorExportPlatform::FeatureContainers EditorExportPlatform::get_feature_contai
 }
 
 EditorExportPlatform::ExportNotifier::ExportNotifier(EditorExportPlatform &p_platform, const Ref<EditorExportPreset> &p_preset, bool p_debug, const String &p_path, int p_flags) {
+	preset = p_preset;
+	path = p_path;
 	FeatureContainers features = p_platform.get_feature_containers(p_preset);
 	Vector<Ref<EditorExportPlugin>> export_plugins = EditorExport::get_singleton()->get_export_plugins();
 	//initial export plugin callback
@@ -753,8 +755,19 @@ EditorExportPlatform::ExportNotifier::~ExportNotifier() {
 	for (int i = 0; i < export_plugins.size(); i++) {
 		if (export_plugins[i]->get_script_instance()) {
 			export_plugins.write[i]->_export_end_script();
+		} else {
+			export_plugins.write[i]->_export_finished(preset, path);
 		}
 		export_plugins.write[i]->_export_end();
+	}
+}
+
+void EditorExportPlatform::_export_imported_through_plugins(const String &p_source_path, const String &p_imported_path, Vector<uint8_t> &r_data, const Set<String> &p_features) {
+	Vector<Ref<EditorExportPlugin>> export_plugins = EditorExport::get_singleton()->get_export_plugins();
+	for (int i = 0; i < export_plugins.size(); i++) {
+		if (!export_plugins[i]->get_script_instance()) {
+			export_plugins.write[i]->_export_imported_file(p_source_path, p_imported_path, r_data, p_features);
+		}
 	}
 }
 
@@ -893,6 +906,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 				if (remap == "path") {
 					String remapped_path = config->get_value("remap", remap);
 					Vector<uint8_t> array = FileAccess::get_file_as_array(remapped_path);
+					_export_imported_through_plugins(path, remapped_path, array, features);
 					err = p_func(p_udata, remapped_path, array, idx, total);
 				} else if (remap.begins_with("path.")) {
 					String feature = remap.get_slice(".", 1);
@@ -900,6 +914,7 @@ Error EditorExportPlatform::export_project_files(const Ref<EditorExportPreset> &
 					if (remap_features.has(feature)) {
 						String remapped_path = config->get_value("remap", remap);
 						Vector<uint8_t> array = FileAccess::get_file_as_array(remapped_path);
+						_export_imported_through_plugins(path, remapped_path, array, features);
 						err = p_func(p_udata, remapped_path, array, idx, total);
 					}
 				}

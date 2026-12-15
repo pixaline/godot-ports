@@ -164,11 +164,24 @@ private:
 
 	Ref<BitmapFont> fallback;
 
+	// Optional outline layer, drawn under the glyphs in the outline pass
+	// (has_outline()) like DynamicFont's: its glyphs modulated by
+	// outline_color and the caller's outline modulate. A DynamicFont with
+	// an outline bakes to this (see DynamicFont::bake_bitmap_font()).
+	Ref<BitmapFont> outline;
+	Color outline_color;
+
 protected:
 	static void _bind_methods();
 
 public:
 	Error create_from_fnt(const String &p_file);
+
+	void set_outline(const Ref<BitmapFont> &p_outline);
+	Ref<BitmapFont> get_outline() const;
+	void set_outline_color(const Color &p_color);
+	Color get_outline_color() const;
+	virtual bool has_outline() const { return outline.is_valid(); }
 
 	void set_height(float p_height);
 	float get_height() const;

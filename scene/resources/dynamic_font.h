@@ -243,6 +243,7 @@ class DynamicFontAtSize : public Reference {
 	_FORCE_INLINE_ void _update_char(int32_t p_char);
 
 	friend class DynamicFontData;
+	friend class DynamicFont; // bake_bitmap_font() reads the glyph cache
 	Ref<DynamicFontData> font;
 	DynamicFontData::CacheID id;
 
@@ -310,6 +311,10 @@ private:
 
 	Color outline_color;
 
+	// Characters baked when an export turns this font into a BitmapFont
+	// (export/budget/bake_dynamic_fonts); empty uses the project setting.
+	String export_characters;
+
 protected:
 	void _reload_cache(const char *p_triggering_property = "");
 
@@ -322,6 +327,16 @@ protected:
 public:
 	void set_font_data(const Ref<DynamicFontData> &p_data);
 	Ref<DynamicFontData> get_font_data() const;
+
+	void set_export_characters(const String &p_chars);
+	String get_export_characters() const;
+	// ASCII and Latin-1 printable characters.
+	static String get_default_export_characters();
+#ifdef TOOLS_ENABLED
+	// This font as a BitmapFont holding p_chars (see dynamic_font.cpp).
+	// r_notes gets what the bake couldn't keep.
+	Ref<BitmapFont> bake_bitmap_font(const String &p_chars, Vector<String> *r_notes = nullptr) const;
+#endif
 
 	void set_size(int p_size);
 	int get_size() const;

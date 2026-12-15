@@ -36,6 +36,7 @@
 #include "core/path_remap.h"
 #include "core/print_string.h"
 #include "core/project_settings.h"
+#include "core/script_language.h"
 #include "core/translation.h"
 #include "core/variant_parser.h"
 
@@ -70,7 +71,13 @@ bool ResourceFormatLoader::recognize_path(const String &p_path, const String &p_
 	String extension = p_path.get_extension();
 
 	List<String> extensions;
-	if (p_for_type == String()) {
+	// A hint naming a class this build lacks (its module left out, its
+	// resources converted at export, e.g. DynamicFont baked to BitmapFont)
+	// can't name a loader's type: recognise by extension alone.
+	bool known_type = p_for_type == String() || ClassDB::class_exists(p_for_type) || ScriptServer::is_global_class(p_for_type);
+	if (!known_type) {
+		get_recognized_extensions(&extensions);
+	} else if (p_for_type == String()) {
 		get_recognized_extensions(&extensions);
 	} else {
 		get_recognized_extensions_for_type(p_for_type, &extensions);
