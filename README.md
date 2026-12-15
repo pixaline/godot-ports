@@ -1,78 +1,42 @@
-# Godot Engine
+# Godot-Ports 3.6.3 for legacy systems
 
-<p align="center">
-  <a href="https://godotengine.org">
-    <img src="logo_outlined.svg" width="400" alt="Godot Engine logo">
-  </a>
-</p>
+Godot-Ports is a customized version of Godot 3.6.3 that attempts to bring Godot to a variety of older, unsupported hardware and systems. This branch is made to continuously merge the changes in each of the sub-projects, with the idea that it can be applied on to another Godot 3 based engine of your choice to conveniently add lots of new export targets. Feel free to explore the various sub-projects below to get an idea of what's being done. I strive to test everything on real hardware.
 
-## 2D and 3D cross-platform game engine
+# Sub-projects
 
-**[Godot Engine](https://godotengine.org) is a feature-packed, cross-platform
-game engine to create 2D and 3D games from a unified interface.** It provides a
-comprehensive set of [common tools](https://godotengine.org/features), so that users can focus on making games
-without having to reinvent the wheel. Games can be exported with one click to a
-number of platforms, including the major desktop platforms (Linux, macOS,
-Windows), mobile platforms (Android, iOS), as well as Web-based platforms
-(HTML5) and
-[consoles](https://docs.godotengine.org/en/latest/tutorials/platform/consoles.html).
+- Mac OS X Tiger/Leopard ([ppc branch](../../tree/ppc)) - a port for Mac OS X Tiger and up with graceful fallbacks, compilable with OSXCross.
+- Windows XP ([xp branch](../../tree/xp)) - a port for Windows XP and up, compilable with either MinGW or w64devkit.
+- Playstation Portable ([psp branch](../../tree/psp)) - a port for the PSP 2000 and up (64 MB models) with required rendering through GLFF.
+- GLFF video driver ([glff branch](../../tree/glff)) - a OpenGL 1.2+ video driver for for running fixed-function graphics on early 2000's graphics hardware. It falls back gracefully on missing features and has project settings to customize the features supported.
+- Optimizations ([opts branch](../../tree/opts)) - optimizations made to the engine to improve performance, lower the memory footprint and reducing the size of runtime assets. Also includes an export budget control to cut down the size of exported assets.
 
-## Free, open source and community-driven
+# Integrating
 
-Godot is completely free and open source under the very permissive [MIT license](https://godotengine.org/license).
-No strings attached, no royalties, nothing. The users' games are theirs, down
-to the last line of engine code. Godot's development is fully independent and
-community-driven, empowering users to help shape their engine to match their
-expectations. It is supported by the [Software Freedom Conservancy](https://sfconservancy.org/)
-not-for-profit.
+This example is based on Godot 3.6.3. It should merge into other Godot 3 based engines too, though forks that have drifted further from 3.6.3 may need some conflict resolution.
 
-Before being open sourced in [February 2014](https://github.com/godotengine/godot/commit/0b806ee0fc9097fa7bda7ac0109191c9c5e0a1ac),
-Godot had been developed by [Juan Linietsky](https://github.com/reduz) and
-[Ariel Manzur](https://github.com/punto-) (both still maintaining the project) for several
-years as an in-house engine, used to publish several work-for-hire titles.
+```sh
+# from your godot 3 engine's git folder
+git remote add legacy https://github.com/pixaline/godot-ports.git
+git fetch legacy
 
-![Screenshot of a 3D scene in the Godot Engine editor](https://raw.githubusercontent.com/godotengine/godot-design/master/screenshots/editor_tps_demo_1920x1080.jpg)
+# everything:
+git merge legacy/ports # this branch
 
-## Getting the engine
+# or only what you need, for example the PSP port:
+git merge legacy/glff
+git merge legacy/opts
+git merge legacy/psp
+```
 
-### Binary downloads
+When merging branches one by one, there may be conflicts.
 
-Official binaries for the Godot editor and the export templates can be found
-[on the homepage](https://godotengine.org/download).
+# Contributing
 
-### Compiling from source
+I don't mind pull requests! Please make one and be mindful of which type of improvement goes where - platform specific improvements goes to their respective branches, and if your changes also touches glff or opts - please mention and link related PRs. AI contributed help is appreciated, but you should communicate to me as yourself.
 
-[See the official docs](https://docs.godotengine.org/en/latest/development/compiling/)
-for compilation instructions for every supported platform.
+# About
 
-## Community and contributing
+These ports were motivated by my desire to run my game, [Kemoverse Online](https://kemze.net), on real retro hardware.
 
-Godot is not only an engine but an ever-growing community of users and engine
-developers. The main community channels are listed [on the homepage](https://godotengine.org/community).
+Have fun! Amina / «kemze»
 
-The best way to get in touch with the core engine developers is to join the
-[Godot Contributors Chat](https://chat.godotengine.org).
-
-To get started contributing to the project, see the [contributing guide](CONTRIBUTING.md).
-
-## Documentation and demos
-
-The official documentation is hosted on [ReadTheDocs](https://docs.godotengine.org).
-It is maintained by the Godot community in its own [GitHub repository](https://github.com/godotengine/godot-docs).
-
-The [class reference](https://docs.godotengine.org/en/latest/classes/)
-is also accessible from the Godot editor.
-
-We also maintain official demos in their own [GitHub repository](https://github.com/godotengine/godot-demo-projects)
-as well as a list of [awesome Godot community resources](https://github.com/godotengine/awesome-godot).
-
-There are also a number of other
-[learning resources](https://docs.godotengine.org/en/latest/community/tutorials.html)
-provided by the community, such as text and video tutorials, demos, etc.
-Consult the [community channels](https://godotengine.org/community)
-for more information.
-
-[![Actions Build Status](https://github.com/godotengine/godot/workflows/Godot/badge.svg?branch=master)](https://github.com/godotengine/godot/actions)
-[![Code Triagers Badge](https://www.codetriage.com/godotengine/godot/badges/users.svg)](https://www.codetriage.com/godotengine/godot)
-[![Translate on Weblate](https://hosted.weblate.org/widgets/godot-engine/-/godot/svg-badge.svg)](https://hosted.weblate.org/engage/godot-engine/?utm_source=widget)
-[![TODOs](https://badgen.net/https/api.tickgit.com/badgen/github.com/godotengine/godot)](https://www.tickgit.com/browse?repo=github.com/godotengine/godot)
