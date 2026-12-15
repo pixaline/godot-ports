@@ -5995,6 +5995,11 @@ void SpatialEditor::_init_indicators() {
 				int n = 128; // number of circle segments
 				int m = 3; // number of thickness segments
 
+				// The rotate shader's vertex() offsets these coincident vertices
+				// into a visible ring; GLFF can't run it, so bake the offset in
+				// (otherwise every triangle is degenerate and nothing draws).
+				const bool bake_ring_thickness = OS::get_singleton()->get_current_video_driver() == OS::VIDEO_DRIVER_GLFF;
+
 				for (int j = 0; j < n; ++j) {
 					Basis basis = Basis(ivec, (Math_PI * 2.0f * j) / n);
 					Vector3 vertex = basis.xform(ivec2 * GIZMO_CIRCLE_SIZE);
@@ -6002,7 +6007,7 @@ void SpatialEditor::_init_indicators() {
 						Vector2 ofs = Vector2(Math::cos((Math_PI * 2.0 * k) / m), Math::sin((Math_PI * 2.0 * k) / m));
 						Vector3 normal = ivec * ofs.x + ivec2 * ofs.y;
 						surftool->add_normal(basis.xform(normal));
-						surftool->add_vertex(vertex);
+						surftool->add_vertex(bake_ring_thickness ? vertex + basis.xform(normal) * 0.02 : vertex);
 					}
 				}
 
@@ -6040,7 +6045,7 @@ void SpatialEditor::_init_indicators() {
 						"} \n"
 						"\n"
 						"void vertex() { \n"
-						"	mat3 mv = orthonormalize(mat3(MODELVIEW_MATRIX)); \n"
+						"	mat3 mv = orthonormalize(mat3(MODELVIEW_MATRIX[0].xyz, MODELVIEW_MATRIX[1].xyz, MODELVIEW_MATRIX[2].xyz)); \n"
 						"	vec3 n = mv * VERTEX; \n"
 						"	float orientation = dot(vec3(0,0,-1),n); \n"
 						"	if (orientation <= 0.005) { \n"
@@ -6086,7 +6091,7 @@ void SpatialEditor::_init_indicators() {
 							"} \n"
 							"\n"
 							"void vertex() { \n"
-							"	mat3 mv = orthonormalize(mat3(MODELVIEW_MATRIX)); \n"
+							"	mat3 mv = orthonormalize(mat3(MODELVIEW_MATRIX[0].xyz, MODELVIEW_MATRIX[1].xyz, MODELVIEW_MATRIX[2].xyz)); \n"
 							"	mv = inverse(mv); \n"
 							"	VERTEX += NORMAL*0.008; \n"
 							"	vec3 camera_dir_local = mv * vec3(0,0,1); \n"

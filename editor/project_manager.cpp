@@ -460,10 +460,11 @@ private:
 			} else {
 				if (mode == MODE_NEW) {
 					ProjectSettings::CustomMap initial_settings;
-					if (rasterizer_button_group->get_pressed_button()->get_meta("driver_name") == "GLES3") {
+					const String driver_name = rasterizer_button_group->get_pressed_button()->get_meta("driver_name");
+					if (driver_name == "GLES3") {
 						initial_settings["rendering/quality/driver/driver_name"] = "GLES3";
 					} else {
-						initial_settings["rendering/quality/driver/driver_name"] = "GLES2";
+						initial_settings["rendering/quality/driver/driver_name"] = driver_name;
 						initial_settings["rendering/vram_compression/import_etc2"] = false;
 						initial_settings["rendering/vram_compression/import_etc"] = true;
 					}
@@ -895,6 +896,22 @@ public:
 		l = memnew(Label);
 		l->set_text(TTR("Lower visual quality\nSome features not available\nWorks on most hardware\nRecommended for web games"));
 		rvb->add_child(l);
+
+#ifdef GLFF_ENABLED
+		rshb->add_child(memnew(VSeparator));
+
+		rvb = memnew(VBoxContainer);
+		rvb->set_h_size_flags(SIZE_EXPAND_FILL);
+		rshb->add_child(rvb);
+		rs_button = memnew(CheckBox);
+		rs_button->set_button_group(rasterizer_button_group);
+		rs_button->set_text(TTR("OpenGL 1.2 (GLFF)"));
+		rs_button->set_meta("driver_name", "GLFF");
+		rvb->add_child(rs_button);
+		l = memnew(Label);
+		l->set_text(TTR("Lowest visual quality\nNo shader-based features\nFor GPUs without usable shader support"));
+		rvb->add_child(l);
+#endif
 
 		l = memnew(Label);
 		l->set_text(TTR("Renderer can be changed later, but scenes may need to be adjusted."));

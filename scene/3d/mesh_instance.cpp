@@ -104,7 +104,7 @@ void MeshInstance::_get_property_list(List<PropertyInfo> *p_list) const {
 
 	if (mesh.is_valid()) {
 		for (int i = 0; i < mesh->get_surface_count(); i++) {
-			p_list->push_back(PropertyInfo(Variant::OBJECT, vformat("%s/%d", PNAME("material"), i), PROPERTY_HINT_RESOURCE_TYPE, "ShaderMaterial,SpatialMaterial,ORMSpatialMaterial"));
+			p_list->push_back(PropertyInfo(Variant::OBJECT, vformat("%s/%d", PNAME("material"), i), PROPERTY_HINT_RESOURCE_TYPE, "ShaderMaterial,SpatialMaterial,ORMSpatialMaterial" MATERIAL_HINT_FIXED_FUNCTION));
 		}
 	}
 }
@@ -272,6 +272,8 @@ void MeshInstance::_initialize_skinning(bool p_force_reset, bool p_call_attach_s
 					if (software_skinning_flags & SoftwareSkinning::FLAG_TRANSFORM_NORMALS) {
 						ERR_CONTINUE(0 == (format & Mesh::ARRAY_FORMAT_NORMAL));
 						format &= ~Mesh::ARRAY_COMPRESS_NORMAL;
+						// _update_skinning() reads and writes normals/tangents as plain Vector3.
+						format &= ~Mesh::ARRAY_FLAG_USE_OCTAHEDRAL_COMPRESSION;
 
 						read_arrays[Mesh::ARRAY_NORMAL] = write_arrays[Mesh::ARRAY_NORMAL];
 

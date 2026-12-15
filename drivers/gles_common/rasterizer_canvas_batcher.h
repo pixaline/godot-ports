@@ -229,6 +229,9 @@ public:
 		RID RID_normal;
 		TileMode tile_mode;
 		BatchVector2 tex_pixel_size;
+		// UV extent of the content: below 1 only for textures padded to a
+		// power of two (GLES2 without NPOT support, see Texture::padded).
+		BatchVector2 uv_scale;
 		uint32_t flags;
 	};
 
@@ -566,6 +569,10 @@ protected:
 	// main functions called from the rasterizer canvas
 	void batch_constructor();
 	void batch_initialize();
+
+	// Vertices for the batch buffers, from rendering/batching/parameters/
+	// batch_buffer_size. A renderer may lower it by defining its own.
+	int batch_buffer_verts(int p_requested) const { return p_requested; }
 
 	void batch_canvas_begin();
 	void batch_canvas_end();
@@ -975,13 +982,24 @@ PREAMBLE(int)::_batch_find_or_create_tex(const RID &p_texture, const RID &p_norm
 			h = 1;
 		}
 
-		new_batch_tex.tex_pixel_size.x = 1.0 / w;
-		new_batch_tex.tex_pixel_size.y = 1.0 / h;
+		if (texture->padded) {
+			new_batch_tex.tex_pixel_size.x = 1.0 / texture->alloc_width;
+			new_batch_tex.tex_pixel_size.y = 1.0 / texture->alloc_height;
+			new_batch_tex.uv_scale.x = (float)w / texture->alloc_width;
+			new_batch_tex.uv_scale.y = (float)h / texture->alloc_height;
+		} else {
+			new_batch_tex.tex_pixel_size.x = 1.0 / w;
+			new_batch_tex.tex_pixel_size.y = 1.0 / h;
+			new_batch_tex.uv_scale.x = 1.0f;
+			new_batch_tex.uv_scale.y = 1.0f;
+		}
 		new_batch_tex.flags = texture->flags;
 	} else {
 		// maybe doesn't need doing...
 		new_batch_tex.tex_pixel_size.x = 1.0f;
 		new_batch_tex.tex_pixel_size.y = 1.0f;
+		new_batch_tex.uv_scale.x = 1.0f;
+		new_batch_tex.uv_scale.y = 1.0f;
 		new_batch_tex.flags = 0;
 	}
 
@@ -1079,7 +1097,7 @@ PREAMBLE(void)::batch_initialize() {
 	// The sweet spot on my desktop for cache is actually smaller than the max, and this
 	// is the default. This saves memory too so we will use it for now, needs testing to see whether this varies according
 	// to device / platform.
-	int batch_buffer_num_verts_requested = GLOBAL_GET("rendering/batching/parameters/batch_buffer_size");
+	int batch_buffer_num_verts_requested = get_this()->batch_buffer_verts(GLOBAL_GET("rendering/batching/parameters/batch_buffer_size"));
 
 	// override the use_batching setting in the editor
 	// (note that if the editor can't start, you can't change the use_batching project setting!)
@@ -2118,8 +2136,9 @@ bool C_PREAMBLE::_prefill_rect(RasterizerCanvas::Item::CommandRect *rect, FillSt
 			src_max.y -= uv_epsilon;
 		}
 	} else {
+		const BatchTex &whole_tex = bdata.batch_textures[r_fill_state.batch_tex_id];
 		src_min = Vector2(0, 0);
-		src_max = Vector2(1, 1);
+		src_max = Vector2(whole_tex.uv_scale.x, whole_tex.uv_scale.y);
 	}
 
 	// 10% faster calculating the max first
@@ -2525,8 +2544,9 @@ bool C_PREAMBLE::_prefill_multirect(RasterizerCanvas::Item::CommandMultiRect *mr
 					src_max.y -= uv_epsilon;
 				}
 			} else {
+				const BatchTex &whole_tex = bdata.batch_textures[r_fill_state.batch_tex_id];
 				src_min = Vector2(0, 0);
-				src_max = Vector2(1, 1);
+				src_max = Vector2(whole_tex.uv_scale.x, whole_tex.uv_scale.y);
 			}
 
 			// 10% faster calculating the max first

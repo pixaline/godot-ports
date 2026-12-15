@@ -38,6 +38,14 @@
 #include "servers/visual/shader_language.h"
 #include "servers/visual_server.h"
 
+// Appended to 3D material property hints, so FixedFunctionMaterial can be
+// picked in the inspector in builds with the GLFF renderer (glff=yes).
+#ifdef GLFF_ENABLED
+#define MATERIAL_HINT_FIXED_FUNCTION ",FixedFunctionMaterial"
+#else
+#define MATERIAL_HINT_FIXED_FUNCTION ""
+#endif
+
 class Material : public Resource {
 	GDCLASS(Material, Resource);
 	RES_BASE_EXTENSION("material")

@@ -171,6 +171,13 @@ private:
 
 	static ShaderGLES2 *active;
 
+public:
+	// Compile with #version 110 (set by RasterizerStorageGLES2::initialize()
+	// for drivers whose GLSL version is below 1.20).
+	static bool use_glsl_110;
+
+private:
+
 	int max_image_units;
 
 	Map<StringName, Pair<ShaderLanguage::DataType, Vector<ShaderLanguage::ConstantNode::Value>>> uniform_values;

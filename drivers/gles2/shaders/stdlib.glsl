@@ -378,7 +378,9 @@ highp mat4 inverse(highp mat4 m) {
 
 #endif
 
-#ifndef USE_GLES_OVER_GL
+// transpose() and outerProduct() are GLSL 1.20 built-ins: polyfill them for
+// GLSL ES 1.00 and desktop GLSL 1.10.
+#if !defined(USE_GLES_OVER_GL) || defined(USE_GLSL_110)
 
 #if defined(TRANSPOSE_USED)
 

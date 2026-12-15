@@ -35,6 +35,9 @@
 #include "detect_prime.h"
 #include "drivers/gles2/rasterizer_gles2.h"
 #include "drivers/gles3/rasterizer_gles3.h"
+#ifdef GLFF_ENABLED
+#include "drivers/glff/rasterizer_glff.h"
+#endif
 #include "key_mapping_x11.h"
 #include "main/main.h"
 #include "servers/visual/visual_server_raster.h"
@@ -388,6 +391,13 @@ Error OS_X11::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 	if (p_video_driver == VIDEO_DRIVER_GLES2) {
 		opengl_api_type = ContextGL_X11::GLES_2_0_COMPATIBLE;
 	}
+#ifdef GLFF_ENABLED
+	const bool fallback_to_glff = GLOBAL_GET("rendering/quality/driver/fallback_to_glff");
+	if (p_video_driver == VIDEO_DRIVER_GLFF) {
+		// GLFF uses the same legacy (compatibility) context as GLES2.
+		opengl_api_type = ContextGL_X11::GLES_2_0_COMPATIBLE;
+	}
+#endif
 
 	bool editor = Engine::get_singleton()->is_editor_hint();
 	bool gl_initialization_error = false;
@@ -434,11 +444,41 @@ Error OS_X11::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 		}
 
 		if (opengl_api_type == ContextGL_X11::GLES_2_0_COMPATIBLE) {
+#ifdef GLFF_ENABLED
+			if (p_video_driver == VIDEO_DRIVER_GLFF) {
+				if (RasterizerGLFF::is_viable() == OK) {
+					RasterizerGLFF::register_config();
+					RasterizerGLFF::make_current();
+				} else {
+					gl_initialization_error = true;
+				}
+				break;
+			}
+#endif
 			if (RasterizerGLES2::is_viable() == OK) {
+#ifdef GLFF_ENABLED
+				String reason;
+				if (fallback_to_glff && RasterizerGLFF::is_gles2_unsuitable(reason) && RasterizerGLFF::is_viable() == OK) {
+					print_line("Using the GLFF (OpenGL 1.2) renderer instead of GLES2: " + reason + ".");
+					p_video_driver = VIDEO_DRIVER_GLFF;
+					RasterizerGLFF::register_config();
+					RasterizerGLFF::make_current();
+					break;
+				}
+#endif
 				RasterizerGLES2::register_config();
 				RasterizerGLES2::make_current();
 				break;
 			} else {
+#ifdef GLFF_ENABLED
+				if (fallback_to_glff && RasterizerGLFF::is_viable() == OK) {
+					print_line("GLES2 is not supported by this GPU/driver, using the GLFF (OpenGL 1.2) renderer.");
+					p_video_driver = VIDEO_DRIVER_GLFF;
+					RasterizerGLFF::register_config();
+					RasterizerGLFF::make_current();
+					break;
+				}
+#endif
 				gl_initialization_error = true;
 				break;
 			}

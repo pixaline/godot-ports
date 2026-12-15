@@ -95,6 +95,10 @@ public:
 		bool support_write_depth;
 		bool support_half_float_vertices;
 		bool support_npot_repeat_mipmap;
+		// False on GL 1.x drivers without ARB_texture_non_power_of_two, which
+		// reject non-power-of-two textures outright: those get padded (see
+		// Texture::padded and RenderTarget::alloc_width).
+		bool support_npot;
 		bool support_depth_texture;
 		bool support_depth_cubemaps;
 
@@ -272,6 +276,18 @@ public:
 		int mipmaps;
 
 		bool resize_to_po2;
+		// The texture was padded (not stretched) to a power of two: content
+		// fills only width/alloc_width x height/alloc_height of it, at the
+		// origin. Only happens without config.support_npot.
+		bool padded;
+
+		// Converts texel coordinates to UVs, and the UV extent of the content.
+		_FORCE_INLINE_ Size2 get_texpixel_size() const {
+			return padded ? Size2(1.0 / alloc_width, 1.0 / alloc_height) : Size2(1.0 / width, 1.0 / height);
+		}
+		_FORCE_INLINE_ Size2 get_uv_scale() const {
+			return padded ? Size2((float)width / alloc_width, (float)height / alloc_height) : Size2(1, 1);
+		}
 
 		bool active;
 		GLenum tex_id;
@@ -309,6 +325,7 @@ public:
 				compressed(false),
 				mipmaps(0),
 				resize_to_po2(false),
+				padded(false),
 				active(false),
 				tex_id(0),
 				stored_cube_sides(0),
@@ -1247,6 +1264,9 @@ public:
 		} external;
 
 		int x, y, width, height;
+		// Size of the GL storage: width/height, or the next powers of two
+		// without config.support_npot (see Texture::padded).
+		int alloc_width, alloc_height;
 
 		bool flags[RENDER_TARGET_FLAG_MAX];
 
@@ -1274,6 +1294,8 @@ public:
 				y(0),
 				width(0),
 				height(0),
+				alloc_width(0),
+				alloc_height(0),
 				used_in_frame(false),
 				msaa(VS::VIEWPORT_MSAA_DISABLED),
 				use_fxaa(false),

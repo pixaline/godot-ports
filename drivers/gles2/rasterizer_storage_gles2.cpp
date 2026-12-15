@@ -583,18 +583,23 @@ void RasterizerStorageGLES2::texture_allocate(RID p_texture, int p_width, int p_
 		texture->alloc_width = texture->width;
 		texture->alloc_height = texture->height;
 		texture->resize_to_po2 = false;
+		texture->padded = false;
 		if (!config.support_npot_repeat_mipmap) {
 			int po2_width = next_power_of_2(p_width);
 			int po2_height = next_power_of_2(p_height);
 
 			bool is_po2 = p_width == po2_width && p_height == po2_height;
 
-			if (!is_po2 && (p_flags & VS::TEXTURE_FLAG_REPEAT || p_flags & VS::TEXTURE_FLAG_MIPMAPS)) {
-				if (p_flags & VS::TEXTURE_FLAG_USED_FOR_STREAMING) {
+			// Without any NPOT support, every NPOT texture needs a power-of-two
+			// store; texture_set_data() pads (rather than stretches) those that
+			// don't repeat or mipmap.
+			if (!is_po2 && (p_flags & VS::TEXTURE_FLAG_REPEAT || p_flags & VS::TEXTURE_FLAG_MIPMAPS || !config.support_npot)) {
+				if (p_flags & VS::TEXTURE_FLAG_USED_FOR_STREAMING && (p_flags & (VS::TEXTURE_FLAG_REPEAT | VS::TEXTURE_FLAG_MIPMAPS))) {
 					//not supported
 					ERR_PRINT("Streaming texture for non power of 2 or has mipmaps on this hardware: " + texture->path + "'. Mipmaps and repeat disabled.");
 					texture->flags &= ~(VS::TEXTURE_FLAG_REPEAT | VS::TEXTURE_FLAG_MIPMAPS);
-				} else {
+				}
+				if (!(p_flags & VS::TEXTURE_FLAG_USED_FOR_STREAMING) || !config.support_npot) {
 					texture->alloc_height = po2_height;
 					texture->alloc_width = po2_width;
 					texture->resize_to_po2 = true;
@@ -665,14 +670,25 @@ void RasterizerStorageGLES2::texture_set_data(RID p_texture, const Ref<Image> &p
 	Ref<Image> img = _get_gl_image_and_format(p_image, p_image->get_format(), texture->flags, real_format, format, internal_format, type, compressed, texture->resize_to_po2);
 
 	if (texture->resize_to_po2) {
-		if (p_image->is_compressed()) {
-			ERR_PRINT("Texture '" + texture->path + "' is required to be a power of 2 because it uses either mipmaps or repeat, so it was decompressed. This will hurt performance and memory usage.");
-		}
-
 		if (img == p_image) {
 			img = img->duplicate();
 		}
-		img->resize_to_po2(false, texture->flags & VS::TEXTURE_FLAG_FILTER ? Image::INTERPOLATE_BILINEAR : Image::INTERPOLATE_NEAREST);
+		if (texture->flags & (VS::TEXTURE_FLAG_REPEAT | VS::TEXTURE_FLAG_MIPMAPS) || config.support_npot) {
+			if (p_image->is_compressed()) {
+				ERR_PRINT("Texture '" + texture->path + "' is required to be a power of 2 because it uses either mipmaps or repeat, so it was decompressed. This will hurt performance and memory usage.");
+			}
+			img->resize_to_po2(false, texture->flags & VS::TEXTURE_FLAG_FILTER ? Image::INTERPOLATE_BILINEAR : Image::INTERPOLATE_NEAREST);
+		} else {
+			// No NPOT support at all (see texture_allocate()): pad with blank
+			// space instead of resampling. Cheaper (font glyph pages hit this
+			// constantly), and texel coordinates stay unscaled at the origin.
+			if (img->is_compressed()) {
+				img->decompress();
+			}
+			img->clear_mipmaps();
+			img->crop(texture->alloc_width, texture->alloc_height);
+			texture->padded = true;
+		}
 	}
 
 	if (config.shrink_textures_x2 && (p_image->has_mipmaps() || !p_image->is_compressed()) && !(texture->flags & VS::TEXTURE_FLAG_USED_FOR_STREAMING)) {
@@ -844,6 +860,10 @@ Ref<Image> RasterizerStorageGLES2::texture_get_data(RID p_texture, int p_layer) 
 	data.resize(data_size);
 
 	Image *img = memnew(Image(texture->alloc_width, texture->alloc_height, texture->mipmaps > 1, real_format, data));
+
+	if (texture->padded) {
+		img->crop(texture->width, texture->height);
+	}
 
 	return Ref<Image>(img);
 #else
@@ -5092,6 +5112,16 @@ void RasterizerStorageGLES2::_render_target_allocate(RenderTarget *rt) {
 		rt->height = MIN(rt->height, config.max_viewport_dimensions[1]);
 	}
 
+	// Without NPOT support, allocate power-of-two storage: content then
+	// covers width/alloc_width x height/alloc_height of it (the texture is
+	// marked padded so canvas drawing samples only that part).
+	rt->alloc_width = rt->width;
+	rt->alloc_height = rt->height;
+	if (!config.support_npot) {
+		rt->alloc_width = next_power_of_2(rt->width);
+		rt->alloc_height = next_power_of_2(rt->height);
+	}
+
 	GLuint color_internal_format;
 	GLuint color_format;
 	GLuint color_type = GL_UNSIGNED_BYTE;
@@ -5132,7 +5162,7 @@ void RasterizerStorageGLES2::_render_target_allocate(RenderTarget *rt) {
 		glGenTextures(1, &rt->color);
 		glBindTexture(GL_TEXTURE_2D, rt->color);
 
-		glTexImage2D(GL_TEXTURE_2D, 0, color_internal_format, rt->width, rt->height, 0, color_format, color_type, nullptr);
+		glTexImage2D(GL_TEXTURE_2D, 0, color_internal_format, rt->alloc_width, rt->alloc_height, 0, color_format, color_type, nullptr);
 
 		if (texture->flags & VS::TEXTURE_FLAG_FILTER) {
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -5152,7 +5182,7 @@ void RasterizerStorageGLES2::_render_target_allocate(RenderTarget *rt) {
 		if (config.support_depth_texture) {
 			glGenTextures(1, &rt->depth);
 			glBindTexture(GL_TEXTURE_2D, rt->depth);
-			glTexImage2D(GL_TEXTURE_2D, 0, config.depth_internalformat, rt->width, rt->height, 0, GL_DEPTH_COMPONENT, config.depth_type, nullptr);
+			glTexImage2D(GL_TEXTURE_2D, 0, config.depth_internalformat, rt->alloc_width, rt->alloc_height, 0, GL_DEPTH_COMPONENT, config.depth_type, nullptr);
 
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
 			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -5164,7 +5194,7 @@ void RasterizerStorageGLES2::_render_target_allocate(RenderTarget *rt) {
 			glGenRenderbuffers(1, &rt->depth);
 			glBindRenderbuffer(GL_RENDERBUFFER, rt->depth);
 
-			glRenderbufferStorage(GL_RENDERBUFFER, config.depth_buffer_internalformat, rt->width, rt->height);
+			glRenderbufferStorage(GL_RENDERBUFFER, config.depth_buffer_internalformat, rt->alloc_width, rt->alloc_height);
 
 			glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rt->depth);
 		}
@@ -5197,9 +5227,10 @@ void RasterizerStorageGLES2::_render_target_allocate(RenderTarget *rt) {
 		texture->gl_internal_format_cache = color_internal_format;
 		texture->tex_id = rt->color;
 		texture->width = rt->width;
-		texture->alloc_width = rt->width;
+		texture->alloc_width = rt->alloc_width;
 		texture->height = rt->height;
-		texture->alloc_height = rt->height;
+		texture->alloc_height = rt->alloc_height;
+		texture->padded = rt->alloc_width != rt->width || rt->alloc_height != rt->height;
 		texture->active = true;
 
 		texture_set_flags(rt->texture, texture->flags);
@@ -5296,9 +5327,9 @@ void RasterizerStorageGLES2::_render_target_allocate(RenderTarget *rt) {
 		glBindTexture(GL_TEXTURE_2D, rt->copy_screen_effect.color);
 
 		if (rt->flags[RasterizerStorage::RENDER_TARGET_TRANSPARENT]) {
-			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, rt->width, rt->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, rt->alloc_width, rt->alloc_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
 		} else {
-			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, rt->width, rt->height, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
+			glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, rt->alloc_width, rt->alloc_height, 0, GL_RGB, GL_UNSIGNED_BYTE, nullptr);
 		}
 
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -5324,8 +5355,9 @@ void RasterizerStorageGLES2::_render_target_allocate(RenderTarget *rt) {
 	if (!rt->flags[RasterizerStorage::RENDER_TARGET_NO_3D] && rt->width >= 2 && rt->height >= 2) {
 		for (int i = 0; i < 2; i++) {
 			ERR_FAIL_COND(rt->mip_maps[i].sizes.size());
-			int w = rt->width;
-			int h = rt->height;
+			// Power-of-two sizes when padding, so every mip level stays one.
+			int w = rt->alloc_width;
+			int h = rt->alloc_height;
 
 			if (i > 0) {
 				w >>= 1;
@@ -6342,11 +6374,23 @@ void RasterizerStorageGLES2::initialize() {
 	config.support_npot_repeat_mipmap = config.extensions.has("GL_ARB_texture_non_power_of_two");
 	config.depth_buffer_internalformat = GL_DEPTH_COMPONENT24;
 #elif defined(GLES_OVER_GL)
+	{
+		// GL_SHADING_LANGUAGE_VERSION(_ARB): "1.10" on GL 1.5 drivers.
+		const char *glsl_version = (const char *)glGetString(0x8B8C);
+		int glsl_major = 0, glsl_minor = 0;
+		if (glsl_version && sscanf(glsl_version, "%d.%d", &glsl_major, &glsl_minor) == 2) {
+			ShaderGLES2::use_glsl_110 = glsl_major == 1 && glsl_minor < 20;
+		}
+		if (ShaderGLES2::use_glsl_110) {
+			print_verbose("GLES2: the driver only supports GLSL 1.10, compiling shaders with #version 110.");
+		}
+	}
 	config.float_texture_supported = true;
 	config.s3tc_supported = true;
 	config.pvrtc_supported = false;
 	config.etc1_supported = false;
 	config.support_npot_repeat_mipmap = true;
+	config.support_npot = true;
 	config.depth_buffer_internalformat = GL_DEPTH_COMPONENT24;
 #else
 	config.float_texture_supported = config.extensions.has("GL_ARB_texture_float") || config.extensions.has("GL_OES_texture_float");
@@ -6354,6 +6398,8 @@ void RasterizerStorageGLES2::initialize() {
 	config.etc1_supported = config.extensions.has("GL_OES_compressed_ETC1_RGB8_texture") || config.extensions.has("WEBGL_compressed_texture_etc1");
 	config.pvrtc_supported = config.extensions.has("GL_IMG_texture_compression_pvrtc") || config.extensions.has("WEBGL_compressed_texture_pvrtc");
 	config.support_npot_repeat_mipmap = config.extensions.has("GL_OES_texture_npot");
+	// GLES 2.0 always supports clamped, non-mipmapped NPOT textures.
+	config.support_npot = true;
 
 	// If the desktop build is using S3TC, and you export / run from the IDE for android, if the device supports
 	// S3TC it will crash trying to load these textures, as they are not exported in the APK. This is a simple way

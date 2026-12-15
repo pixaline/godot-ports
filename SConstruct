@@ -132,6 +132,7 @@ opts.Add(BoolVariable("deprecated", "Enable deprecated features", True))
 opts.Add(BoolVariable("minizip", "Enable ZIP archive support using minizip", True))
 opts.Add(BoolVariable("xaudio2", "Enable the XAudio2 audio driver", False))
 opts.Add(BoolVariable("gles3", "Build the GLES3 renderer (platforms may force this off when unsupported)", True))
+opts.Add(BoolVariable("glff", "Build the OpenGL 1.2 fixed-function renderer (GLFF), also used as a fallback for GPUs that can't run GLES2 in hardware", False))
 opts.Add(BoolVariable("disable_exceptions", "Force disabling exception handling code", True))
 opts.Add("custom_modules", "A list of comma-separated directory paths containing custom modules to build.", "")
 opts.Add(BoolVariable("custom_modules_recursive", "Detect custom modules recursively for each specified path.", True))
@@ -470,6 +471,8 @@ if selected_platform in platform_list:
 
     if not env["gles3"]:
         env.Append(CPPDEFINES=["GLES3_DISABLED"])
+    if env["glff"]:
+        env.Append(CPPDEFINES=["GLFF_ENABLED"])
 
     # Needs to happen after configure to handle "auto".
     if env["lto"] != "none":

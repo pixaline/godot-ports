@@ -999,6 +999,36 @@ public:
 	virtual void instance_geometry_set_material_override(RID p_instance, RID p_material) = 0;
 	virtual void instance_geometry_set_material_overlay(RID p_instance, RID p_material) = 0;
 
+#ifdef GLFF_ENABLED
+	// Stencil shadow volume settings used internally by the GLFF renderer
+	// (drivers/glff). Every instance and light uses the first value of each;
+	// they aren't exposed through the VisualServer or node API.
+	enum ShadowGeometrySource {
+		SHADOW_GEOMETRY_SOURCE_RENDER_MESH,
+		SHADOW_GEOMETRY_SOURCE_LOD_PROXY,
+		SHADOW_GEOMETRY_SOURCE_BILLBOARD_DISC,
+	};
+	enum ShadowSilhouetteAlgorithm {
+		SHADOW_SILHOUETTE_ALGORITHM_FULL,
+		SHADOW_SILHOUETTE_ALGORITHM_NORMAL_CONE,
+		SHADOW_SILHOUETTE_ALGORITHM_RING_SEGMENT,
+	};
+	enum ShadowTemporalCache {
+		SHADOW_TEMPORAL_CACHE_NONE,
+		SHADOW_TEMPORAL_CACHE_DIRECTION_QUANTIZED,
+		SHADOW_TEMPORAL_CACHE_TEMPORAL_COHERENCE,
+	};
+	enum ShadowRelightInclusion {
+		SHADOW_RELIGHT_INCLUSION_DYNAMIC,
+		SHADOW_RELIGHT_INCLUSION_ALWAYS,
+		SHADOW_RELIGHT_INCLUSION_NEVER,
+	};
+	enum ShadowRelightMode {
+		SHADOW_RELIGHT_MODE_ADDITIVE,
+		SHADOW_RELIGHT_MODE_SUBTRACTIVE,
+	};
+#endif
+
 	/* CANVAS (2D) */
 
 	virtual RID canvas_create() = 0;

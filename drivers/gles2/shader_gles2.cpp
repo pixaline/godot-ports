@@ -57,6 +57,7 @@
 #endif
 
 ShaderGLES2 *ShaderGLES2::active = nullptr;
+bool ShaderGLES2::use_glsl_110 = false;
 
 //#define DEBUG_SHADER
 
@@ -168,7 +169,15 @@ ShaderGLES2::Version *ShaderGLES2::get_current_version() {
 	Vector<const char *> strings;
 
 #ifdef GLES_OVER_GL
-	strings.push_back("#version 120\n");
+	if (use_glsl_110) {
+		// OpenGL 1.5 drivers with ARB_shading_language_100 (e.g. Mac OS X
+		// 10.4's) only accept GLSL 1.10; stdlib.glsl polyfills the 1.20
+		// built-ins for USE_GLSL_110.
+		strings.push_back("#version 110\n");
+		strings.push_back("#define USE_GLSL_110\n");
+	} else {
+		strings.push_back("#version 120\n");
+	}
 	strings.push_back("#define USE_GLES_OVER_GL\n");
 #else
 	strings.push_back("#version 100\n");

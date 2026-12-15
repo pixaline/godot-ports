@@ -1162,12 +1162,53 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	OS::get_singleton()->set_cmdline(execpath, main_args);
 
 	GLOBAL_DEF_RST("rendering/quality/driver/driver_name", "GLES3");
+#ifdef GLFF_ENABLED
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/driver/driver_name", PropertyInfo(Variant::STRING, "rendering/quality/driver/driver_name", PROPERTY_HINT_ENUM, "GLES2,GLES3,GLFF"));
+#else
 	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/driver/driver_name", PropertyInfo(Variant::STRING, "rendering/quality/driver/driver_name", PROPERTY_HINT_ENUM, "GLES2,GLES3"));
+#endif
 	if (video_driver == "") {
 		video_driver = GLOBAL_GET("rendering/quality/driver/driver_name");
 	}
 
 	GLOBAL_DEF("rendering/quality/driver/fallback_to_gles2", false);
+
+#ifdef GLFF_ENABLED
+	// Use GLFF when GLES2 isn't supported, or when the GPU would run GLES2's
+	// shaders in software (see RasterizerGLFF::is_gles2_unsuitable()).
+	GLOBAL_DEF("rendering/quality/driver/fallback_to_glff", true);
+
+	// GLFF (OpenGL 1.2 fixed function): which GPU feature tier
+	// FixedFunctionMaterial is authored for. The renderer still caps it to
+	// what the running GPU supports.
+	// (Enum labels can't contain commas: they separate the entries.)
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/target_gpu", 2);
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/target_gpu", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/target_gpu", PROPERTY_HINT_ENUM, "Rage Pro (no multitexture),Rage 128 (multitexture; no Dot3),RV250 / GeForce2 MX and newer (full)"));
+
+	// The renderer's own settings, defined here too so they're listed in
+	// the Project Settings whatever driver the editor runs on (GLFF only
+	// reads them when it starts). Defaults must match the GLOBAL_DEFs in
+	// drivers/glff.
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/use_vertex_buffers", true);
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/use_framebuffer_objects", true);
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/use_npot_textures", true);
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/upload_textures_on_first_use", 2);
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/upload_textures_on_first_use", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/upload_textures_on_first_use", PROPERTY_HINT_ENUM, "Off,On,Automatic"));
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/max_texture_size", -1);
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/max_texture_size", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/max_texture_size", PROPERTY_HINT_ENUM, "Automatic:-1,GPU Limit:0,256:256,512:512,1024:1024,2048:2048"));
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/16_bit_textures", 2);
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/16_bit_textures", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/16_bit_textures", PROPERTY_HINT_ENUM, "Off,3D Only,Automatic,All"));
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/normal_maps", true);
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/single_pass_lightmap_emission", true);
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/height_fog", true);
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/sky_reflections", true);
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/reflection_probes", true);
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/glow_framebuffers", true);
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/instance_batching", true);
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/shadow_maps", true);
+	GLOBAL_DEF("rendering/quality/gl_fixed_function/shadow_map_size", 1024);
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/shadow_map_size", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/shadow_map_size", PROPERTY_HINT_ENUM, "512:512,1024:1024,2048:2048"));
+#endif
 
 	// Assigning here, to be sure that it appears in docs
 	GLOBAL_DEF("rendering/2d/options/use_nvidia_rect_flicker_workaround", false);
