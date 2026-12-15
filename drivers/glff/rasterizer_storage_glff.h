@@ -226,11 +226,14 @@ public:
 	bool _texture_upload_compressed(Texture *p_texture, const Ref<Image> &p_image, int p_level);
 	Ref<Image> _texture_fit_to_limit(const Texture *p_texture, const Ref<Image> &p_image) const;
 	void _texture_upload(Texture *p_texture, const Ref<Image> &p_image, int p_level);
-	Ref<Image> _texture_read_back(Texture *p_texture) const;
+	Ref<Image> _texture_read_back(Texture *p_texture, bool p_logical_size = true) const;
 	// The texture's level 0 at its logical size: the kept image if there is
 	// one (not uploaded yet, or keep_original), else read back from GL
 	// (RGBA8; resized or 16-bit storage comes back at that quality).
-	Ref<Image> texture_cpu_image(Texture *p_texture) const;
+	// p_logical_size false: as stored, no larger than the logical size
+	// (a texture cut at export or by the size limit isn't scaled back up;
+	// for callers that only need a small copy, like the sky's reflections).
+	Ref<Image> texture_cpu_image(Texture *p_texture, bool p_logical_size = true) const;
 	static RasterizerStorageGLFF *singleton;
 	// GL_ARB_texture_non_power_of_two: textures and render targets are
 	// stored at their real size, no padding or resizing.

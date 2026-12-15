@@ -4679,7 +4679,9 @@ static Color _sky_average(RasterizerStorageGLFF *p_storage, RasterizerStorageGLF
 	if (tex) {
 		tex = tex->get_ptr();
 	}
-	Ref<Image> img = tex ? p_storage->texture_cpu_image(tex) : Ref<Image>();
+	// As stored: an export-cut panorama scaled back up to its logical size
+	// was an 8 MB image per copy (2048x1024 RGBA) for a few averages.
+	Ref<Image> img = tex ? p_storage->texture_cpu_image(tex, false) : Ref<Image>();
 	if (img.is_null() || img->empty()) {
 		return p_sky->average;
 	}
@@ -4835,7 +4837,7 @@ static GLuint _sky_reflection_cube(RasterizerStorageGLFF *p_storage, RasterizerS
 	if (tex) {
 		tex = tex->get_ptr();
 	}
-	Ref<Image> pano_src = tex ? p_storage->texture_cpu_image(tex) : Ref<Image>();
+	Ref<Image> pano_src = tex ? p_storage->texture_cpu_image(tex, false) : Ref<Image>(); // as stored, see _sky_average()
 	if (pano_src.is_null() || pano_src->empty()) {
 		return p_sky->reflection_cube;
 	}
@@ -4923,7 +4925,8 @@ static GLuint _sky_reflection_sphere(RasterizerStorageGLFF *p_storage, Rasterize
 		if (tex) {
 			tex = tex->get_ptr();
 		}
-		Ref<Image> pano_src = tex ? p_storage->texture_cpu_image(tex) : Ref<Image>();
+		// As stored (see _sky_average()): it's shrunk to 256x128 below anyway.
+		Ref<Image> pano_src = tex ? p_storage->texture_cpu_image(tex, false) : Ref<Image>();
 		if (pano_src.is_valid() && !pano_src->empty()) {
 			Ref<Image> src = pano_src->duplicate();
 			if (src->is_compressed()) {

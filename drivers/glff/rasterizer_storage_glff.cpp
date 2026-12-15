@@ -713,7 +713,7 @@ void RasterizerStorageGLFF::texture_upload_pending(Texture *p_texture) {
 	}
 }
 
-Ref<Image> RasterizerStorageGLFF::_texture_read_back(Texture *p_texture) const {
+Ref<Image> RasterizerStorageGLFF::_texture_read_back(Texture *p_texture, bool p_logical_size) const {
 	if (!p_texture->tex_id || !p_texture->gl_storage_allocated || p_texture->width <= 0 || p_texture->height <= 0) {
 		return Ref<Image>();
 	}
@@ -732,17 +732,19 @@ Ref<Image> RasterizerStorageGLFF::_texture_read_back(Texture *p_texture) const {
 	img->create(aw, ah, false, Image::FORMAT_RGBA8, data);
 	if (p_texture->gl_resized_pot) {
 		// Resized, or top mip levels dropped: back to the logical size.
-		img->resize(p_texture->width, p_texture->height, Image::INTERPOLATE_BILINEAR);
+		if (p_logical_size) {
+			img->resize(p_texture->width, p_texture->height, Image::INTERPOLATE_BILINEAR);
+		}
 	} else if (aw != (int)p_texture->width || ah != (int)p_texture->height) {
 		img->crop(p_texture->width, p_texture->height); // padding
 	}
 	return img;
 }
 
-Ref<Image> RasterizerStorageGLFF::texture_cpu_image(Texture *p_texture) const {
+Ref<Image> RasterizerStorageGLFF::texture_cpu_image(Texture *p_texture, bool p_logical_size) const {
 	if (p_texture->cached_image.is_valid()) {
 		const Ref<Image> &kept = p_texture->cached_image;
-		if (kept->get_width() == (int)p_texture->width && kept->get_height() == (int)p_texture->height) {
+		if (!p_logical_size || (kept->get_width() == (int)p_texture->width && kept->get_height() == (int)p_texture->height)) {
 			return kept;
 		}
 		// Kept shrunk (_texture_fit_to_limit()): back to the logical size.
@@ -761,7 +763,7 @@ Ref<Image> RasterizerStorageGLFF::texture_cpu_image(Texture *p_texture) const {
 	if (p_texture->is_render_target) {
 		return Ref<Image>();
 	}
-	return _texture_read_back(p_texture);
+	return _texture_read_back(p_texture, p_logical_size);
 }
 
 void RasterizerStorageGLFF::_texture_upload(Texture *texture, const Ref<Image> &p_image, int p_level) {
