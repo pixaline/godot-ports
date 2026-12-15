@@ -226,6 +226,25 @@ static void _psp_memory_report(const char *p_when) {
 	print_line(vformat("  program (code, data, bss): %.2f MB", (double)(_end - __executable_start) / MB));
 	print_line(vformat("  heap: %.2f MB in use of %.2f MB arena (%.2f MB free in arena)",
 			(double)mi.uordblks / MB, (double)mi.arena / MB, (double)mi.fordblks / MB));
+	{
+		// The heap block libcglue reserved at the first sbrk isn't visible
+		// from mallinfo (arena is only what was taken so far): the real
+		// headroom is the largest block malloc can still return.
+		size_t lo = 0;
+		size_t hi = 64u << 20;
+		while (hi - lo > (16u << 10)) {
+			size_t mid = lo + (hi - lo) / 2;
+			// volatile: GCC drops a malloc/free pair whose result is unused.
+			void *volatile p = malloc(mid);
+			if (p) {
+				free(p);
+				lo = mid;
+			} else {
+				hi = mid;
+			}
+		}
+		print_line(vformat("  headroom: largest malloc possible %.2f MB", (double)lo / MB));
+	}
 	print_line(vformat("  kernel: %.2f MB free, largest block %.2f MB",
 			(double)sceKernelTotalFreeMemSize() / MB, (double)sceKernelMaxFreeMemSize() / MB));
 	print_line(vformat("  Godot allocations: %.2f MB now, %.2f MB peak; %d objects",
