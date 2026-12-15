@@ -5759,7 +5759,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 		// A Viewport framebuffer object without stencil can't take
 		// stencil shadows.
 		// (Shadow maps don't need stencil.)
-		primary_light_casts_shadow = light->shadow_enabled && (shadow_maps_enabled || (probe_render ? (!probe_in_fbo || probe_fbo_stencil) : storage->current_target_has_stencil()));
+		primary_light_casts_shadow = light->shadow_enabled && (shadow_maps_enabled || (stencil_shadows_enabled && (probe_render ? (!probe_in_fbo || probe_fbo_stencil) : storage->current_target_has_stencil())));
 		primary_light_relight_subtractive = light->shadow_relight_mode == VS::SHADOW_RELIGHT_MODE_SUBTRACTIVE;
 		primary_light_max_distance_casters = light->shadow_max_distance_casters;
 		primary_light_max_priority_casters = light->shadow_max_priority_casters;
@@ -6970,6 +6970,7 @@ void RasterizerSceneGLFF::initialize() {
 	shadow_maps_supported = ext && strstr(ext, "GL_ARB_depth_texture") && strstr(ext, "GL_ARB_shadow") && RasterizerStorageGLFF::fbo_supported && has_multitexture && max_texture_units >= 2;
 	bool shadow_maps_setting = GLOBAL_DEF("rendering/quality/gl_fixed_function/shadow_maps", true);
 	shadow_maps_enabled = shadow_maps_supported && shadow_maps_setting;
+	stencil_shadows_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/stencil_shadows", true);
 	shadow_map_size = GLOBAL_DEF("rendering/quality/gl_fixed_function/shadow_map_size", 1024);
 	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/shadow_map_size", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/shadow_map_size", PROPERTY_HINT_ENUM, "512:512,1024:1024,2048:2048"));
 	{

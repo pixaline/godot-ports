@@ -428,6 +428,10 @@ public:
 	// _render_shadow_map() in the .cpp.
 	bool shadow_maps_supported = false;
 	bool shadow_maps_enabled = false;
+	// Stencil shadow volumes where shadow maps aren't used: CPU-built
+	// silhouettes plus a relight pass, often the largest cost of a frame on
+	// slow CPUs (rendering/quality/gl_fixed_function/stencil_shadows).
+	bool stencil_shadows_enabled = true;
 	int shadow_map_size = 1024;
 	GLuint shadow_map_tex = 0;
 	GLuint shadow_map_fbo = 0;
