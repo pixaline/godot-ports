@@ -357,6 +357,7 @@ struct _PSPFrameTiming {
 		double cpu = (double)(frame_us - ge_us - vblank_us) / n;
 		print_line(vformat("PSP frames: %.1f fps, frame %.2f ms avg / %.2f ms max", 1000000.0 / avg, avg / 1000.0, (double)frame_max_us / 1000.0) +
 				vformat("; CPU %.2f ms, GE wait %.2f ms, vblank wait %.2f ms", cpu / 1000.0, (double)ge_us / n / 1000.0, (double)vblank_us / n / 1000.0));
+		print_line(vformat("  audio thread: %.1f%% of the CPU (mixing, effects, decoding)", (double)AudioDriverPSP::take_mix_us() * 100.0 / (double)frame_us));
 		print_line(vformat("  worst frame of last second: process %.2f ms, physics %.2f ms; physics steps/frame %.2f",
 				perf->get_monitor(Performance::TIME_PROCESS) * 1000.0, perf->get_monitor(Performance::TIME_PHYSICS_PROCESS) * 1000.0, (double)physics_steps / n));
 		print_line(vformat("  render (first draw to swap) %.2f ms, of which vertex conversion %.2f ms", (double)render_us / n / 1000.0, (double)convert_us / n / 1000.0));

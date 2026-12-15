@@ -31,6 +31,8 @@
 
 #include "audio_driver_psp.h"
 
+#include "core/os/os.h"
+
 #include "core/os/memory.h"
 
 #include <pspaudio.h>
@@ -59,6 +61,8 @@ Error AudioDriverPSP::init() {
 	return OK;
 }
 
+uint64_t AudioDriverPSP::mix_us = 0;
+
 void AudioDriverPSP::thread_func(void *p_udata) {
 	AudioDriverPSP *ad = (AudioDriverPSP *)p_udata;
 
@@ -70,9 +74,11 @@ void AudioDriverPSP::thread_func(void *p_udata) {
 
 		if (ad->active.is_set()) {
 			ad->lock();
+			uint64_t t0 = OS::get_singleton()->get_ticks_usec();
 			ad->start_counting_ticks();
 			ad->audio_server_process(BUFFER_FRAMES, ad->samples_in);
 			ad->stop_counting_ticks();
+			mix_us += OS::get_singleton()->get_ticks_usec() - t0;
 			ad->unlock();
 
 			for (int i = 0; i < BUFFER_FRAMES * CHANNELS; i++) {

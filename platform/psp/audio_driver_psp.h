@@ -60,6 +60,17 @@ class AudioDriverPSP : public AudioDriver {
 
 	static void thread_func(void *p_udata);
 
+	// Time spent mixing (audio_server_process) since the last call, for
+	// the verbose PSP report: the audio thread shares the one CPU.
+	static uint64_t mix_us;
+
+public:
+	static uint64_t take_mix_us() {
+		uint64_t us = mix_us;
+		mix_us = 0;
+		return us;
+	}
+
 public:
 	virtual const char *get_name() const { return "PSP"; }
 
