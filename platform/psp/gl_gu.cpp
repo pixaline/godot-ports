@@ -903,14 +903,15 @@ void apply_cull() {
 		sceGuDisable(GU_CULL_FACE);
 		return;
 	}
-	// The viewport flips Y (GE screen space runs top-down), which mirrors the
-	// winding: GL's counter-clockwise front faces are clockwise on the GE.
-	// If every mesh draws inside out, swap GU_CW and GU_CCW here.
+	// GL's winding maps straight onto the GE: the Y flip into GE screen space
+	// happens together with the viewport mapping, so the screen-space winding
+	// the GE tests is GL's. (Mapping CCW to GU_CW culled every front face:
+	// meshes drew inside out and single-sided ones, like floors, vanished.)
 	bool front_ccw = st.front_face == GL_CCW;
 	if (st.cull_mode == GL_FRONT) {
 		front_ccw = !front_ccw; // the GE only culls back faces
 	}
-	sceGuFrontFace(front_ccw ? GU_CW : GU_CCW);
+	sceGuFrontFace(front_ccw ? GU_CCW : GU_CW);
 	sceGuEnable(GU_CULL_FACE);
 }
 
