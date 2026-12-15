@@ -4063,6 +4063,8 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 // Not applied to MultiMesh: FixedFunctionMaterial combiners, next_pass,
 // Grow, emission textures, lightmaps and stencil shadows.
 static const int MM_BATCH_MAX_MESH_VERTICES = 64;
+// rendering/quality/gl_fixed_function/multimesh_batching, resolved at init.
+static bool _mm_batching_enabled = true;
 static const int MM_BATCH_MAX_VERTICES = 16384;
 static LocalVector<Vector3> _mm_vertices;
 static LocalVector<Vector3> _mm_normals;
@@ -4309,7 +4311,7 @@ static void _render_multimesh_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 		}
 		bool index32 = surface->vertex_count >= (1 << 16);
 
-		bool batch = surface->primitive == VS::PRIMITIVE_TRIANGLES && surface->vertex_count <= MM_BATCH_MAX_MESH_VERTICES && visible > 1;
+		bool batch = _mm_batching_enabled && surface->primitive == VS::PRIMITIVE_TRIANGLES && surface->vertex_count <= MM_BATCH_MAX_MESH_VERTICES && visible > 1;
 
 		if (batch) {
 			// World-space arrays, modelview stays the view matrix.
@@ -6984,6 +6986,21 @@ void RasterizerSceneGLFF::initialize() {
 	}
 	// Opaque mesh instances sharing a small mesh drawn as one batch.
 	instance_batching_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/instance_batching", true);
+	// MultiMesh batching (instances of a small mesh built into one
+	// world-space draw on the CPU) saves draw calls, which are expensive on
+	// PC drivers. Where draws are cheap and vertex buffers spare the CPU the
+	// vertices (the PSP's GE: ~1250 GridMap draws beat batching by 25%),
+	// drawing each instance from its buffer wins. Automatic: off with vertex
+	// buffers at 8 MB of video memory or less.
+	int mm_batching_setting = GLOBAL_DEF("rendering/quality/gl_fixed_function/multimesh_batching", 2);
+	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/multimesh_batching", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/multimesh_batching", PROPERTY_HINT_ENUM, "Off,On,Automatic"));
+	if (mm_batching_setting == 2) {
+		int vram_mb = RasterizerStorageGLFF::video_memory_mb;
+		_mm_batching_enabled = !(RasterizerStorageGLFF::vbo_enabled && vram_mb > 0 && vram_mb <= 8);
+	} else {
+		_mm_batching_enabled = mm_batching_setting != 0;
+	}
+	print_verbose(vformat("GLFF: MultiMesh batching %s%s.", _mm_batching_enabled ? "on" : "off", mm_batching_setting == 2 ? " (automatic)" : ""));
 	// Blurred, thresholded glow levels through framebuffer objects.
 	glow_fbo_enabled = GLOBAL_DEF("rendering/quality/gl_fixed_function/glow_framebuffers", true);
 	// Height fog costs a CPU pass over every drawn vertex while enabled.

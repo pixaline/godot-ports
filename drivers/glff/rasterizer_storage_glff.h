@@ -2427,6 +2427,8 @@ public:
 		GLFF_ARRAY_UV2,
 	};
 	static bool vbo_enabled;
+	// Video memory as the driver reports it (MB), 0 when unknown.
+	static int video_memory_mb;
 	static GLuint bound_array_buffer;
 	static GLuint bound_element_buffer;
 	static uint64_t vertex_mem_used;

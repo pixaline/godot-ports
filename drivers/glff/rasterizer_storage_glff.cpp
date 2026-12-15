@@ -146,8 +146,10 @@ static void _glff_load_extension_aliases(const char *p_ext, int p_major, int p_m
 	r_blend_minmax_subtract = r_blend_minmax_subtract && glad_glBlendEquation != (PFNGLBLENDEQUATIONPROC)_glff_blend_equation_noop;
 #else
 	// Linked directly (OS X SDK headers, Windows): only trust core versions,
-	// except on Apple where core and extension names share one dispatch.
-#ifndef __APPLE__
+	// except on Apple where core and extension names share one dispatch, and
+	// where the GL library exports the core names for its extensions
+	// (GLFF_DIRECT_EXTENSIONS: the PSP's gl_gu).
+#if !defined(__APPLE__) && !defined(GLFF_DIRECT_EXTENSIONS)
 	r_vbo = gl15;
 	r_blend_separate = gl14;
 	r_fog_coord = gl14;
@@ -170,6 +172,7 @@ RasterizerStorageGLFF::RenderInfo RasterizerStorageGLFF::render_info;
 RasterizerStorageGLFF::RenderInfo RasterizerStorageGLFF::render_info_final;
 uint64_t RasterizerStorageGLFF::texture_mem_used = 0;
 bool RasterizerStorageGLFF::vbo_enabled = false;
+int RasterizerStorageGLFF::video_memory_mb = 0;
 RasterizerStorageGLFF *RasterizerStorageGLFF::singleton = nullptr;
 bool RasterizerStorageGLFF::npot_supported = false;
 bool RasterizerStorageGLFF::blend_func_separate_supported = false;
@@ -2151,6 +2154,7 @@ void RasterizerStorageGLFF::initialize() {
 	ProjectSettings::get_singleton()->set_custom_property_info("rendering/quality/gl_fixed_function/16_bit_textures", PropertyInfo(Variant::INT, "rendering/quality/gl_fixed_function/16_bit_textures", PROPERTY_HINT_ENUM, "Off,3D Only,Automatic,All"));
 	{
 		int vram_mb = _glff_video_memory_mb((const char *)glGetString(GL_EXTENSIONS));
+		video_memory_mb = vram_mb;
 		int tier = GLOBAL_GET("rendering/quality/gl_fixed_function/target_gpu");
 		int auto_size = 0;
 		bool auto_16bit = false;
