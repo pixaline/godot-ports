@@ -81,9 +81,12 @@ enum {
 	SCR_H = 272,
 	BUF_W = 512,
 	FB_SIZE = BUF_W * SCR_H * 4,
+	// Three colour buffers (triple buffering) and a 16-bit depth buffer:
+	// 3 x 557 KB + 278 KB of the 2 MB. Textures live in main RAM.
 	VRAM_FB0 = 0,
 	VRAM_FB1 = FB_SIZE,
-	VRAM_ZB = FB_SIZE * 2,
+	VRAM_FB2 = FB_SIZE * 2,
+	VRAM_ZB = FB_SIZE * 3,
 	MAX_TEX_SIZE = 512,
 	MAX_TEX_LEVELS = 8,
 	GE_LIGHTS = 4,
@@ -344,6 +347,12 @@ GLGUFrameStats last_frame_stats; // the frame last swapped
 unsigned int frame_first_draw_us = 0; // 0: no draw yet this frame
 unsigned int draw_buffer_vram = VRAM_FB0;
 unsigned int disp_buffer_vram = VRAM_FB1;
+// Triple buffering: a finished frame is queued for the next vblank
+// (pending) and the next one is drawn into the third buffer, so a frame
+// that misses a vblank doesn't wait for the following one.
+const unsigned int NO_BUFFER = 0xFFFFFFFFu;
+unsigned int pending_buffer_vram = NO_BUFFER;
+unsigned int pending_vcount = 0; // vblank count when it was queued
 bool gu_ready = false;
 
 const char *gl_vendor = "Sony / Godot";
@@ -1746,6 +1755,7 @@ void gl_gu_init(unsigned int p_list_size) {
 
 	draw_buffer_vram = VRAM_FB0;
 	disp_buffer_vram = VRAM_FB1;
+	pending_buffer_vram = NO_BUFFER;
 	gu_ready = true;
 	sceGuStart(GU_DIRECT, display_list);
 }
@@ -1761,19 +1771,51 @@ void gl_gu_swap_buffers(int p_vsync) {
 	frame_first_draw_us = 0;
 	sceGuSync(GU_SYNC_FINISH, GU_SYNC_WHAT_DONE);
 	unsigned int t1 = sceKernelGetSystemTimeLow();
-	if (p_vsync) {
+
+	// The queued frame is on screen once a vblank has passed since.
+	if (pending_buffer_vram != NO_BUFFER && sceDisplayGetVcount() != pending_vcount) {
+		disp_buffer_vram = pending_buffer_vram;
+		pending_buffer_vram = NO_BUFFER;
+	}
+	// With vsync, don't run ahead of the display: if the last frame hasn't
+	// been shown yet, wait for it (a frame faster than a vblank interval).
+	if (p_vsync && pending_buffer_vram != NO_BUFFER) {
 		sceDisplayWaitVblankStart();
+		disp_buffer_vram = pending_buffer_vram;
+		pending_buffer_vram = NO_BUFFER;
 	}
 	frame_stats.ge_wait_us = t1 - t0;
 	frame_stats.vblank_wait_us = sceKernelGetSystemTimeLow() - t1;
 	last_frame_stats = frame_stats;
 	memset(&frame_stats, 0, sizeof(frame_stats));
-	sceGuSwapBuffers();
-	unsigned int t = draw_buffer_vram;
-	draw_buffer_vram = disp_buffer_vram;
-	disp_buffer_vram = t;
+
+	// Queue this frame for the next vblank. A queued frame not shown yet
+	// (vsync off) is replaced and its buffer becomes free.
+	unsigned int v0 = sceDisplayGetVcount();
+	sceDisplaySetFrameBuf((void *)(VRAM_BASE + draw_buffer_vram), BUF_W, PSP_DISPLAY_PIXEL_FORMAT_8888, PSP_DISPLAY_SETBUF_NEXTFRAME);
+	pending_buffer_vram = draw_buffer_vram;
+	pending_vcount = sceDisplayGetVcount();
+	if (pending_vcount != v0) {
+		// A vblank around the call: which buffer it latched is unknown.
+		// After the next one, this frame is on screen for certain.
+		sceDisplayWaitVblankStart();
+		disp_buffer_vram = pending_buffer_vram;
+		pending_buffer_vram = NO_BUFFER;
+	}
+
+	// Draw next into the buffer neither shown nor queued.
+	const unsigned int buffers[3] = { VRAM_FB0, VRAM_FB1, VRAM_FB2 };
+	for (int i = 0; i < 3; i++) {
+		if (buffers[i] != disp_buffer_vram && buffers[i] != pending_buffer_vram && buffers[i] != draw_buffer_vram) {
+			draw_buffer_vram = buffers[i];
+			break;
+		}
+	}
 	list_serial++;
 	sceGuStart(GU_DIRECT, display_list);
+	// sceGuDrawBuffer (not ...List) updates libgu's state, which sceGuStart()
+	// sends again on every list restart.
+	sceGuDrawBuffer(GU_PSM_8888, (void *)draw_buffer_vram, BUF_W);
 }
 
 void gl_gu_get_frame_stats(GLGUFrameStats *r_stats) {
