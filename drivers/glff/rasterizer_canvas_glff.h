@@ -41,6 +41,11 @@ class RasterizerSceneGLFF;
 // is purely an after-the-fact blend over the whole already-drawn scene.
 class RasterizerCanvasGLFF : public RasterizerCanvas, public RasterizerCanvasBatcher<RasterizerCanvasGLFF, RasterizerStorageGLFF> {
 public:
+	// The batcher's buffers are sized for PC 2D (16384 vertices, ~3 MB). At
+	// 8 MB of video memory or less (PSP) the default is capped at 2048
+	// vertices; a value set in the project is kept.
+	int batch_buffer_verts(int p_requested) const;
+
 	RasterizerStorageGLFF *storage;
 	RasterizerSceneGLFF *scene_render;
 

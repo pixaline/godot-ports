@@ -570,6 +570,10 @@ protected:
 	void batch_constructor();
 	void batch_initialize();
 
+	// Vertices for the batch buffers, from rendering/batching/parameters/
+	// batch_buffer_size. A renderer may lower it by defining its own.
+	int batch_buffer_verts(int p_requested) const { return p_requested; }
+
 	void batch_canvas_begin();
 	void batch_canvas_end();
 	void batch_canvas_render_items_begin(const Color &p_modulate, RasterizerCanvas::Light *p_light, const Transform2D &p_base_transform);
@@ -1093,7 +1097,7 @@ PREAMBLE(void)::batch_initialize() {
 	// The sweet spot on my desktop for cache is actually smaller than the max, and this
 	// is the default. This saves memory too so we will use it for now, needs testing to see whether this varies according
 	// to device / platform.
-	int batch_buffer_num_verts_requested = GLOBAL_GET("rendering/batching/parameters/batch_buffer_size");
+	int batch_buffer_num_verts_requested = get_this()->batch_buffer_verts(GLOBAL_GET("rendering/batching/parameters/batch_buffer_size"));
 
 	// override the use_batching setting in the editor
 	// (note that if the editor can't start, you can't change the use_batching project setting!)

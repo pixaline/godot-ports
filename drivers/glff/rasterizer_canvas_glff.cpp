@@ -2,6 +2,7 @@
 
 #include "core/local_vector.h"
 #include "core/os/os.h"
+#include "core/project_settings.h"
 #include "rasterizer_scene_glff.h"
 #include "rasterizer_storage_glff.h"
 
@@ -1177,4 +1178,14 @@ RasterizerCanvasGLFF::RasterizerCanvasGLFF() {
 }
 
 RasterizerCanvasGLFF::~RasterizerCanvasGLFF() {
+}
+
+int RasterizerCanvasGLFF::batch_buffer_verts(int p_requested) const {
+	const String name = "rendering/batching/parameters/batch_buffer_size";
+	int vram_mb = RasterizerStorageGLFF::video_memory_mb;
+	if (vram_mb > 0 && vram_mb <= 8 && p_requested > 2048 && ProjectSettings::get_singleton()->property_get_revert(name) == Variant(p_requested)) {
+		print_verbose(vformat("GLFF: 2D batch buffers %d vertices (default %d capped at 8 MB of video memory or less).", 2048, p_requested));
+		return 2048;
+	}
+	return p_requested;
 }
