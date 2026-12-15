@@ -1728,6 +1728,73 @@ GeCopy *ge_copy_for(const Layout &p_layout, int p_needed) {
 	return c;
 }
 
+// Where a draw's vertices come from on the GE: a buffer's contents directly
+// or a GE copy of them.
+struct GeSource {
+	const unsigned char *data = nullptr; // vertex 0
+	int stride = 0;
+	int vtype = 0;
+	unsigned int *used_serial = nullptr; // marked when the GE reads it
+};
+
+// Buffers interleaved in the GE's own order (UV, normal, position as
+// floats; GLFF lays out its vertex buffers that way) are drawn straight from
+// their contents, without a copy. The bytes before the position in each
+// vertex say which of UV (8) and normal (12) it holds; the arrays the draw
+// reads must be those.
+bool direct_source(const Layout &p_layout, int p_needed, GeSource &r_source) {
+	const ClientArray &va = st.vertex_array;
+	const ClientArray &na = st.normal_array;
+	const ClientArray &ta = st.texcoord_array;
+	if (!va.buffer || st.color_array.enabled || va.type != GL_FLOAT || va.size != 3 || va.stride < 12 || p_needed <= 0) {
+		return false;
+	}
+	if (st.lighting && st.color_material && st.color_material_mode != GL_AMBIENT_AND_DIFFUSE) {
+		return false; // see ge_copy_for()
+	}
+	int stride = va.stride;
+	int lead = stride - 12;
+	bool has_tex = lead == 8 || lead == 20;
+	bool has_normal = lead == 12 || lead == 20;
+	if ((lead != 0 && !has_tex && !has_normal) || va.offset < (uintptr_t)lead) {
+		return false;
+	}
+	uintptr_t base = va.offset - lead;
+	if ((base & 3) || (stride & 3)) {
+		return false;
+	}
+	if (p_layout.tex && !(has_tex && ta.enabled && ta.buffer == va.buffer && ta.type == GL_FLOAT && ta.size == 2 && ta.stride == stride && ta.offset == base)) {
+		return false;
+	}
+	if (p_layout.normal && !(has_normal && na.enabled && na.buffer == va.buffer && na.type == GL_FLOAT && na.stride == stride && na.offset == base + (has_tex ? 8 : 0))) {
+		return false;
+	}
+	Buffer *b = buffer_get(va.buffer);
+	if (!b || !b->data || base + (uintptr_t)stride * (uintptr_t)p_needed > (uintptr_t)b->size) {
+		return false;
+	}
+	r_source.data = b->data + base;
+	r_source.stride = stride;
+	r_source.vtype = GU_VERTEX_32BITF | GU_TRANSFORM_3D | (has_tex ? GU_TEXTURE_32BITF : 0) | (has_normal ? GU_NORMAL_32BITF : 0);
+	r_source.used_serial = &b->used_serial;
+	return true;
+}
+
+bool ge_source_for(const Layout &p_layout, int p_needed, GeSource &r_source) {
+	if (direct_source(p_layout, p_needed, r_source)) {
+		return true;
+	}
+	GeCopy *c = ge_copy_for(p_layout, p_needed);
+	if (!c) {
+		return false;
+	}
+	r_source.data = c->data;
+	r_source.stride = c->stride;
+	r_source.vtype = c->vtype;
+	r_source.used_serial = &c->used_serial;
+	return true;
+}
+
 // A vertex without a colour gets the material ambient colour, unlit or as
 // the colour material's source when lit: set it to the draw's colour where
 // GL would use the current colour.
@@ -1737,14 +1804,14 @@ void apply_constant_color(unsigned int p_color) {
 	}
 }
 
-void draw_from_copy(GLenum p_mode, GeCopy *p_copy, unsigned int p_color, int p_index_type, int p_count, const void *p_indices, int p_first) {
+void draw_from_source(GLenum p_mode, const GeSource &p_source, unsigned int p_color, int p_index_type, int p_count, const void *p_indices, int p_first) {
 	unsigned int c0 = sceKernelGetSystemTimeLow();
 	if (!frame_first_draw_us) {
 		frame_first_draw_us = c0 | 1;
 	}
 	apply_constant_color(p_color);
-	p_copy->used_serial = list_serial;
-	sceGuDrawArray(gu_primitive(p_mode), p_copy->vtype | p_index_type, p_count, p_indices, p_copy->data + (size_t)p_first * p_copy->stride);
+	*p_source.used_serial = list_serial;
+	sceGuDrawArray(gu_primitive(p_mode), p_source.vtype | p_index_type, p_count, p_indices, p_source.data + (size_t)p_first * p_source.stride);
 	frame_stats.draws++;
 	frame_stats.cached_draws++;
 }
@@ -1753,11 +1820,11 @@ bool draw_cached_arrays(GLenum p_mode, const Layout &p_layout, unsigned int p_co
 	if (p_mode == GL_QUADS || p_mode == GL_LINE_LOOP || p_count > MAX_VERTS_PER_DRAW) {
 		return false;
 	}
-	GeCopy *c = ge_copy_for(p_layout, p_first + p_count);
-	if (!c) {
+	GeSource source;
+	if (!ge_source_for(p_layout, p_first + p_count, source)) {
 		return false;
 	}
-	draw_from_copy(p_mode, c, p_color, 0, p_count, nullptr, p_first);
+	draw_from_source(p_mode, source, p_color, 0, p_count, nullptr, p_first);
 	return true;
 }
 
@@ -1767,19 +1834,19 @@ bool draw_cached_elements(GLenum p_mode, const Layout &p_layout, unsigned int p_
 	if (p_mode == GL_QUADS || p_mode == GL_LINE_LOOP || p_count > MAX_VERTS_PER_DRAW || p_hi >= MAX_VERTS_PER_DRAW) {
 		return false;
 	}
-	GeCopy *c = ge_copy_for(p_layout, (int)p_hi + 1);
-	if (!c) {
+	GeSource source;
+	if (!ge_source_for(p_layout, (int)p_hi + 1, source)) {
 		return false;
 	}
 	Buffer *eb = buffer_get(st.element_buffer);
 	if (eb && p_type == GL_UNSIGNED_SHORT && !((uintptr_t)p_indices & 1)) {
 		eb->used_serial = list_serial;
-		draw_from_copy(p_mode, c, p_color, GU_INDEX_16BIT, p_count, p_indices, 0);
+		draw_from_source(p_mode, source, p_color, GU_INDEX_16BIT, p_count, p_indices, 0);
 		return true;
 	}
 	if (eb && p_type == GL_UNSIGNED_BYTE) {
 		eb->used_serial = list_serial;
-		draw_from_copy(p_mode, c, p_color, GU_INDEX_8BIT, p_count, p_indices, 0);
+		draw_from_source(p_mode, source, p_color, GU_INDEX_8BIT, p_count, p_indices, 0);
 		return true;
 	}
 	uint16_t *idx = (uint16_t *)list_alloc((p_count * 2 + 3) & ~3);
@@ -1789,7 +1856,7 @@ bool draw_cached_elements(GLenum p_mode, const Layout &p_layout, unsigned int p_
 	for (int i = 0; i < p_count; i++) {
 		idx[i] = (uint16_t)(p_type == GL_UNSIGNED_SHORT ? ((const uint16_t *)p_indices)[i] : (p_type == GL_UNSIGNED_INT ? ((const uint32_t *)p_indices)[i] : ((const uint8_t *)p_indices)[i]));
 	}
-	draw_from_copy(p_mode, c, p_color, GU_INDEX_16BIT, p_count, idx, 0);
+	draw_from_source(p_mode, source, p_color, GU_INDEX_16BIT, p_count, idx, 0);
 	return true;
 }
 
