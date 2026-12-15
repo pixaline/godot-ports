@@ -20,6 +20,11 @@
 // - DynamicFonts (font files) become BitmapFonts with their characters
 //   baked (DynamicFont.export_characters, else font_characters, else ASCII
 //   and Latin-1), so no TTF data or FreeType is needed at run time.
+// - Imported WAV samples (AudioStreamSample keeps them decoded in RAM) are
+//   imported again for the export: mono, sample rate capped, IMA-ADPCM (4:1),
+//   as audio_force_mono / audio_max_rate / audio_compress ask.
+// - MeshLibrary files lose their item previews (editor-only thumbnails,
+//   otherwise loaded and uploaded with the library).
 // - Meshes in imported scenes are listed with a rough CPU memory estimate;
 //   those above warn_mesh_vertices are flagged.
 // - Scripts exported as text are pointed out (compiled skips parsing).
@@ -40,6 +45,12 @@ class EditorExportBudget : public EditorExportPlugin {
 		int bytes_from = 0;
 		int bytes_to = 0;
 	};
+	struct SampleCut {
+		String path;
+		int bytes_from = 0;
+		int bytes_to = 0;
+		String how;
+	};
 	struct MeshInfo {
 		String scene;
 		String name;
@@ -55,6 +66,10 @@ class EditorExportBudget : public EditorExportPlugin {
 	bool bake_fonts = false;
 	String font_characters;
 	int warn_mesh_vertices = 0;
+	bool audio_force_mono = false;
+	int audio_max_rate = 0;
+	bool audio_compress = false;
+	bool strip_mesh_library_previews = false;
 
 	Vector<TextureCut> texture_cuts;
 	Vector<String> texture_skips;
@@ -62,11 +77,17 @@ class EditorExportBudget : public EditorExportPlugin {
 	Vector<FontBake> font_bakes;
 	Vector<String> font_skips;
 	Vector<MeshInfo> meshes;
+	Vector<SampleCut> sample_cuts;
+	Vector<String> sample_skips;
+	int samples_seen = 0;
+	Vector<String> library_strips;
 
 	Variant _setting(const String &p_name, const Variant &p_default) const;
 	bool _cut_texture(const String &p_source_path, Vector<uint8_t> &r_data);
 	void _list_scene_meshes(const String &p_source_path);
 	void _bake_font(const String &p_path);
+	bool _cut_sample(const String &p_source_path, const String &p_imported_path, Vector<uint8_t> &r_data);
+	void _strip_mesh_library(const String &p_path);
 
 protected:
 	virtual void _export_begin(const Set<String> &p_features, bool p_debug, const String &p_path, int p_flags);

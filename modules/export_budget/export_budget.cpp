@@ -12,6 +12,9 @@
 #include "core/os/file_access.h"
 #include "core/project_settings.h"
 #include "editor/editor_settings.h"
+#include "editor/import/resource_importer_wav.h"
+#include "scene/resources/audio_stream_sample.h"
+#include "scene/resources/mesh_library.h"
 #include "scene/resources/mesh.h"
 #include "scene/resources/packed_scene.h"
 #include "scene/resources/texture.h"
@@ -37,6 +40,11 @@ void EditorExportBudget::register_settings() {
 	ProjectSettings::get_singleton()->set_custom_property_info("export/budget/font_characters", PropertyInfo(Variant::STRING, "export/budget/font_characters", PROPERTY_HINT_MULTILINE_TEXT));
 	GLOBAL_DEF("export/budget/warn_mesh_vertices", 0);
 	ProjectSettings::get_singleton()->set_custom_property_info("export/budget/warn_mesh_vertices", PropertyInfo(Variant::INT, "export/budget/warn_mesh_vertices", PROPERTY_HINT_RANGE, "0,1000000,100"));
+	GLOBAL_DEF("export/budget/audio_force_mono", false);
+	GLOBAL_DEF("export/budget/audio_max_rate", 0);
+	ProjectSettings::get_singleton()->set_custom_property_info("export/budget/audio_max_rate", PropertyInfo(Variant::INT, "export/budget/audio_max_rate", PROPERTY_HINT_ENUM, "Off:0,11025:11025,16000:16000,22050:22050,32000:32000,44100:44100"));
+	GLOBAL_DEF("export/budget/audio_compress", false);
+	GLOBAL_DEF("export/budget/strip_mesh_library_previews", false);
 }
 
 // A setting as this export sees it: the first "name.feature" override for
@@ -60,12 +68,20 @@ void EditorExportBudget::_export_begin(const Set<String> &p_features, bool p_deb
 	font_bakes.clear();
 	font_skips.clear();
 	meshes.clear();
+	sample_cuts.clear();
+	sample_skips.clear();
+	samples_seen = 0;
+	library_strips.clear();
 
 	enabled = _setting("export/budget/enabled", false);
 	max_texture_size = _setting("export/budget/max_texture_size", 0);
 	bake_fonts = _setting("export/budget/bake_dynamic_fonts", false);
 	font_characters = _setting("export/budget/font_characters", "");
 	warn_mesh_vertices = _setting("export/budget/warn_mesh_vertices", 0);
+	audio_force_mono = _setting("export/budget/audio_force_mono", false);
+	audio_max_rate = _setting("export/budget/audio_max_rate", 0);
+	audio_compress = _setting("export/budget/audio_compress", false);
+	strip_mesh_library_previews = _setting("export/budget/strip_mesh_library_previews", false);
 }
 
 bool EditorExportBudget::_export_imported_file(const String &p_source_path, const String &p_imported_path, Vector<uint8_t> &r_data, const Set<String> &p_features) {
@@ -77,10 +93,78 @@ bool EditorExportBudget::_export_imported_file(const String &p_source_path, cons
 		textures_seen++;
 		return max_texture_size > 0 && _cut_texture(p_source_path, r_data);
 	}
+	if (ext == "sample") {
+		samples_seen++;
+		bool wanted = audio_force_mono || audio_max_rate > 0 || audio_compress;
+		return wanted && _cut_sample(p_source_path, p_imported_path, r_data);
+	}
 	if (ext == "scn") {
 		_list_scene_meshes(p_source_path);
 	}
 	return false;
+}
+
+// Imports the WAV again with the budget's options on top of its own (mono,
+// rate cap, IMA-ADPCM), through the regular importer, so the result is what
+// the editor would have made with those options.
+bool EditorExportBudget::_cut_sample(const String &p_source_path, const String &p_imported_path, Vector<uint8_t> &r_data) {
+	Ref<ConfigFile> import;
+	import.instance();
+	if (import->load(p_source_path + ".import") != OK || import->get_value("remap", "importer", "") != "wav") {
+		return false;
+	}
+	Ref<ResourceImporterWAV> importer;
+	importer.instance();
+	List<ResourceImporter::ImportOption> options;
+	importer->get_import_options(&options);
+	Map<StringName, Variant> params;
+	for (List<ResourceImporter::ImportOption>::Element *E = options.front(); E; E = E->next()) {
+		params[E->get().option.name] = import->get_value("params", E->get().option.name, E->get().default_value);
+	}
+
+	Vector<String> how;
+	if (audio_force_mono && !(bool)params["force/mono"]) {
+		params["force/mono"] = true;
+		how.push_back("mono");
+	}
+	if (audio_max_rate > 0 && (!(bool)params["force/max_rate"] || (int)params["force/max_rate_hz"] > audio_max_rate)) {
+		params["force/max_rate"] = true;
+		params["force/max_rate_hz"] = audio_max_rate;
+		how.push_back(vformat("rate <= %d Hz", audio_max_rate));
+	}
+	if (audio_compress && (int)params["compress/mode"] != 1) {
+		// IMA-ADPCM can't play ping-pong or backward loops (no seeking).
+		Ref<AudioStreamSample> current = ResourceLoader::load(p_imported_path, "AudioStreamSample");
+		if (current.is_valid() && (current->get_loop_mode() == AudioStreamSample::LOOP_PING_PONG || current->get_loop_mode() == AudioStreamSample::LOOP_BACKWARD)) {
+			sample_skips.push_back(p_source_path + ": ping-pong/backward loop, not compressed");
+		} else {
+			params["compress/mode"] = 1;
+			how.push_back("IMA-ADPCM");
+		}
+	}
+	if (how.empty()) {
+		return false;
+	}
+
+	String tmp = EditorSettings::get_singleton()->get_cache_dir().plus_file("export_budget_sample");
+	Error err = importer->import(p_source_path, tmp, params, nullptr);
+	Vector<uint8_t> data = FileAccess::get_file_as_array(tmp + ".sample");
+	DirAccess::remove_file_or_error(tmp + ".sample");
+	if (err != OK || data.size() == 0) {
+		sample_skips.push_back(p_source_path + ": couldn't import again, not cut");
+		return false;
+	}
+	if (data.size() >= r_data.size()) {
+		return false; // already as small (rate below the cap, mono source)
+	}
+	SampleCut cut;
+	cut.path = p_source_path;
+	cut.bytes_from = r_data.size();
+	cut.bytes_to = data.size();
+	cut.how = String(", ").join(how);
+	sample_cuts.push_back(cut);
+	r_data = data;
+	return true;
 }
 
 // Shrinks a StreamTexture file (.stex) to max_texture_size, keeping its
@@ -321,7 +405,14 @@ void EditorExportBudget::_list_scene_meshes(const String &p_source_path) {
 }
 
 void EditorExportBudget::_export_file(const String &p_path, const String &p_type, const Set<String> &p_features) {
-	if (!enabled || !bake_fonts) {
+	if (!enabled) {
+		return;
+	}
+	if (p_type == "MeshLibrary" && strip_mesh_library_previews) {
+		_strip_mesh_library(p_path);
+		return;
+	}
+	if (!bake_fonts) {
 		return;
 	}
 	if (p_type == "DynamicFont") {
@@ -377,6 +468,34 @@ void EditorExportBudget::_bake_font(const String &p_path) {
 #endif
 }
 
+// A copy of the library without item previews, saved binary and remapped.
+void EditorExportBudget::_strip_mesh_library(const String &p_path) {
+	Ref<MeshLibrary> library = ResourceLoader::load(p_path, "MeshLibrary");
+	if (library.is_null()) {
+		return;
+	}
+	Ref<MeshLibrary> stripped = library->duplicate(); // items are shared, not copied
+	Vector<int> ids = stripped->get_item_list();
+	int count = 0;
+	for (int i = 0; i < ids.size(); i++) {
+		if (stripped->get_item_preview(ids[i]).is_valid()) {
+			stripped->set_item_preview(ids[i], Ref<Texture>());
+			count++;
+		}
+	}
+	if (count == 0) {
+		return;
+	}
+	String tmp = EditorSettings::get_singleton()->get_cache_dir().plus_file("export_budget_library.res");
+	if (ResourceSaver::save(tmp, stripped) != OK) {
+		return;
+	}
+	Vector<uint8_t> data = FileAccess::get_file_as_array(tmp);
+	DirAccess::remove_file_or_error(tmp);
+	add_file(p_path.get_basename() + ".stripped_library.res", data, true);
+	library_strips.push_back(vformat("%s: %d preview(s) removed, %s -> %s", p_path, count, _size_text(FileAccess::get_file_as_array(p_path).size()), _size_text(data.size())));
+}
+
 void EditorExportBudget::_export_finished(const Ref<EditorExportPreset> &p_preset, const String &p_path) {
 	if (!enabled) {
 		return;
@@ -415,6 +534,30 @@ void EditorExportBudget::_export_finished(const Ref<EditorExportPreset> &p_prese
 		}
 		for (int i = 0; i < font_skips.size(); i++) {
 			lines.push_back("  NOTE: " + font_skips[i]);
+		}
+	}
+
+	if (audio_force_mono || audio_max_rate > 0 || audio_compress) {
+		int64_t from = 0;
+		int64_t to = 0;
+		for (int i = 0; i < sample_cuts.size(); i++) {
+			from += sample_cuts[i].bytes_from;
+			to += sample_cuts[i].bytes_to;
+		}
+		lines.push_back(vformat("Audio: %d of %d sample(s) cut, %s -> %s (kept in RAM as loaded).", sample_cuts.size(), samples_seen, _size_text(from), _size_text(to)));
+		for (int i = 0; i < sample_cuts.size(); i++) {
+			const SampleCut &s = sample_cuts[i];
+			lines.push_back(vformat("  WARNING: %s: %s -> %s (%s)", s.path, _size_text(s.bytes_from), _size_text(s.bytes_to), s.how));
+		}
+		for (int i = 0; i < sample_skips.size(); i++) {
+			lines.push_back("  NOTE: " + sample_skips[i]);
+		}
+	}
+
+	if (strip_mesh_library_previews) {
+		lines.push_back(vformat("MeshLibrary previews: %d librar(ies) stripped.", library_strips.size()));
+		for (int i = 0; i < library_strips.size(); i++) {
+			lines.push_back("  " + library_strips[i]);
 		}
 	}
 
