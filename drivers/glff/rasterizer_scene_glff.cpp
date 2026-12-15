@@ -5899,12 +5899,24 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 			// engine paired with it (not while rendering a probe).
 			ReflectionProbeInstance *instance_probe = nullptr;
 			const RasterizerStorageGLFF::ReflectionProbe *instance_probe_data = nullptr;
+			// The probe the engine paired with this instance, rendered or
+			// not (no cube maps, not rendered yet): its interior ambient
+			// applies, and it replaces the sky reflection as in GLES2/3
+			// even when its own reflection can't be drawn.
+			const RasterizerStorageGLFF::ReflectionProbe *paired_probe_data = nullptr;
 			if (!probe_render) {
 				for (int p = 0; p < instance->reflection_probe_instances.size(); p++) {
 					ReflectionProbeInstance *rpi = reflection_probe_instance_owner.getornull(instance->reflection_probe_instances[p]);
-					if (rpi && rpi->rendered && rpi->cube) {
+					if (!rpi) {
+						continue;
+					}
+					if (!paired_probe_data) {
+						paired_probe_data = storage->reflection_probe_owner.getornull(rpi->probe);
+					}
+					if (rpi->rendered && rpi->cube) {
 						instance_probe = rpi;
 						instance_probe_data = storage->reflection_probe_owner.getornull(rpi->probe);
+						paired_probe_data = instance_probe_data;
 						break;
 					}
 				}
@@ -5912,9 +5924,9 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 
 			Color instance_ambient = ambient_color;
 			// Interior probes replace the environment's ambient light.
-			if (instance_probe_data && instance_probe_data->interior) {
-				float e = instance_probe_data->interior_ambient_energy;
-				instance_ambient = Color(instance_probe_data->interior_ambient.r * e, instance_probe_data->interior_ambient.g * e, instance_probe_data->interior_ambient.b * e, 1.0f);
+			if (paired_probe_data && paired_probe_data->interior) {
+				float e = paired_probe_data->interior_ambient_energy;
+				instance_ambient = Color(paired_probe_data->interior_ambient.r * e, paired_probe_data->interior_ambient.g * e, paired_probe_data->interior_ambient.b * e, 1.0f);
 			}
 			if (instance->lightmap_capture_data.size() == 12) {
 				float r = 0, g = 0, b = 0;
@@ -6605,7 +6617,8 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				// A reflection probe replaces the sky (intensity instead of
 				// background energy; lookups in the probe's local space).
 				bool use_probe = instance_probe && instance_probe_data;
-				if ((use_probe || sky_reflection_cube || sky_reflection_sphere) && !surface_unshaded && surface->has_normals && mat && !mat->ff_active && shader && !shader->specular_disabled) {
+				bool use_sky = (sky_reflection_cube || sky_reflection_sphere) && !paired_probe_data;
+				if ((use_probe || use_sky) && !surface_unshaded && surface->has_normals && mat && !mat->ff_active && shader && !shader->specular_disabled) {
 					Color weight = _env_specular_weight(mat, albedo) * (use_probe ? instance_probe_data->intensity : env->bg_energy);
 					if (MAX(weight.r, MAX(weight.g, weight.b)) > 0.05f) {
 						if (has_multitexture) {
