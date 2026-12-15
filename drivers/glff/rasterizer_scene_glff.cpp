@@ -440,7 +440,7 @@ static void _material_uv_transform(const RasterizerStorageGLFF::Material *p_mat,
 // Alpha is passed through from the previous unit.
 #define GLFF_MODULATE_ADD_ATI 0x8744
 
-static void _fold_unit_begin(int p_unit, RasterizerStorageGLFF::Texture *p_tex, const GLvoid *p_coords) {
+static void _fold_unit_begin(int p_unit, RasterizerStorageGLFF::Texture *p_tex, const GLvoid *p_coords, GLsizei p_stride = 0) {
 	glActiveTexture(GL_TEXTURE0 + p_unit);
 	glClientActiveTexture(GL_TEXTURE0 + p_unit);
 	glDisable(GL_TEXTURE_GEN_S);
@@ -448,7 +448,7 @@ static void _fold_unit_begin(int p_unit, RasterizerStorageGLFF::Texture *p_tex, 
 	glEnable(GL_TEXTURE_2D);
 	glff_bind_texture(p_tex);
 	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-	glTexCoordPointer(2, GL_FLOAT, 0, p_coords);
+	glTexCoordPointer(2, GL_FLOAT, p_stride, p_coords);
 	glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
 	glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE);
 	glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR);
@@ -497,8 +497,8 @@ static void _set_tex_matrix_uv(const RasterizerStorageGLFF::Texture *p_tex, cons
 	}
 }
 
-static void _fold_emission_unit(int p_unit, RasterizerStorageGLFF::Texture *p_tex, const GLvoid *p_uvs, const Color &p_color, const Vector2 &p_uv_scale, const Vector2 &p_uv_offset) {
-	_fold_unit_begin(p_unit, p_tex, p_uvs);
+static void _fold_emission_unit(int p_unit, RasterizerStorageGLFF::Texture *p_tex, const GLvoid *p_uvs, GLsizei p_uv_stride, const Color &p_color, const Vector2 &p_uv_scale, const Vector2 &p_uv_offset) {
+	_fold_unit_begin(p_unit, p_tex, p_uvs, p_uv_stride);
 	glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GLFF_MODULATE_ADD_ATI);
 	glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE2_RGB, GL_CONSTANT);
 	glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND2_RGB, GL_SRC_COLOR);
@@ -1009,7 +1009,7 @@ static void _setup_dot3_units(RasterizerSceneGLFF *p_scene, RasterizerStorageGLF
 	_dot3_combine(GL_DOT3_RGB, GL_TEXTURE, GL_PREVIOUS, GL_REPLACE, GL_PREVIOUS, GL_PREVIOUS, 1.0f);
 	_set_tex_matrix_uv(p_normal_tex, p_uv_scale, p_uv_offset);
 	glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-	glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(p_surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, p_client_uvs));
+	glTexCoordPointer(2, GL_FLOAT, glff_surface_stride(p_surface, RasterizerStorageGLFF::GLFF_ARRAY_UV), glff_surface_ptr(p_surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, p_client_uvs));
 
 	// Unit 2: * sun colour * albedo colour. Stages clamp to 0..1, so
 	// brighter constants go through RGB_SCALE.
@@ -1043,7 +1043,7 @@ static void _setup_dot3_units(RasterizerSceneGLFF *p_scene, RasterizerStorageGLF
 		_dot3_combine(GL_MODULATE, GL_PREVIOUS, GL_TEXTURE, GL_MODULATE, GL_PREVIOUS, GL_TEXTURE, 1.0f);
 		_set_tex_matrix_uv(p_albedo_tex, p_uv_scale, p_uv_offset);
 		glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-		glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(p_surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, p_client_uvs));
+		glTexCoordPointer(2, GL_FLOAT, glff_surface_stride(p_surface, RasterizerStorageGLFF::GLFF_ARRAY_UV), glff_surface_ptr(p_surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, p_client_uvs));
 	}
 	_dot3_select_unit(0);
 }
@@ -3969,7 +3969,7 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 				_set_tex_matrix_uv(tex, uv_scale, uv_offset);
 				ur = surface->uvs.read();
 				glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-				glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
+				glTexCoordPointer(2, GL_FLOAT, glff_surface_stride(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV), glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
 			} else {
 				glDisable(GL_TEXTURE_2D);
 				glDisableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -3977,10 +3977,10 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 
 			PoolVector<Vector3>::Read vr = surface->vertices.read();
 			PoolVector<Vector3>::Read nr = surface->normals.read();
-			glVertexPointer(3, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
+			glVertexPointer(3, GL_FLOAT, glff_surface_stride(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX), glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
 			_fog_bind_coords(vr.ptr(), surface->vertex_count, fog_xform);
 			glEnableClientState(GL_NORMAL_ARRAY);
-			glNormalPointer(GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_NORMAL, nr.ptr()));
+			glNormalPointer(GL_FLOAT, glff_surface_stride(surface, RasterizerStorageGLFF::GLFF_ARRAY_NORMAL), glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_NORMAL, nr.ptr()));
 
 			RasterizerStorageGLFF::Texture *normal_tex = nullptr;
 			Vector3 light_obj;
@@ -4404,16 +4404,16 @@ static void _render_multimesh_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 		} else {
 			// Per instance, arrays bound once.
 			glEnableClientState(GL_VERTEX_ARRAY);
-			glVertexPointer(3, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
+			glVertexPointer(3, GL_FLOAT, glff_surface_stride(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX), glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
 			if (surface->has_normals) {
 				glEnableClientState(GL_NORMAL_ARRAY);
-				glNormalPointer(GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_NORMAL, nr.ptr()));
+				glNormalPointer(GL_FLOAT, glff_surface_stride(surface, RasterizerStorageGLFF::GLFF_ARRAY_NORMAL), glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_NORMAL, nr.ptr()));
 			} else {
 				glDisableClientState(GL_NORMAL_ARRAY);
 			}
 			if (textured) {
 				glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-				glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
+				glTexCoordPointer(2, GL_FLOAT, glff_surface_stride(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV), glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
 				_set_tex_matrix_uv(tex, uv_scale, uv_offset);
 			} else {
 				glDisableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -5312,14 +5312,14 @@ bool RasterizerSceneGLFF::_render_shadow_map(const Transform &p_light_xform, flo
 					_set_tex_matrix_uv(tex, uv_scale, uv_offset);
 					ur = surface->uvs.read();
 					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-					glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
+					glTexCoordPointer(2, GL_FLOAT, glff_surface_stride(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV), glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
 					glEnable(GL_ALPHA_TEST);
 					glAlphaFunc(GL_GREATER, mat->alpha_scissor_threshold);
 					glColor4f(1, 1, 1, 1);
 				}
 			}
 			PoolVector<Vector3>::Read vr = surface->vertices.read();
-			glVertexPointer(3, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
+			glVertexPointer(3, GL_FLOAT, glff_surface_stride(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX), glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
 			PoolVector<uint8_t>::Read ir;
 			if (surface->index_count > 0) {
 				ir = surface->index_array.read();
@@ -6270,9 +6270,9 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				if (grown) {
 					const Map<StringName, Variant>::Element *G = mat->params.find("grow");
 					float grow = G ? (float)G->get() : 0.0f;
-					glVertexPointer(3, GL_FLOAT, 0, grow != 0.0f ? glff_client_ptr(_surface_grown_vertices(surface, grow)) : glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
+					glVertexPointer(3, GL_FLOAT, grow != 0.0f ? 0 : glff_surface_stride(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX), grow != 0.0f ? glff_client_ptr(_surface_grown_vertices(surface, grow)) : glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
 				} else {
-					glVertexPointer(3, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
+					glVertexPointer(3, GL_FLOAT, glff_surface_stride(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX), glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_VERTEX, vr.ptr()));
 				}
 				_fog_bind_coords(vr.ptr(), surface->vertex_count, fog_xform);
 
@@ -6280,7 +6280,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				if (surface->has_normals) {
 					nr = surface->normals.read();
 					glEnableClientState(GL_NORMAL_ARRAY);
-					glNormalPointer(GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_NORMAL, nr.ptr()));
+					glNormalPointer(GL_FLOAT, glff_surface_stride(surface, RasterizerStorageGLFF::GLFF_ARRAY_NORMAL), glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_NORMAL, nr.ptr()));
 				} else {
 					glDisableClientState(GL_NORMAL_ARRAY);
 				}
@@ -6361,7 +6361,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						const Vector3 &effective_dot3_dir = (mat->ff_dot3_dynamic_light && has_primary_directional_light) ? instance_dot3_dynamic_dir : mat->ff_dot3_light_direction;
 						bool wants_uv_array = _ff_setup_texture_unit(this, GL_TEXTURE0 + u, second_operand_source, ff_tex, mat->ff_env_mode[u], mat->ff_combine_func[u], mat->ff_texgen_mode[u], effective_dot3_dir);
 						if (ff_tex && wants_uv_array && surface->has_uvs) {
-							glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
+							glTexCoordPointer(2, GL_FLOAT, glff_surface_stride(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV), glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
 						} else if (ff_tex && wants_uv_array) {
 							glDisableClientState(GL_TEXTURE_COORD_ARRAY);
 						}
@@ -6395,7 +6395,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 					}
 					ur = surface->uvs.read();
 					glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-					glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
+					glTexCoordPointer(2, GL_FLOAT, glff_surface_stride(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV), glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV, ur.ptr()));
 				} else {
 					glDisable(GL_TEXTURE_2D);
 					glDisableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -6434,7 +6434,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 							Vector2 uv_scale, uv_offset;
 							_material_uv_transform(mat, shader->emission_on_uv2, uv_scale, uv_offset);
 							fold_euv = shader->emission_on_uv2 ? surface->uv2.read() : surface->uvs.read();
-							_fold_emission_unit(fold_end, etex, glff_surface_ptr(surface, shader->emission_on_uv2 ? RasterizerStorageGLFF::GLFF_ARRAY_UV2 : RasterizerStorageGLFF::GLFF_ARRAY_UV, fold_euv.ptr()), c, uv_scale, uv_offset);
+							_fold_emission_unit(fold_end, etex, glff_surface_ptr(surface, shader->emission_on_uv2 ? RasterizerStorageGLFF::GLFF_ARRAY_UV2 : RasterizerStorageGLFF::GLFF_ARRAY_UV, fold_euv.ptr()), glff_surface_stride(surface, shader->emission_on_uv2 ? RasterizerStorageGLFF::GLFF_ARRAY_UV2 : RasterizerStorageGLFF::GLFF_ARRAY_UV), c, uv_scale, uv_offset);
 							emission_folded = true;
 							fold_end++;
 						}
@@ -6526,7 +6526,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						glff_bind_texture(lightmap_tex);
 						glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
 						glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-						glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV2, u2r.ptr()));
+						glTexCoordPointer(2, GL_FLOAT, glff_surface_stride(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV2), glff_surface_ptr(surface, RasterizerStorageGLFF::GLFF_ARRAY_UV2, u2r.ptr()));
 
 						// lightmap_uv_rect remaps UV2 for atlas-packed
 						// lightmap textures (a plain scale+offset) -- the
@@ -6637,7 +6637,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 						_set_tex_matrix_uv(etex, uv_scale, uv_offset);
 						PoolVector<Vector2>::Read eur = shader->emission_on_uv2 ? surface->uv2.read() : surface->uvs.read();
 						glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-						glTexCoordPointer(2, GL_FLOAT, 0, glff_surface_ptr(surface, shader->emission_on_uv2 ? RasterizerStorageGLFF::GLFF_ARRAY_UV2 : RasterizerStorageGLFF::GLFF_ARRAY_UV, eur.ptr()));
+						glTexCoordPointer(2, GL_FLOAT, glff_surface_stride(surface, shader->emission_on_uv2 ? RasterizerStorageGLFF::GLFF_ARRAY_UV2 : RasterizerStorageGLFF::GLFF_ARRAY_UV), glff_surface_ptr(surface, shader->emission_on_uv2 ? RasterizerStorageGLFF::GLFF_ARRAY_UV2 : RasterizerStorageGLFF::GLFF_ARRAY_UV, eur.ptr()));
 
 						glEnable(GL_BLEND);
 						glBlendEquation(GL_FUNC_ADD);

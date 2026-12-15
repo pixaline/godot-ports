@@ -961,6 +961,7 @@ public:
 		GLuint vbo = 0;
 		GLuint ibo = 0;
 		uint32_t vbo_offset[5] = { 0, 0, 0, 0, 0 }; // GLFFArray
+		uint32_t vbo_stride[5] = { 0, 0, 0, 0, 0 }; // GLFFArray; 0: tightly packed
 		bool vbo_dirty = true;
 		bool vbo_disabled = false;
 		int vbo_uploads = 0;
@@ -2598,6 +2599,11 @@ static _FORCE_INLINE_ const GLvoid *glff_surface_ptr(RasterizerStorageGLFF::Surf
 	}
 	glff_bind_array_buffer(0);
 	return p_client;
+}
+// Stride for that gl*Pointer() call: the vertex buffer's arrays are
+// interleaved (see surface_ensure_vbo()), client arrays packed (0).
+static _FORCE_INLINE_ GLsizei glff_surface_stride(RasterizerStorageGLFF::Surface *p_surface, RasterizerStorageGLFF::GLFFArray p_array) {
+	return RasterizerStorageGLFF::surface_ensure_vbo(p_surface) ? (GLsizei)p_surface->vbo_stride[p_array] : 0;
 }
 // Draws a mesh surface with the pointers set up, from its index buffer
 // when it has one, then unbinds both buffers.

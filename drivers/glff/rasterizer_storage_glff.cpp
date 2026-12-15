@@ -212,17 +212,51 @@ bool RasterizerStorageGLFF::surface_ensure_vbo(Surface *p_surface) {
 	}
 	p_surface->vbo_uploads++;
 
-	uint32_t sizes[5] = {
-		(uint32_t)(n * sizeof(Vector3)),
-		(uint32_t)(p_surface->normals.size() * sizeof(Vector3)),
-		0, // colours are always drawn from client arrays (tinted)
-		(uint32_t)(p_surface->uvs.size() * sizeof(Vector2)),
-		(uint32_t)(p_surface->uv2.size() * sizeof(Vector2)),
-	};
-	uint32_t total = 0;
+	// One interleaved block of UV, normal and position per vertex (those the
+	// surface has), then UV2 packed: interleaved arrays are what old GPUs
+	// read best, and UV/normal/position is the PSP GE's own vertex order,
+	// so gl_gu draws straight from the buffer there. Colours are always
+	// client arrays (tinted).
+	bool has_uv = p_surface->uvs.size() == n;
+	bool has_normal = p_surface->normals.size() == n;
+	bool has_uv2 = p_surface->uv2.size() == n;
+	uint32_t stride = (has_uv ? 8 : 0) + (has_normal ? 12 : 0) + 12;
 	for (int i = 0; i < 5; i++) {
-		p_surface->vbo_offset[i] = total;
-		total += sizes[i];
+		p_surface->vbo_offset[i] = 0;
+		p_surface->vbo_stride[i] = 0;
+	}
+	p_surface->vbo_offset[GLFF_ARRAY_NORMAL] = has_uv ? 8 : 0;
+	p_surface->vbo_offset[GLFF_ARRAY_VERTEX] = stride - 12;
+	p_surface->vbo_stride[GLFF_ARRAY_UV] = stride;
+	p_surface->vbo_stride[GLFF_ARRAY_NORMAL] = stride;
+	p_surface->vbo_stride[GLFF_ARRAY_VERTEX] = stride;
+	p_surface->vbo_offset[GLFF_ARRAY_UV2] = (uint32_t)n * stride;
+	uint32_t total = (uint32_t)n * stride + (has_uv2 ? (uint32_t)n * 8 : 0);
+
+	PoolVector<uint8_t> block;
+	block.resize(n * stride);
+	{
+		PoolVector<uint8_t>::Write w = block.write();
+		PoolVector<Vector3>::Read vr = p_surface->vertices.read();
+		PoolVector<Vector3>::Read nr = p_surface->normals.read();
+		PoolVector<Vector2>::Read ur = p_surface->uvs.read();
+		for (int i = 0; i < n; i++) {
+			float *f = (float *)(w.ptr() + (size_t)i * stride);
+			if (has_uv) {
+				f[0] = ur[i].x;
+				f[1] = ur[i].y;
+				f += 2;
+			}
+			if (has_normal) {
+				f[0] = nr[i].x;
+				f[1] = nr[i].y;
+				f[2] = nr[i].z;
+				f += 3;
+			}
+			f[0] = vr[i].x;
+			f[1] = vr[i].y;
+			f[2] = vr[i].z;
+		}
 	}
 
 	if (!p_surface->vbo) {
@@ -231,20 +265,12 @@ bool RasterizerStorageGLFF::surface_ensure_vbo(Surface *p_surface) {
 	glff_bind_array_buffer(p_surface->vbo);
 	glBufferData(GL_ARRAY_BUFFER, total, nullptr, GL_STATIC_DRAW);
 	{
-		PoolVector<Vector3>::Read r = p_surface->vertices.read();
-		glBufferSubData(GL_ARRAY_BUFFER, p_surface->vbo_offset[GLFF_ARRAY_VERTEX], sizes[GLFF_ARRAY_VERTEX], r.ptr());
+		PoolVector<uint8_t>::Read r = block.read();
+		glBufferSubData(GL_ARRAY_BUFFER, 0, block.size(), r.ptr());
 	}
-	if (sizes[GLFF_ARRAY_NORMAL]) {
-		PoolVector<Vector3>::Read r = p_surface->normals.read();
-		glBufferSubData(GL_ARRAY_BUFFER, p_surface->vbo_offset[GLFF_ARRAY_NORMAL], sizes[GLFF_ARRAY_NORMAL], r.ptr());
-	}
-	if (sizes[GLFF_ARRAY_UV]) {
-		PoolVector<Vector2>::Read r = p_surface->uvs.read();
-		glBufferSubData(GL_ARRAY_BUFFER, p_surface->vbo_offset[GLFF_ARRAY_UV], sizes[GLFF_ARRAY_UV], r.ptr());
-	}
-	if (sizes[GLFF_ARRAY_UV2]) {
+	if (has_uv2) {
 		PoolVector<Vector2>::Read r = p_surface->uv2.read();
-		glBufferSubData(GL_ARRAY_BUFFER, p_surface->vbo_offset[GLFF_ARRAY_UV2], sizes[GLFF_ARRAY_UV2], r.ptr());
+		glBufferSubData(GL_ARRAY_BUFFER, p_surface->vbo_offset[GLFF_ARRAY_UV2], (uint32_t)n * 8, r.ptr());
 	}
 	glff_bind_array_buffer(0);
 
