@@ -15,6 +15,9 @@ files = [
     "power_osx.cpp",
 ]
 
+if env["arch"] == "ppc" and env["osx_version"] == "10.4":
+    files.append("tiger_unix2003_shims.c")
+
 prog = env.add_program("#bin/godot", files)
 
 if env["debug_symbols"] and env["separate_debug_symbols"]:

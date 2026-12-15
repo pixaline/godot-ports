@@ -131,9 +131,12 @@ opts.Add(EnumVariable("lto", "Link-time optimization (production builds)", "none
 opts.Add(BoolVariable("deprecated", "Enable deprecated features", True))
 opts.Add(BoolVariable("minizip", "Enable ZIP archive support using minizip", True))
 opts.Add(BoolVariable("xaudio2", "Enable the XAudio2 audio driver", False))
+opts.Add(BoolVariable("gles3", "Build the GLES3 renderer (platforms may force this off when unsupported)", True))
 opts.Add(BoolVariable("disable_exceptions", "Force disabling exception handling code", True))
 opts.Add("custom_modules", "A list of comma-separated directory paths containing custom modules to build.", "")
 opts.Add(BoolVariable("custom_modules_recursive", "Detect custom modules recursively for each specified path.", True))
+opts.Add(BoolVariable("editor_translations", "Embed editor and class reference translations in the editor", True))
+opts.Add(BoolVariable("editor_font_fallbacks", "Embed the CJK/Arabic/Hebrew/Thai/Devanagari fallback fonts in the editor", True))
 
 # Advanced options
 opts.Add(BoolVariable("dev", "If yes, alias for verbose=yes warnings=extra werror=yes", False))
@@ -465,6 +468,9 @@ if selected_platform in platform_list:
     # are actually handled to change compile options, etc.
     detect.configure(env)
 
+    if not env["gles3"]:
+        env.Append(CPPDEFINES=["GLES3_DISABLED"])
+
     # Needs to happen after configure to handle "auto".
     if env["lto"] != "none":
         print("Using LTO: " + env["lto"])
@@ -476,8 +482,11 @@ if selected_platform in platform_list:
         # Specifying GNU extensions support explicitly, which are supported by
         # both GCC and Clang. This mirrors GCC and Clang's current default
         # compile flags if no -std is specified.
-        env.Prepend(CFLAGS=["-std=gnu11"])
-        env.Prepend(CXXFLAGS=["-std=gnu++14"])
+        # Platforms using legacy toolchains (old macOS targets) can opt into
+        # the strict ISO modes instead by setting env["strict_std"].
+        std_prefix = "c" if env.get("strict_std", False) else "gnu"
+        env.Prepend(CFLAGS=["-std=%s11" % std_prefix])
+        env.Prepend(CXXFLAGS=["-std=%s++14" % std_prefix])
     else:
         # MSVC doesn't have clear C standard support, /std only covers C++.
         # We apply it to CCFLAGS (both C and C++ code) in case it impacts C features.

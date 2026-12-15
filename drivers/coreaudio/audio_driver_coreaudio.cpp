@@ -121,6 +121,11 @@ Error AudioDriverCoreAudio::init() {
 	memset(&strdesc, 0, sizeof(strdesc));
 	strdesc.mFormatID = kAudioFormatLinearPCM;
 	strdesc.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+#ifdef BIG_ENDIAN_ENABLED
+	// Samples are written/read as native int16_t, i.e. big-endian here;
+	// without this flag CoreAudio assumes little-endian.
+	strdesc.mFormatFlags |= kLinearPCMFormatFlagIsBigEndian;
+#endif
 	strdesc.mChannelsPerFrame = channels;
 	strdesc.mSampleRate = mix_rate;
 	strdesc.mFramesPerPacket = 1;
@@ -408,6 +413,11 @@ Error AudioDriverCoreAudio::capture_init() {
 	memset(&strdesc, 0, sizeof(strdesc));
 	strdesc.mFormatID = kAudioFormatLinearPCM;
 	strdesc.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+#ifdef BIG_ENDIAN_ENABLED
+	// Samples are written/read as native int16_t, i.e. big-endian here;
+	// without this flag CoreAudio assumes little-endian.
+	strdesc.mFormatFlags |= kLinearPCMFormatFlagIsBigEndian;
+#endif
 	strdesc.mChannelsPerFrame = capture_channels;
 	strdesc.mSampleRate = mix_rate;
 	strdesc.mFramesPerPacket = 1;

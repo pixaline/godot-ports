@@ -36,12 +36,16 @@
 #include "core/version_generated.gen.h"
 #include "dir_access_osx.h"
 #include "drivers/gles2/rasterizer_gles2.h"
+#ifndef GLES3_DISABLED
 #include "drivers/gles3/rasterizer_gles3.h"
+#endif
 #include "main/main.h"
 #include "servers/visual/visual_server_raster.h"
 
 #include <mach-o/dyld.h>
+#if MAC_OS_X_VERSION_MAX_ALLOWED >= 101200
 #include <os/log.h>
+#endif
 #include <sys/sysctl.h>
 
 #include <Carbon/Carbon.h>
@@ -53,7 +57,9 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#ifdef MAC_OS_X_10_5_FEATURES
 #include <libproc.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -62,6 +68,8 @@
 
 #include "tts_osx.h"
 
+// AppKit names that were renamed in the 10.12+ SDKs. Code below uses the
+// modern names; older SDKs get them mapped to the original constants.
 #if MAC_OS_X_VERSION_MAX_ALLOWED < 101200
 #define NSEventMaskAny NSAnyEventMask
 #define NSEventTypeKeyDown NSKeyDown
@@ -75,6 +83,12 @@
 #define NSWindowStyleMaskMiniaturizable NSMiniaturizableWindowMask
 #define NSWindowStyleMaskClosable NSClosableWindowMask
 #define NSWindowStyleMaskBorderless NSBorderlessWindowMask
+#define NSEventModifierFlagDeviceIndependentFlagsMask NSDeviceIndependentModifierFlagsMask
+#define NSAlertStyleWarning NSWarningAlertStyle
+#define NSOpenGLContextParameterSurfaceOpacity NSOpenGLCPSurfaceOpacity
+#define NSEventSubtypeTabletPoint NSTabletPointEventSubtype
+#define NSEventSubtypeTabletProximity NSTabletProximityEventSubtype
+#define NSPointingDeviceTypeEraser NSEraserPointingDevice
 #endif
 
 #ifndef NSAppKitVersionNumber10_12
@@ -83,6 +97,44 @@
 #ifndef NSAppKitVersionNumber10_14
 #define NSAppKitVersionNumber10_14 1671
 #endif
+
+#include <mach/mach_time.h>
+#include <objc/message.h>
+
+#ifndef NSINTEGER_DEFINED
+// NSInteger/NSUInteger were introduced in the 10.5 SDK.
+typedef long NSInteger;
+typedef unsigned long NSUInteger;
+#define NSINTEGER_DEFINED 1
+#endif
+
+// Seconds since boot, comparable with -[NSEvent timestamp].
+static double _get_system_uptime() {
+#ifdef MAC_OS_X_10_6_FEATURES
+	return [[NSProcessInfo processInfo] systemUptime];
+#else
+	// mach_absolute_time() is not in nanoseconds on PowerPC (nor on every Intel
+	// machine); scale it by the timebase, dividing first to avoid overflow.
+	static mach_timebase_info_data_t timebase = { 0, 0 };
+	if (timebase.denom == 0) {
+		mach_timebase_info(&timebase);
+	}
+	const uint64_t ticks = mach_absolute_time();
+	const uint64_t nsec = (ticks / timebase.denom) * timebase.numer + ((ticks % timebase.denom) * timebase.numer) / timebase.denom;
+	return nsec / 1000000000.0;
+#endif
+}
+
+// Converts a rect in window coordinates to screen coordinates (origin only).
+static NSPoint _window_rect_to_screen(NSWindow *p_window, NSRect p_rect) {
+#ifdef MAC_OS_X_10_7_FEATURES
+	return [p_window convertRectToScreen:p_rect].origin;
+#else
+	// -convertRectToScreen: is 10.7+; -convertBaseToScreen: is its predecessor.
+	return [p_window convertBaseToScreen:p_rect.origin];
+#endif
+}
+
 
 static void get_key_modifier_state(unsigned int p_osx_state, Ref<InputEventWithModifiers> state) {
 	state->set_shift((p_osx_state & NSEventModifierFlagShift));
@@ -112,6 +164,19 @@ static Vector2 get_mouse_pos(NSPoint locationInWindow) {
 	mouse_x = p.x * s;
 	mouse_y = (contentRect.size.height - p.y) * s;
 	return Vector2(mouse_x, mouse_y);
+}
+
+// -setStyleMask: is 10.6+ (and only declared from the 10.6 SDK). Before that the
+// style mask is fixed at window creation, so a 10.5 build skips the change there.
+static void _set_window_style_mask(NSWindow *p_window, NSUInteger p_mask) {
+#ifdef MAC_OS_X_10_6_FEATURES
+	[p_window setStyleMask:p_mask];
+#else
+	SEL sel = @selector(setStyleMask:);
+	if ([p_window respondsToSelector:sel]) {
+		((void (*)(id, SEL, NSUInteger))objc_msgSend)(p_window, sel, p_mask);
+	}
+#endif
 }
 
 static NSCursor *cursorFromSelector(SEL selector, SEL fallback = nil) {
@@ -149,6 +214,19 @@ static NSCursor *cursorFromSelector(SEL selector, SEL fallback = nil) {
 
 			OS_OSX::singleton->push_input(k);
 		}
+#ifndef MAC_OS_X_10_7_FEATURES
+		else if ([event modifierFlags] & NSEventModifierFlagCommand) {
+			// Legacy AppKit (confirmed on 10.5, see issue #11) beeps and drops
+			// Command-key events that no menu item claims, so they never reach
+			// keyDown: and none of Godot's own Command shortcuts work. Give the
+			// native menu (Quit/Hide/...) first refusal, then forward the rest
+			// to the content view. Modern AppKit already does this itself.
+			if (![[self mainMenu] performKeyEquivalent:event]) {
+				[[[self keyWindow] contentView] keyDown:event];
+			}
+			return;
+		}
+#endif
 	}
 
 	// From http://cocoadev.com/index.pl?GameKeyboardHandlingAlmost
@@ -177,10 +255,27 @@ static NSCursor *cursorFromSelector(SEL selector, SEL fallback = nil) {
 - (void)forceUnbundledWindowActivationHackStep1 {
 	// Step 1: Switch focus to macOS SystemUIServer process.
 	// Required to perform step 2, TransformProcessType will fail if app is already the in focus.
+#ifdef MAC_OS_X_10_6_FEATURES
 	for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.systemuiserver"]) {
 		[app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
 		break;
 	}
+#else
+	// Walk the whole process list (starting from kNoProcess, not from our own
+	// entry) looking for SystemUIServer.
+	ProcessSerialNumber psn = { 0, kNoProcess };
+	while (GetNextProcess(&psn) == noErr) {
+		CFStringRef process_name = NULL;
+		if (CopyProcessName(&psn, &process_name) == noErr && process_name) {
+			const bool found = CFStringCompare(process_name, CFSTR("SystemUIServer"), 0) == kCFCompareEqualTo;
+			CFRelease(process_name);
+			if (found) {
+				SetFrontProcess(&psn);
+				break;
+			}
+		}
+	}
+#endif
 	[self performSelector:@selector(forceUnbundledWindowActivationHackStep2) withObject:nil afterDelay:0.02];
 }
 
@@ -194,14 +289,28 @@ static NSCursor *cursorFromSelector(SEL selector, SEL fallback = nil) {
 
 - (void)forceUnbundledWindowActivationHackStep3 {
 	// Step 3: Switch focus back to app window.
+#ifdef MAC_OS_X_10_6_FEATURES
 	[[NSRunningApplication currentApplication] activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#else
+	ProcessSerialNumber psn = { 0, kCurrentProcess };
+	SetFrontProcess(&psn);
+	[[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+#endif
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notice {
 	NSString *nsappname = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleName"];
-	NSString *nsbundleid_env = [NSString stringWithUTF8String:getenv("__CFBundleIdentifier")];
-	NSString *nsbundleid = [[NSBundle mainBundle] bundleIdentifier];
-	if (nsappname == nil || isatty(STDOUT_FILENO) || isatty(STDIN_FILENO) || isatty(STDERR_FILENO) || ![nsbundleid isEqualToString:nsbundleid_env]) {
+	bool bundle_id_mismatch = false;
+#ifdef MAC_OS_X_10_6_FEATURES
+	// Legacy launchers don't set __CFBundleIdentifier; only compare when present.
+	const char *bundleid_env = getenv("__CFBundleIdentifier");
+	if (bundleid_env) {
+		NSString *nsbundleid_env = [NSString stringWithUTF8String:bundleid_env];
+		NSString *nsbundleid = [[NSBundle mainBundle] bundleIdentifier];
+		bundle_id_mismatch = ![nsbundleid isEqualToString:nsbundleid_env];
+	}
+#endif
+	if (nsappname == nil || isatty(STDOUT_FILENO) || isatty(STDIN_FILENO) || isatty(STDERR_FILENO) || bundle_id_mismatch) {
 		// If the executable is started from terminal or is not bundled, macOS WindowServer won't register and activate app window correctly (menu and title bar are grayed out and input ignored).
 		[self performSelector:@selector(forceUnbundledWindowActivationHackStep1) withObject:nil afterDelay:0.02];
 	}
@@ -308,6 +417,7 @@ static NSCursor *cursorFromSelector(SEL selector, SEL fallback = nil) {
 	return NO;
 }
 
+#ifdef MAC_OS_X_10_7_FEATURES
 - (void)windowDidEnterFullScreen:(NSNotification *)notification {
 	OS_OSX::singleton->zoomed = true;
 
@@ -330,21 +440,24 @@ static NSCursor *cursorFromSelector(SEL selector, SEL fallback = nil) {
 	}
 
 	if (!OS_OSX::singleton->resizable)
-		[OS_OSX::singleton->window_object setStyleMask:[OS_OSX::singleton->window_object styleMask] & ~NSWindowStyleMaskResizable];
+		_set_window_style_mask(OS_OSX::singleton->window_object, [OS_OSX::singleton->window_object styleMask] & ~NSWindowStyleMaskResizable);
 
 	if (OS_OSX::singleton->on_top)
 		[OS_OSX::singleton->window_object setLevel:NSFloatingWindowLevel];
-
+	
 	[NSApp setPresentationOptions:NSApplicationPresentationDefault];
-
+	
 	// Force window resize event.
 	[self windowDidResize:notification];
 }
+
+#endif
 
 - (void)windowDidChangeBackingProperties:(NSNotification *)notification {
 	if (!OS_OSX::singleton)
 		return;
 
+#ifdef MAC_OS_X_10_7_FEATURES
 	NSWindow *window = (NSWindow *)[notification object];
 	CGFloat newBackingScaleFactor = [window backingScaleFactor];
 	CGFloat oldBackingScaleFactor = [[[notification userInfo] objectForKey:@"NSBackingPropertyOldScaleFactorKey"] doubleValue];
@@ -378,6 +491,7 @@ static NSCursor *cursorFromSelector(SEL selector, SEL fallback = nil) {
 			[self windowDidResize:notification];
 		}
 	}
+#endif
 }
 
 - (void)windowWillStartLiveResize:(NSNotification *)notification {
@@ -468,16 +582,25 @@ static NSCursor *cursorFromSelector(SEL selector, SEL fallback = nil) {
 };
 
 - (void)windowDidChangeOcclusionState:(NSNotification *)notification {
+	// Only ever sent by 10.9+, so an SDK check is enough.
+#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1090
 	OS_OSX::singleton->is_visible = ([OS_OSX::singleton->window_object occlusionState] & NSWindowOcclusionStateVisible) && [OS_OSX::singleton->window_object isVisible];
+#endif
 }
 
 @end
 
+// NSTextInputClient and NSTrackingArea are 10.5+.
+#ifdef MAC_OS_X_10_5_FEATURES
 @interface GodotContentView : NSOpenGLView <NSTextInputClient> {
 	NSTrackingArea *trackingArea;
+#else
+@interface GodotContentView : NSOpenGLView <NSTextInput> {
+#endif
 	NSMutableAttributedString *markedText;
 	bool imeInputEventInProgress;
 }
+
 - (void)cancelComposition;
 - (BOOL)wantsUpdateLayer;
 - (void)updateLayer;
@@ -515,16 +638,26 @@ static NSCursor *cursorFromSelector(SEL selector, SEL fallback = nil) {
 
 - (id)init {
 	self = [super init];
-	trackingArea = nil;
 	imeInputEventInProgress = false;
+#ifdef MAC_OS_X_10_5_FEATURES
+	trackingArea = nil;
 	[self updateTrackingAreas];
+#endif
+
+#if MAC_OS_X_VERSION_MIN_REQUIRED >= 101300
 	[self registerForDraggedTypes:[NSArray arrayWithObject:NSPasteboardTypeFileURL]];
+#else
+	// NSPasteboardTypeFileURL is 10.13+.
+	[self registerForDraggedTypes:[NSArray arrayWithObject:NSFilenamesPboardType]];
+#endif
 	markedText = [[NSMutableAttributedString alloc] init];
 	return self;
 }
 
 - (void)dealloc {
+#ifdef MAC_OS_X_10_5_FEATURES
 	[trackingArea release];
+#endif
 	[markedText release];
 	[super dealloc];
 }
@@ -596,15 +729,18 @@ static const NSRange kEmptyRange = { NSNotFound, 0 };
 	const NSRect contentRect = [OS_OSX::singleton->window_view frame];
 	float displayScale = OS_OSX::singleton->get_screen_max_scale();
 	NSRect pointInWindowRect = NSMakeRect(OS_OSX::singleton->im_position.x / displayScale, contentRect.size.height - (OS_OSX::singleton->im_position.y / displayScale) - 1, 0, 0);
-	NSPoint pointOnScreen = [[OS_OSX::singleton->window_view window] convertRectToScreen:pointInWindowRect].origin;
+	NSPoint pointOnScreen = _window_rect_to_screen([OS_OSX::singleton->window_view window], pointInWindowRect);
 
 	return NSMakeRect(pointOnScreen.x, pointOnScreen.y, 0, 0);
 }
 
 - (void)cancelComposition {
 	[self unmarkText];
+
+#ifdef MAC_OS_X_10_6_FEATURES
 	NSTextInputContext *currentInputContext = [NSTextInputContext currentInputContext];
 	[currentInputContext discardMarkedText];
+#endif
 }
 
 - (void)insertText:(id)aString {
@@ -626,8 +762,10 @@ static const NSRange kEmptyRange = { NSNotFound, 0 };
 	NSCharacterSet *ctrlChars = [NSCharacterSet controlCharacterSet];
 	NSCharacterSet *wsnlChars = [NSCharacterSet whitespaceAndNewlineCharacterSet];
 	if ([characters rangeOfCharacterFromSet:ctrlChars].length && [characters rangeOfCharacterFromSet:wsnlChars].length == 0) {
+#ifdef MAC_OS_X_10_6_FEATURES
 		NSTextInputContext *currentInputContext = [NSTextInputContext currentInputContext];
 		[currentInputContext discardMarkedText];
+#endif
 		[self cancelComposition];
 		return;
 	}
@@ -664,6 +802,7 @@ static const NSRange kEmptyRange = { NSNotFound, 0 };
 	Vector<String> files;
 	NSPasteboard *pboard = [sender draggingPasteboard];
 
+#if MAC_OS_X_VERSION_MIN_REQUIRED >= 101300
 	NSArray *items = pboard.pasteboardItems;
 	for (NSPasteboardItem *item in items) {
 		NSString *path = [item stringForType:NSPasteboardTypeFileURL];
@@ -674,6 +813,17 @@ static const NSRange kEmptyRange = { NSNotFound, 0 };
 		free(utfs);
 		files.push_back(ret);
 	}
+#else
+	NSArray *filenames = [pboard propertyListForType:NSFilenamesPboardType];
+	for (NSUInteger i = 0; i < [filenames count]; i++) {
+		NSString *ns = [filenames objectAtIndex:i];
+		char *utfs = strdup([ns UTF8String]);
+		String ret;
+		ret.parse_utf8(utfs);
+		free(utfs);
+		files.push_back(ret);
+	}
+#endif
 
 	if (files.size()) {
 		OS_OSX::singleton->main_loop->drop_files(files, 0);
@@ -789,12 +939,13 @@ static void _mouseDownEvent(NSEvent *event, int index, int mask, bool pressed) {
 
 		// Move mouse cursor
 		NSRect pointInWindowRect = NSMakeRect(conf_pos.x, conf_pos.y, 0, 0);
-		conf_pos = [[OS_OSX::singleton->window_view window] convertRectToScreen:pointInWindowRect].origin;
+		conf_pos = _window_rect_to_screen([OS_OSX::singleton->window_view window], pointInWindowRect);
 		conf_pos.y = CGDisplayBounds(CGMainDisplayID()).size.height - conf_pos.y;
-		CGWarpMouseCursorPosition(conf_pos);
+		// NSPoint and CGPoint are distinct types in 32-bit legacy builds.
+		CGWarpMouseCursorPosition(CGPointMake(conf_pos.x, conf_pos.y));
 
 		// Save warp data
-		OS_OSX::singleton->last_warp = [[NSProcessInfo processInfo] systemUptime];
+		OS_OSX::singleton->last_warp = _get_system_uptime();
 		OS_OSX::WarpEvent ev;
 		ev.timestamp = OS_OSX::singleton->last_warp;
 		ev.delta = delta;
@@ -808,7 +959,7 @@ static void _mouseDownEvent(NSEvent *event, int index, int mask, bool pressed) {
 	const Vector2 pos = get_mouse_pos(mpos);
 	mm->set_position(pos);
 	mm->set_pressure([event pressure]);
-	NSEventSubtype subtype = [event subtype];
+	const short subtype = [event subtype]; // NSEventSubtype is a 10.10+ SDK typedef.
 	if (subtype == NSEventSubtypeTabletPoint) {
 		const NSPoint p = [event tilt];
 		mm->set_tilt(Vector2(p.x, -p.y));
@@ -893,12 +1044,15 @@ static void _mouseDownEvent(NSEvent *event, int index, int mask, bool pressed) {
 }
 
 - (void)magnifyWithEvent:(NSEvent *)event {
+	// Only sent by 10.5.2+; -magnification is declared from the 10.6 SDK.
+#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1060
 	Ref<InputEventMagnifyGesture> ev;
 	ev.instance();
 	get_key_modifier_state([event modifierFlags], ev);
 	ev->set_position(get_mouse_pos([event locationInWindow]));
 	ev->set_factor([event magnification] + 1.0);
 	OS_OSX::singleton->push_input(ev);
+#endif
 }
 
 - (void)viewDidChangeBackingProperties {
@@ -906,6 +1060,7 @@ static void _mouseDownEvent(NSEvent *event, int index, int mask, bool pressed) {
 }
 
 - (void)updateTrackingAreas {
+#ifdef MAC_OS_X_10_5_FEATURES
 	if (trackingArea != nil) {
 		[self removeTrackingArea:trackingArea];
 		[trackingArea release];
@@ -925,6 +1080,7 @@ static void _mouseDownEvent(NSEvent *event, int index, int mask, bool pressed) {
 
 	[self addTrackingArea:trackingArea];
 	[super updateTrackingAreas];
+#endif
 }
 
 static bool isNumpadKey(unsigned int key) {
@@ -1174,6 +1330,8 @@ static int remapKey(unsigned int key, unsigned int state) {
 	if (isNumpadKey(key))
 		return translateKey(key);
 
+
+#ifdef MAC_OS_X_10_5_FEATURES
 	TISInputSourceRef currentKeyboard = TISCopyCurrentKeyboardInputSource();
 	if (!currentKeyboard)
 		return translateKey(key);
@@ -1183,6 +1341,20 @@ static int remapKey(unsigned int key, unsigned int state) {
 		return translateKey(key);
 
 	const UCKeyboardLayout *keyboardLayout = (const UCKeyboardLayout *)CFDataGetBytePtr(layoutData);
+#else
+	KeyboardLayoutRef keyboardLayoutRef;
+	KeyboardLayoutKind layoutKind;
+
+	if (KLGetCurrentKeyboardLayout(&keyboardLayoutRef) != noErr)
+		return translateKey(key);
+
+	if (KLGetKeyboardLayoutProperty(keyboardLayoutRef, kKLKind, (const void **)&layoutKind) != noErr)
+		return translateKey(key);
+
+	UCKeyboardLayout *keyboardLayout;
+	if (KLGetKeyboardLayoutProperty(keyboardLayoutRef, kKLuchrData, (const void **)&keyboardLayout) != noErr)
+		return translateKey(key);
+#endif
 
 	UInt32 keysDown = 0;
 	UniChar chars[4];
@@ -1389,6 +1561,7 @@ inline void sendPanEvent(double dx, double dy, int modifierFlags) {
 
 	_ALLOW_DISCARD_ get_mouse_pos([event locationInWindow]);
 
+#ifdef MAC_OS_X_10_7_FEATURES
 	deltaX = [event scrollingDeltaX];
 	deltaY = [event scrollingDeltaY];
 
@@ -1406,7 +1579,13 @@ inline void sendPanEvent(double dx, double dy, int modifierFlags) {
 	}
 	if ([event phase] != NSEventPhaseNone || [event momentumPhase] != NSEventPhaseNone) {
 		sendPanEvent(deltaX, deltaY, [event modifierFlags]);
-	} else {
+	} else
+#else
+	// Precise (trackpad) deltas and scroll phases are 10.7+.
+	deltaX = [event deltaX];
+	deltaY = [event deltaY];
+#endif
+	{
 		if (fabs(deltaX)) {
 			sendScrollEvent(0 > deltaX ? BUTTON_WHEEL_RIGHT : BUTTON_WHEEL_LEFT, fabs(deltaX * 0.3), [event modifierFlags]);
 		}
@@ -1581,7 +1760,7 @@ Error OS_OSX::get_entropy(uint8_t *r_buffer, int p_bytes) {
 bool OS_OSX::tts_is_speaking() const {
 	ERR_FAIL_COND_V_MSG(!tts, false, "Enable the \"audio/general/text_to_speech\" project setting to use text-to-speech.");
 	ERR_FAIL_COND_V(!tts, false);
-	return [tts isSpeaking];
+	return [(TTS_OSX *)tts isSpeaking];
 }
 
 bool OS_OSX::tts_is_paused() const {
@@ -1629,11 +1808,13 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 	displays_arrangement_dirty = true;
 	displays_scale_dirty = true;
 
-	// Register to be notified on keyboard layout changes
+#ifdef MAC_OS_X_10_5_FEATURES
+	// Register to be notified on keyboard layout changes (TIS is 10.5+)
 	CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(),
 			NULL, keyboard_layout_changed,
 			kTISNotifySelectedKeyboardInputSourceChanged, NULL,
 			CFNotificationSuspensionBehaviorDeliverImmediately);
+#endif
 
 	// Register to be notified on displays arrangement changes
 	CGDisplayRegisterReconfigurationCallback(displays_arrangement_changed, NULL);
@@ -1675,7 +1856,8 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 
 	window_size.width = p_desired.width;
 	window_size.height = p_desired.height;
-
+	
+#ifdef MAC_OS_X_10_7_FEATURES
 	if (displayScale > 1.0) {
 		[window_view setWantsBestResolutionOpenGLSurface:YES];
 		//if (current_videomode.resizable)
@@ -1683,8 +1865,8 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 	} else {
 		[window_view setWantsBestResolutionOpenGLSurface:NO];
 	}
-
 	[window_object setColorSpace:[NSColorSpace sRGBColorSpace]];
+#endif
 
 	//[window_object setTitle:[NSString stringWithUTF8String:"GodotEnginies"]];
 	[window_object setContentView:window_view];
@@ -1693,9 +1875,10 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 		[window_object setAcceptsMouseMovedEvents:YES];
 		[((NSWindow *)window_object) center];
 	}
-
+	
+#ifdef MAC_OS_X_10_7_FEATURES
 	[window_object setRestorable:NO];
-
+#endif
 	unsigned int attributeCount = 0;
 
 	// OS X needs non-zero color size, so set reasonable values
@@ -1704,7 +1887,7 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 	// Fail if a robustness strategy was requested
 
 #define ADD_ATTR(x) \
-	{ attributes[attributeCount++] = x; }
+	{ attributes[attributeCount++] = (NSOpenGLPixelFormatAttribute)x; }
 #define ADD_ATTR2(x, y) \
 	{                   \
 		ADD_ATTR(x);    \
@@ -1717,12 +1900,18 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 	ADD_ATTR(NSOpenGLPFADoubleBuffer);
 	ADD_ATTR(NSOpenGLPFAClosestPolicy);
 
-	if (p_video_driver == VIDEO_DRIVER_GLES2) {
-		ADD_ATTR2(NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersionLegacy);
-	} else {
+#ifdef MAC_OS_X_10_7_FEATURES
+	// OpenGL profiles are 10.7+; older systems only have the legacy one.
+#ifndef GLES3_DISABLED
+	if (p_video_driver != VIDEO_DRIVER_GLES2) {
 		//we now need OpenGL 3 or better, maybe even change this to 3_3Core ?
 		ADD_ATTR2(NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersion3_2Core);
+	} else
+#endif
+	{
+		ADD_ATTR2(NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersionLegacy);
 	}
+#endif
 
 	ADD_ATTR2(NSOpenGLPFAColorSize, colorBits);
 
@@ -1773,11 +1962,13 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 	dim[1] = window_size.height;
 	CGLSetParameter((CGLContextObj)[context CGLContextObj], kCGLCPSurfaceBackingSize, &dim[0]);
 	CGLEnable((CGLContextObj)[context CGLContextObj], kCGLCESurfaceBackingSize);
-
+	
 	set_use_vsync(p_desired.use_vsync);
 
 	if (!is_no_window_mode_enabled()) {
+#ifdef MAC_OS_X_10_6_FEATURES // Enables activation so input is registered
 		[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+#endif
 		[NSApp activateIgnoringOtherApps:YES];
 	}
 
@@ -1797,22 +1988,27 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 
 	/*** END OSX INITIALIZATION ***/
 
+#ifndef GLES3_DISABLED
 	bool gles3 = true;
 	if (p_video_driver == VIDEO_DRIVER_GLES2) {
 		gles3 = false;
 	}
+#else
+	bool gles3 = false;
+	p_video_driver = VIDEO_DRIVER_GLES2;
+#endif
 
-	bool editor = Engine::get_singleton()->is_editor_hint();
 	bool gl_initialization_error = false;
 
 	while (true) {
 		if (gles3) {
+#ifndef GLES3_DISABLED
 			if (RasterizerGLES3::is_viable() == OK) {
 				RasterizerGLES3::register_config();
 				RasterizerGLES3::make_current();
 				break;
 			} else {
-				if (GLOBAL_GET("rendering/quality/driver/fallback_to_gles2") || editor) {
+				if (GLOBAL_GET("rendering/quality/driver/fallback_to_gles2") || Engine::get_singleton()->is_editor_hint()) {
 					p_video_driver = VIDEO_DRIVER_GLES2;
 					gles3 = false;
 					continue;
@@ -1821,6 +2017,7 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 					break;
 				}
 			}
+#endif
 		} else {
 			if (RasterizerGLES2::is_viable() == OK) {
 				RasterizerGLES2::register_config();
@@ -1851,7 +2048,10 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 	AudioDriverManager::initialize(p_audio_driver);
 
 	input = memnew(InputDefault);
+
+#ifdef OSX_JOYPAD_ENABLED
 	joypad_osx = memnew(JoypadOSX);
+#endif
 
 	power_manager = memnew(PowerOSX);
 
@@ -1875,12 +2075,17 @@ void OS_OSX::finalize() {
 	midi_driver.close();
 #endif
 
+#ifdef MAC_OS_X_10_5_FEATURES
 	CFNotificationCenterRemoveObserver(CFNotificationCenterGetDistributedCenter(), NULL, kTISNotifySelectedKeyboardInputSourceChanged, NULL);
+#endif
+
 	CGDisplayRemoveReconfigurationCallback(displays_arrangement_changed, NULL);
 
 	delete_main_loop();
 
+#ifdef OSX_JOYPAD_ENABLED
 	memdelete(joypad_osx);
+#endif
 	memdelete(input);
 
 	cursors_cache.clear();
@@ -2047,7 +2252,7 @@ void OS_OSX::set_cursor_shape(CursorShape p_shape) {
 				[[NSCursor openHandCursor] set];
 				break;
 			case CURSOR_FORBIDDEN:
-				[[NSCursor operationNotAllowedCursor] set];
+				[cursorFromSelector(@selector(operationNotAllowedCursor)) set];
 				break;
 			case CURSOR_VSIZE:
 				[cursorFromSelector(@selector(_windowResizeNorthSouthCursor), @selector(resizeUpDownCursor)) set];
@@ -2231,7 +2436,7 @@ void OS_OSX::warp_mouse_position(const Point2 &p_to) {
 		const NSRect contentRect = [window_view frame];
 		float displayScale = get_screen_max_scale();
 		NSRect pointInWindowRect = NSMakeRect(p_to.x / displayScale, contentRect.size.height - (p_to.y / displayScale) - 1, 0, 0);
-		NSPoint pointOnScreen = [[window_view window] convertRectToScreen:pointInWindowRect].origin;
+		NSPoint pointOnScreen = _window_rect_to_screen([window_view window], pointInWindowRect);
 
 		//point in scren coords
 		CGPoint lMouseWarpPos = { pointOnScreen.x, CGDisplayBounds(CGMainDisplayID()).size.height - pointOnScreen.y };
@@ -2244,6 +2449,7 @@ void OS_OSX::warp_mouse_position(const Point2 &p_to) {
 		if (mouse_mode != MOUSE_MODE_CONFINED && mouse_mode != MOUSE_MODE_CONFINED_HIDDEN) {
 			CGAssociateMouseAndMouseCursorPosition(true);
 		}
+		CFRelease(lEventRef);
 	}
 }
 
@@ -2382,38 +2588,67 @@ String OS_OSX::get_godot_dir_name() const {
 }
 
 String OS_OSX::get_system_dir(SystemDir p_dir, bool p_shared_storage) const {
-	NSSearchPathDirectory id;
+	NSSearchPathDirectory spid;
 	bool found = true;
+#ifndef MAC_OS_X_10_6_FEATURES
+	// Folders without an NSSearchPathDirectory constant in older SDKs; they
+	// still exist in the home folder, so resolve them directly.
+	const char *home_subdir = nullptr;
+#endif
 
 	switch (p_dir) {
 		case SYSTEM_DIR_DESKTOP: {
-			id = NSDesktopDirectory;
+			spid = NSDesktopDirectory;
 		} break;
 		case SYSTEM_DIR_DOCUMENTS: {
-			id = NSDocumentDirectory;
+			spid = NSDocumentDirectory;
 		} break;
 		case SYSTEM_DIR_DOWNLOADS: {
-			id = NSDownloadsDirectory;
+#ifdef MAC_OS_X_10_5_FEATURES
+			spid = NSDownloadsDirectory;
+#else
+			home_subdir = "Downloads"; // NSDownloadsDirectory is 10.5+.
+#endif
 		} break;
 		case SYSTEM_DIR_MOVIES: {
-			id = NSMoviesDirectory;
+#ifdef MAC_OS_X_10_6_FEATURES
+			spid = NSMoviesDirectory;
+#else
+			home_subdir = "Movies"; // NSMoviesDirectory is 10.6+.
+#endif
 		} break;
 		case SYSTEM_DIR_MUSIC: {
-			id = NSMusicDirectory;
+#ifdef MAC_OS_X_10_6_FEATURES
+			spid = NSMusicDirectory;
+#else
+			home_subdir = "Music"; // NSMusicDirectory is 10.6+.
+#endif
 		} break;
 		case SYSTEM_DIR_PICTURES: {
-			id = NSPicturesDirectory;
+#ifdef MAC_OS_X_10_6_FEATURES
+			spid = NSPicturesDirectory;
+#else
+			home_subdir = "Pictures"; // NSPicturesDirectory is 10.6+.
+#endif
 		} break;
 		default: {
 			found = false;
 		}
 	}
 
+#ifndef MAC_OS_X_10_6_FEATURES
+	if (home_subdir) {
+		String home;
+		home.parse_utf8([NSHomeDirectory() UTF8String]);
+		return home.plus_file(home_subdir);
+	}
+#endif
+
 	String ret;
 	if (found) {
-		NSArray *paths = NSSearchPathForDirectoriesInDomains(id, NSUserDomainMask, YES);
+		NSArray *paths = NSSearchPathForDirectoriesInDomains(spid, NSUserDomainMask, YES);
 		if (paths && [paths count] >= 1) {
-			char *utfs = strdup([[paths firstObject] UTF8String]);
+			char *utfs = strdup([[paths objectAtIndex:0] UTF8String]); // -firstObject is public from 10.7.
 			ret.parse_utf8(utfs);
 			free(utfs);
 		}
@@ -2428,15 +2663,21 @@ bool OS_OSX::can_draw() const {
 
 void OS_OSX::set_clipboard(const String &p_text) {
 	NSString *copiedString = [NSString stringWithUTF8String:p_text.utf8().get_data()];
-	NSArray *copiedStringArray = [NSArray arrayWithObject:copiedString];
 
 	NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+#ifdef MAC_OS_X_10_6_FEATURES
 	[pasteboard clearContents];
-	[pasteboard writeObjects:copiedStringArray];
+	[pasteboard writeObjects:[NSArray arrayWithObject:copiedString]];
+#else
+	[pasteboard declareTypes:[NSArray arrayWithObject:NSStringPboardType] owner:nil];
+	[pasteboard setString:copiedString forType:NSStringPboardType];
+#endif
 }
 
 String OS_OSX::get_clipboard() const {
 	NSPasteboard *pasteboard = [NSPasteboard generalPasteboard];
+
+#ifdef MAC_OS_X_10_6_FEATURES
 	NSArray *classArray = [NSArray arrayWithObject:[NSString class]];
 	NSDictionary *options = [NSDictionary dictionary];
 
@@ -2448,8 +2689,21 @@ String OS_OSX::get_clipboard() const {
 
 	NSArray *objectsToPaste = [pasteboard readObjectsForClasses:classArray options:options];
 	NSString *string = [objectsToPaste objectAtIndex:0];
-
 	char *utfs = strdup([string UTF8String]);
+
+#else
+	if (![[pasteboard types] containsObject:NSStringPboardType]) {
+		return "";
+	}
+
+	NSString *object = [pasteboard stringForType:NSStringPboardType];
+	if (!object) {
+		return "";
+	}
+
+	char *utfs = strdup([object UTF8String]);
+#endif
+
 	String ret;
 	ret.parse_utf8(utfs);
 	free(utfs);
@@ -2470,14 +2724,25 @@ Error OS_OSX::shell_open(String p_uri) {
 	NSURL *uri = [[NSURL alloc] initWithString:string];
 	// Escape special characters in filenames
 	if (!uri || !uri.scheme || [uri.scheme isEqual:@"file"]) {
+#if MAC_OS_X_VERSION_MIN_REQUIRED >= 1090
 		uri = [[NSURL alloc] initWithString:[string stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLFragmentAllowedCharacterSet]]];
+#else
+		// -stringByAddingPercentEncodingWithAllowedCharacters: is 10.9+.
+		uri = [[NSURL alloc] initWithString:[string stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding]];
+#endif
 	}
 	[[NSWorkspace sharedWorkspace] openURL:uri];
 	return OK;
 }
 
 String OS_OSX::get_locale() const {
+#ifdef MAC_OS_X_10_5_FEATURES
 	NSString *locale_code = [[NSLocale preferredLanguages] objectAtIndex:0];
+#else
+	// +preferredLanguages is 10.5+.
+	NSString *locale_code = [[NSLocale currentLocale] localeIdentifier];
+#endif
+
 	return String([locale_code UTF8String]).replace("-", "_");
 }
 
@@ -2571,7 +2836,7 @@ void OS_OSX::set_current_screen(int p_screen) {
 	bool was_fullscreen = false;
 	if (zoomed) {
 		// Temporary exit fullscreen mode to move window.
-		[window_object toggleFullScreen:nil];
+		set_window_fullscreen(false);
 		was_fullscreen = true;
 	}
 
@@ -2580,7 +2845,7 @@ void OS_OSX::set_current_screen(int p_screen) {
 
 	if (was_fullscreen) {
 		// Re-enter fullscreen mode.
-		[window_object toggleFullScreen:nil];
+		set_window_fullscreen(true);
 	}
 };
 
@@ -2619,14 +2884,17 @@ int OS_OSX::get_screen_dpi(int p_screen) const {
 
 		const NSSize displayPixelSize = [[description objectForKey:NSDeviceSize] sizeValue];
 		const CGSize displayPhysicalSize = CGDisplayScreenSize([[description objectForKey:@"NSScreenNumber"] unsignedIntValue]);
+#ifdef MAC_OS_X_10_7_FEATURES
 		float scale = [[screenArray objectAtIndex:p_screen] backingScaleFactor];
+#else
+		float scale = 1.0f; // No HiDPI before 10.7.
+#endif
 
 		float den2 = (displayPhysicalSize.width / 25.4f) * (displayPhysicalSize.width / 25.4f) + (displayPhysicalSize.height / 25.4f) * (displayPhysicalSize.height / 25.4f);
 		if (den2 > 0.0f) {
 			return ceil(sqrt(displayPixelSize.width * displayPixelSize.width + displayPixelSize.height * displayPixelSize.height) / sqrt(den2) * scale);
 		}
 	}
-
 	return 72;
 }
 
@@ -2638,8 +2906,20 @@ float OS_OSX::get_screen_refresh_rate(int p_screen) const {
 	NSArray *screenArray = [NSScreen screens];
 	if ((NSUInteger)p_screen < [screenArray count]) {
 		NSDictionary *description = [[screenArray objectAtIndex:p_screen] deviceDescription];
-		const CGDisplayModeRef displayMode = CGDisplayCopyDisplayMode([[description objectForKey:@"NSScreenNumber"] unsignedIntValue]);
+		const CGDirectDisplayID display_id = [[description objectForKey:@"NSScreenNumber"] unsignedIntValue];
+#ifdef MAC_OS_X_10_6_FEATURES
+		const CGDisplayModeRef displayMode = CGDisplayCopyDisplayMode(display_id);
 		const double displayRefreshRate = CGDisplayModeGetRefreshRate(displayMode);
+		CGDisplayModeRelease(displayMode);
+#else
+		// CGDisplayCopyDisplayMode() is 10.6+; use the older dictionary API.
+		double displayRefreshRate = 0.0;
+		CFDictionaryRef mode = CGDisplayCurrentMode(display_id);
+		CFNumberRef rate = mode ? (CFNumberRef)CFDictionaryGetValue(mode, kCGDisplayRefreshRate) : NULL;
+		if (rate) {
+			CFNumberGetValue(rate, kCFNumberDoubleType, &displayRefreshRate);
+		}
+#endif
 		return (float)displayRefreshRate;
 	}
 	ERR_PRINT("An error occurred while trying to get the screen refresh rate.");
@@ -2696,6 +2976,8 @@ float OS_OSX::get_screen_scale(int p_screen) const {
 		p_screen = get_current_screen();
 	}
 
+#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1070
+	// -backingScaleFactor is 10.7+ (checked at runtime below).
 	if (is_hidpi_allowed()) {
 		NSArray *screenArray = [NSScreen screens];
 		if ((NSUInteger)p_screen < [screenArray count]) {
@@ -2704,6 +2986,7 @@ float OS_OSX::get_screen_scale(int p_screen) const {
 			}
 		}
 	}
+#endif
 
 	return 1.f;
 }
@@ -2857,8 +3140,9 @@ void OS_OSX::set_window_fullscreen(bool p_enabled) {
 		[window_object setLevel:NSNormalWindowLevel];
 		if (layered_window)
 			set_window_per_pixel_transparency_enabled(false);
-		if (!resizable)
-			[window_object setStyleMask:[window_object styleMask] | NSWindowStyleMaskResizable];
+		if (!resizable) {
+			_set_window_style_mask(window_object, [window_object styleMask] | NSWindowStyleMaskResizable);
+		}
 		if (p_enabled) {
 			[window_object setContentMinSize:NSMakeSize(0, 0)];
 			[window_object setContentMaxSize:NSMakeSize(FLT_MAX, FLT_MAX)];
@@ -2872,13 +3156,29 @@ void OS_OSX::set_window_fullscreen(bool p_enabled) {
 				[window_object setContentMaxSize:NSMakeSize(size.x, size.y)];
 			}
 		}
+#ifdef MAC_OS_X_10_6_FEATURES
 		if (p_enabled) {
 			const NSUInteger presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
 			[NSApp setPresentationOptions:presentationOptions];
 		} else {
 			[NSApp setPresentationOptions:NSApplicationPresentationDefault];
 		}
+#endif
+#if defined(MAC_OS_X_10_7_FEATURES)
 		[window_object toggleFullScreen:nil];
+#elif defined(MAC_OS_X_10_6_FEATURES)
+		// No native full screen spaces before 10.7: with the Dock and menu bar
+		// hidden, zooming fills the screen.
+		[window_object performZoom:nil];
+#else
+		// 10.5: NSView full screen mode (-enterFullScreenMode: is 10.5+).
+		if (p_enabled) {
+			[window_view enterFullScreenMode:[NSScreen mainScreen] withOptions:nil];
+		} else {
+			[window_view exitFullScreenModeWithOptions:nil];
+			[window_object makeFirstResponder:window_view];
+		}
+#endif
 	}
 	zoomed = p_enabled;
 };
@@ -2893,9 +3193,9 @@ void OS_OSX::set_window_resizable(bool p_enabled) {
 	}
 
 	if (p_enabled)
-		[window_object setStyleMask:[window_object styleMask] | NSWindowStyleMaskResizable];
+		_set_window_style_mask(window_object, [window_object styleMask] | NSWindowStyleMaskResizable);
 	else if (!zoomed)
-		[window_object setStyleMask:[window_object styleMask] & ~NSWindowStyleMaskResizable];
+		_set_window_style_mask(window_object, [window_object styleMask] & ~NSWindowStyleMaskResizable);
 
 	resizable = p_enabled;
 };
@@ -2974,7 +3274,7 @@ bool OS_OSX::is_window_always_on_top() const {
 	if (zoomed) {
 		return on_top;
 	} else {
-		return [window_object level] == NSFloatingWindowLevel;
+		return (CGWindowLevel)[window_object level] == NSFloatingWindowLevel;
 	}
 }
 
@@ -3035,9 +3335,9 @@ void OS_OSX::set_borderless_window(bool p_borderless) {
 	[window_object orderOut:nil];
 
 	if (p_borderless) {
-		[window_object setStyleMask:NSWindowStyleMaskBorderless];
+		_set_window_style_mask(window_object, NSWindowStyleMaskBorderless);
 	} else {
-		[window_object setStyleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | (resizable ? NSWindowStyleMaskResizable : 0)];
+		_set_window_style_mask(window_object, NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | (resizable ? NSWindowStyleMaskResizable : 0));
 
 		// Force update of the window styles
 		NSRect frameRect = [window_object frame];
@@ -3058,23 +3358,25 @@ bool OS_OSX::get_borderless_window() {
 }
 
 String OS_OSX::get_executable_path() const {
+#ifdef MAC_OS_X_10_5_FEATURES
 	int ret;
 	pid_t pid;
 	char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
 
 	pid = getpid();
 	ret = proc_pidpath(pid, pathbuf, sizeof(pathbuf));
-	if (ret <= 0) {
-		return OS::get_executable_path();
-	} else {
+	if (ret > 0) {
 		String path;
 		path.parse_utf8(pathbuf);
 
 		return path;
 	}
+#endif
+	return OS::get_executable_path();
 }
 
 Error OS_OSX::execute(const String &p_path, const List<String> &p_arguments, bool p_blocking, ProcessID *r_child_id, String *r_pipe, int *r_exitcode, bool read_stderr, Mutex *p_pipe_mutex, bool p_open_console) {
+#if defined(OSX_HAS_AT_AVAILABLE) && MAC_OS_X_VERSION_MAX_ALLOWED >= 101500
 	if (@available(macOS 10.15, *)) {
 		NSString *nsappname = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleName"];
 		// If executable is bundled, always execute editor instances using NSWorkspace to ensure app window is registered and activated correctly.
@@ -3123,23 +3425,38 @@ Error OS_OSX::execute(const String &p_path, const List<String> &p_arguments, boo
 		} else {
 			return OS_Unix::execute(p_path, p_arguments, p_blocking, r_child_id, r_pipe, r_exitcode, read_stderr, p_pipe_mutex, p_open_console);
 		}
-	} else {
-		return OS_Unix::execute(p_path, p_arguments, p_blocking, r_child_id, r_pipe, r_exitcode, read_stderr, p_pipe_mutex, p_open_console);
 	}
+#endif
+	return OS_Unix::execute(p_path, p_arguments, p_blocking, r_child_id, r_pipe, r_exitcode, read_stderr, p_pipe_mutex, p_open_console);
 }
 
 // Returns string representation of keys, if they are printable.
 //
 static NSString *createStringForKeys(const CGKeyCode *keyCode, int length) {
+#ifdef MAC_OS_X_10_5_FEATURES
 	TISInputSourceRef currentKeyboard = TISCopyCurrentKeyboardInputSource();
 	if (!currentKeyboard)
 		return nil;
-
+	
 	CFDataRef layoutData = (CFDataRef)TISGetInputSourceProperty(currentKeyboard, kTISPropertyUnicodeKeyLayoutData);
 	if (!layoutData)
 		return nil;
-
 	const UCKeyboardLayout *keyboardLayout = (const UCKeyboardLayout *)CFDataGetBytePtr(layoutData);
+#else
+	KeyboardLayoutRef keyboardLayoutRef;
+	KeyboardLayoutKind layoutKind;
+
+	if (KLGetCurrentKeyboardLayout(&keyboardLayoutRef) != noErr)
+		return nil;
+
+	if (KLGetKeyboardLayoutProperty(keyboardLayoutRef, kKLKind, (const void **)&layoutKind) != noErr)
+		return nil;
+
+	UCKeyboardLayout *keyboardLayout;
+	if (KLGetKeyboardLayoutProperty(keyboardLayoutRef, kKLuchrData, (const void **)&keyboardLayout) != noErr)
+		return nil;
+#endif
+
 
 	OSStatus err;
 	CFMutableStringRef output = CFStringCreateMutable(NULL, 0);
@@ -3174,13 +3491,17 @@ static NSString *createStringForKeys(const CGKeyCode *keyCode, int length) {
 }
 
 void _update_keyboard_layouts() {
-	@autoreleasepool {
+#ifdef MAC_OS_X_10_5_FEATURES
+	// Text Input Sources are 10.5+. Written without @autoreleasepool and
+	// dictionary literals so old GCC can compile it.
+	{
+		NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
 		TISInputSourceRef cur_source = TISCopyCurrentKeyboardInputSource();
 		NSString *cur_name = (NSString *)TISGetInputSourceProperty(cur_source, kTISPropertyLocalizedName);
 		CFRelease(cur_source);
 
 		// Enum IME layouts
-		NSDictionary *filter_ime = @{ (NSString *)kTISPropertyInputSourceType : (NSString *)kTISTypeKeyboardInputMode };
+		NSDictionary *filter_ime = [NSDictionary dictionaryWithObject:(NSString *)kTISTypeKeyboardInputMode forKey:(NSString *)kTISPropertyInputSourceType];
 		NSArray *list_ime = (NSArray *)TISCreateInputSourceList((CFDictionaryRef)filter_ime, false);
 		for (NSUInteger i = 0; i < [list_ime count]; i++) {
 			LayoutInfo ly;
@@ -3198,7 +3519,7 @@ void _update_keyboard_layouts() {
 		[list_ime release];
 
 		// Enum plain keyboard layouts
-		NSDictionary *filter_kbd = @{ (NSString *)kTISPropertyInputSourceType : (NSString *)kTISTypeKeyboardLayout };
+		NSDictionary *filter_kbd = [NSDictionary dictionaryWithObject:(NSString *)kTISTypeKeyboardLayout forKey:(NSString *)kTISPropertyInputSourceType];
 		NSArray *list_kbd = (NSArray *)TISCreateInputSourceList((CFDictionaryRef)filter_kbd, false);
 		for (NSUInteger i = 0; i < [list_kbd count]; i++) {
 			LayoutInfo ly;
@@ -3214,11 +3535,13 @@ void _update_keyboard_layouts() {
 			}
 		}
 		[list_kbd release];
+		[pool release];
 	}
-
+#endif
 	// Update latin variant
 	latin_variant = OS::LATIN_KEYBOARD_QWERTY;
 
+#ifdef MAC_OS_X_10_5_FEATURES
 	CGKeyCode keys[] = { kVK_ANSI_Q, kVK_ANSI_W, kVK_ANSI_E, kVK_ANSI_R, kVK_ANSI_T, kVK_ANSI_Y };
 	NSString *test = createStringForKeys(keys, 6);
 
@@ -3237,6 +3560,7 @@ void _update_keyboard_layouts() {
 	}
 
 	[test release];
+#endif
 
 	keyboard_layout_dirty = false;
 }
@@ -3265,7 +3589,8 @@ void OS_OSX::keyboard_set_current_layout(int p_index) {
 
 	NSString *cur_name = [NSString stringWithUTF8String:kbd_layouts[p_index].name.utf8().get_data()];
 
-	NSDictionary *filter_kbd = @{ (NSString *)kTISPropertyInputSourceType : (NSString *)kTISTypeKeyboardLayout };
+#ifdef MAC_OS_X_10_5_FEATURES
+	NSDictionary *filter_kbd = [NSDictionary dictionaryWithObject:(NSString *)kTISTypeKeyboardLayout forKey:(NSString *)kTISPropertyInputSourceType];
 	NSArray *list_kbd = (NSArray *)TISCreateInputSourceList((CFDictionaryRef)filter_kbd, false);
 	for (NSUInteger i = 0; i < [list_kbd count]; i++) {
 		NSString *name = (NSString *)TISGetInputSourceProperty((TISInputSourceRef)[list_kbd objectAtIndex:i], kTISPropertyLocalizedName);
@@ -3276,7 +3601,7 @@ void OS_OSX::keyboard_set_current_layout(int p_index) {
 	}
 	[list_kbd release];
 
-	NSDictionary *filter_ime = @{ (NSString *)kTISPropertyInputSourceType : (NSString *)kTISTypeKeyboardInputMode };
+	NSDictionary *filter_ime = [NSDictionary dictionaryWithObject:(NSString *)kTISTypeKeyboardInputMode forKey:(NSString *)kTISPropertyInputSourceType];
 	NSArray *list_ime = (NSArray *)TISCreateInputSourceList((CFDictionaryRef)filter_ime, false);
 	for (NSUInteger i = 0; i < [list_ime count]; i++) {
 		NSString *name = (NSString *)TISGetInputSourceProperty((TISInputSourceRef)[list_ime objectAtIndex:i], kTISPropertyLocalizedName);
@@ -3286,6 +3611,7 @@ void OS_OSX::keyboard_set_current_layout(int p_index) {
 		}
 	}
 	[list_ime release];
+#endif
 }
 
 int OS_OSX::keyboard_get_current_layout() const {
@@ -3422,7 +3748,9 @@ void OS_OSX::push_input(const Ref<InputEvent> &p_event) {
 
 void OS_OSX::force_process_input() {
 	process_events(); // get rid of pending events
+#ifdef OSX_JOYPAD_ENABLED
 	joypad_osx->process_joypads();
+#endif
 }
 
 void OS_OSX::pre_wait_observer_cb(CFRunLoopObserverRef p_observer, CFRunLoopActivity p_activiy, void *p_context) {
@@ -3461,7 +3789,9 @@ void OS_OSX::run() {
 	while (!force_quit && !quit) {
 		@try {
 			process_events(); // get rid of pending events
+#ifdef OSX_JOYPAD_ENABLED
 			joypad_osx->process_joypads();
+#endif
 
 			if (Main::iteration()) {
 				quit = true;
@@ -3492,7 +3822,7 @@ void OS_OSX::set_mouse_mode(MouseMode p_mode) {
 
 		const NSRect contentRect = [window_view frame];
 		NSRect pointInWindowRect = NSMakeRect(contentRect.size.width / 2, contentRect.size.height / 2, 0, 0);
-		NSPoint pointOnScreen = [[window_view window] convertRectToScreen:pointInWindowRect].origin;
+		NSPoint pointOnScreen = _window_rect_to_screen([window_view window], pointInWindowRect);
 		CGPoint lMouseWarpPos = { pointOnScreen.x, CGDisplayBounds(CGMainDisplayID()).size.height - pointOnScreen.y };
 		CGWarpMouseCursorPosition(lMouseWarpPos);
 	} else if (p_mode == MOUSE_MODE_HIDDEN) {
@@ -3513,7 +3843,8 @@ void OS_OSX::set_mouse_mode(MouseMode p_mode) {
 		CGAssociateMouseAndMouseCursorPosition(true);
 	}
 
-	last_warp = [[NSProcessInfo processInfo] systemUptime];
+
+	last_warp = _get_system_uptime();
 	ignore_warp = true;
 	warp_events.clear();
 	mouse_mode = p_mode;
@@ -3546,15 +3877,26 @@ int OS_OSX::get_power_percent_left() {
 }
 
 Error OS_OSX::move_to_trash(const String &p_path) {
+	NSString *path = [NSString stringWithUTF8String:p_path.utf8().get_data()];
+#if MAC_OS_X_VERSION_MIN_REQUIRED >= 1080
 	NSFileManager *fm = [NSFileManager defaultManager];
-	NSURL *url = [NSURL fileURLWithPath:@(p_path.utf8().get_data())];
+	NSURL *url = [NSURL fileURLWithPath:path];
 	NSError *err;
 
 	if (![fm trashItemAtURL:url resultingItemURL:nil error:&err]) {
 		ERR_PRINT("trashItemAtURL error: " + String::utf8(err.localizedDescription.UTF8String));
 		return FAILED;
 	}
-
+#else
+	// -trashItemAtURL: is 10.8+; use the older NSWorkspace file operation.
+	NSString *dir = [path stringByDeletingLastPathComponent];
+	NSArray *files = [NSArray arrayWithObject:[path lastPathComponent]];
+	NSInteger tag = 0;
+	if (![[NSWorkspace sharedWorkspace] performFileOperation:NSWorkspaceRecycleOperation source:dir destination:@"" files:files tag:&tag]) {
+		ERR_PRINT("NSWorkspaceRecycleOperation failed for: " + p_path);
+		return FAILED;
+	}
+#endif
 	return OK;
 }
 

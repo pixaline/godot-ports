@@ -362,13 +362,20 @@ extern "C" {
 
 #ifndef SLJIT_CACHE_FLUSH
 
+/* -- GODOT start -- */
+/* sys_icache_invalidate() is 10.5+; older targets use the generic paths. */
+#if defined __APPLE__
+#include <AvailabilityMacros.h>
+#endif
+/* -- GODOT end -- */
+
 #if (defined SLJIT_CONFIG_X86 && SLJIT_CONFIG_X86) \
 	|| (defined SLJIT_CONFIG_S390X && SLJIT_CONFIG_S390X)
 
 /* Not required to implement on archs with unified caches. */
 #define SLJIT_CACHE_FLUSH(from, to)
 
-#elif defined __APPLE__
+#elif defined __APPLE__ && (!defined MAC_OS_X_VERSION_MIN_REQUIRED || MAC_OS_X_VERSION_MIN_REQUIRED >= 1050)
 
 /* Supported by all macs since Mac OS 10.5.
    However, it does not work on non-jailbroken iOS devices,

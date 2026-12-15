@@ -54,7 +54,7 @@
 #include "servers/navigation_server.h"
 
 // Used to test for GLES3 support.
-#ifndef SERVER_ENABLED
+#if !defined(SERVER_ENABLED) && !defined(GLES3_DISABLED)
 #include "drivers/gles3/rasterizer_gles3.h"
 #endif
 
@@ -853,10 +853,10 @@ public:
 		rasterizer_button_group.instance();
 
 		// Enable GLES3 by default as it's the default value for the project setting.
-#ifndef SERVER_ENABLED
+#if !defined(SERVER_ENABLED) && !defined(GLES3_DISABLED)
 		bool gles3_viable = RasterizerGLES3::is_viable() == OK;
 #else
-		// Whatever, project manager isn't even used in headless builds.
+		// Headless builds don't use the project manager; builds with gles3=no can't run it.
 		bool gles3_viable = false;
 #endif
 

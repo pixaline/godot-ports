@@ -38,11 +38,14 @@
 	self->have_utterance = false;
 	self->last_utterance = -1;
 	self->paused = false;
+#ifdef TTS_OSX_AVSPEECH
 	if (@available(macOS 10.14, *)) {
 		self->synth = [[AVSpeechSynthesizer alloc] init];
 		[self->synth setDelegate:self];
 		print_verbose("Text-to-Speech: AVSpeechSynthesizer initialized.");
-	} else {
+	} else
+#endif
+	{
 		self->synth = [[NSSpeechSynthesizer alloc] init];
 		[self->synth setDelegate:self];
 		print_verbose("Text-to-Speech: NSSpeechSynthesizer initialized.");
@@ -50,6 +53,7 @@
 	return self;
 }
 
+#ifdef TTS_OSX_AVSPEECH
 // AVSpeechSynthesizer callback (macOS 10.14+)
 
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)av_synth willSpeakRangeOfSpeechString:(NSRange)characterRange utterance:(AVSpeechUtterance *)utterance API_AVAILABLE(macosx(10.14)) {
@@ -86,6 +90,8 @@
 	[self update];
 }
 
+#endif // TTS_OSX_AVSPEECH
+
 // NSSpeechSynthesizer callback (macOS 10.4+)
 
 - (void)speechSynthesizer:(NSSpeechSynthesizer *)ns_synth willSpeakWord:(NSRange)characterRange ofString:(NSString *)string {
@@ -121,6 +127,7 @@
 	if (!speaking && queue.size() > 0) {
 		OS::TTSUtterance &message = queue.front()->get();
 
+#ifdef TTS_OSX_AVSPEECH
 		if (@available(macOS 10.14, *)) {
 			AVSpeechSynthesizer *av_synth = synth;
 			AVSpeechUtterance *new_utterance = [[AVSpeechUtterance alloc] initWithString:[NSString stringWithUTF8String:message.text.utf8().get_data()]];
@@ -135,13 +142,20 @@
 
 			ids[new_utterance] = message.id;
 			[av_synth speakUtterance:new_utterance];
-		} else {
+		} else
+#endif
+		{
 			NSSpeechSynthesizer *ns_synth = synth;
+#ifdef MAC_OS_X_10_5_FEATURES
+			// Speech properties and -setVolume: are 10.5+.
 			[ns_synth setObject:nil forProperty:NSSpeechResetProperty error:nil];
+#endif
 			[ns_synth setVoice:[NSString stringWithUTF8String:message.voice.utf8().get_data()]];
+#ifdef MAC_OS_X_10_5_FEATURES
 			int base_pitch = [[ns_synth objectForProperty:NSSpeechPitchBaseProperty error:nil] intValue];
 			[ns_synth setObject:[NSNumber numberWithInt:(base_pitch * (message.pitch / 2.f + 0.5f))] forProperty:NSSpeechPitchBaseProperty error:nullptr];
 			[ns_synth setVolume:(Math::range_lerp(message.volume, 0.f, 100.f, 0.f, 1.f))];
+#endif
 			[ns_synth setRate:(message.rate * 200)];
 
 			last_utterance = message.id;
@@ -156,23 +170,35 @@
 }
 
 - (void)pauseSpeaking {
+#ifdef TTS_OSX_AVSPEECH
 	if (@available(macOS 10.14, *)) {
 		AVSpeechSynthesizer *av_synth = synth;
 		[av_synth pauseSpeakingAtBoundary:AVSpeechBoundaryImmediate];
-	} else {
+	} else
+#endif
+	{
 		NSSpeechSynthesizer *ns_synth = synth;
-		[ns_synth pauseSpeakingAtBoundary:NSSpeechImmediateBoundary];
+#ifdef MAC_OS_X_10_5_FEATURES
+		[ns_synth pauseSpeakingAtBoundary:NSSpeechImmediateBoundary]; // 10.5+
+#else
+		[ns_synth stopSpeaking];
+#endif
 	}
 	paused = true;
 }
 
 - (void)resumeSpeaking {
+#ifdef TTS_OSX_AVSPEECH
 	if (@available(macOS 10.14, *)) {
 		AVSpeechSynthesizer *av_synth = synth;
 		[av_synth continueSpeaking];
-	} else {
+	} else
+#endif
+	{
+#ifdef MAC_OS_X_10_5_FEATURES
 		NSSpeechSynthesizer *ns_synth = synth;
-		[ns_synth continueSpeaking];
+		[ns_synth continueSpeaking]; // 10.5+
+#endif
 	}
 	paused = false;
 }
@@ -183,10 +209,13 @@
 		OS::get_singleton()->tts_post_utterance_event(OS::TTS_UTTERANCE_CANCELED, message.id);
 	}
 	queue.clear();
+#ifdef TTS_OSX_AVSPEECH
 	if (@available(macOS 10.14, *)) {
 		AVSpeechSynthesizer *av_synth = synth;
 		[av_synth stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
-	} else {
+	} else
+#endif
+	{
 		NSSpeechSynthesizer *ns_synth = synth;
 		if (have_utterance) {
 			OS::get_singleton()->tts_post_utterance_event(OS::TTS_UTTERANCE_CANCELED, last_utterance);
@@ -203,10 +232,13 @@
 }
 
 - (bool)isPaused {
+#ifdef TTS_OSX_AVSPEECH
 	if (@available(macOS 10.14, *)) {
 		AVSpeechSynthesizer *av_synth = synth;
 		return [av_synth isPaused];
-	} else {
+	} else
+#endif
+	{
 		return paused;
 	}
 }
@@ -239,6 +271,7 @@
 
 - (Array)getVoices {
 	Array list;
+#ifdef TTS_OSX_AVSPEECH
 	if (@available(macOS 10.14, *)) {
 		for (AVSpeechSynthesisVoice *voice in [AVSpeechSynthesisVoice speechVoices]) {
 			NSString *voiceIdentifierString = [voice identifier];
@@ -250,8 +283,13 @@
 			voice_d["language"] = String::utf8([voiceLocaleIdentifier UTF8String]);
 			list.push_back(voice_d);
 		}
-	} else {
-		for (NSString *voiceIdentifierString in [NSSpeechSynthesizer availableVoices]) {
+	} else
+#endif
+	{
+		// Indexed loop: fast enumeration needs Objective-C 2.0 (10.5+ compilers).
+		NSArray *voices = [NSSpeechSynthesizer availableVoices];
+		for (NSUInteger i = 0; i < [voices count]; i++) {
+			NSString *voiceIdentifierString = [voices objectAtIndex:i];
 			NSString *voiceLocaleIdentifier = [[NSSpeechSynthesizer attributesForVoice:voiceIdentifierString] objectForKey:NSVoiceLocaleIdentifier];
 			NSString *voiceName = [[NSSpeechSynthesizer attributesForVoice:voiceIdentifierString] objectForKey:NSVoiceName];
 			Dictionary voice_d;

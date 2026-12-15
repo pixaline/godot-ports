@@ -50,8 +50,10 @@ uint64_t Thread::_thread_id_hash(const std::thread::id &p_t) {
 }
 
 Thread::ID Thread::main_thread_id = _thread_id_hash(std::this_thread::get_id());
+#ifndef THREAD_LOCAL_UNSUPPORTED
 static thread_local Thread::ID caller_id = 0;
 static thread_local bool caller_id_cached = false;
+#endif
 
 void Thread::_set_platform_funcs(
 		Error (*p_set_name_func)(const String &),
@@ -65,8 +67,10 @@ void Thread::_set_platform_funcs(
 }
 
 void Thread::callback(Thread *p_self, const Settings &p_settings, Callback p_callback, void *p_userdata) {
+#ifndef THREAD_LOCAL_UNSUPPORTED
 	caller_id = _thread_id_hash(p_self->thread.get_id());
 	caller_id_cached = true;
+#endif
 
 	if (set_priority_func) {
 		set_priority_func(p_settings.priority);
@@ -130,6 +134,10 @@ Thread::~Thread() {
 }
 
 Thread::ID Thread::get_caller_id() {
+#ifdef THREAD_LOCAL_UNSUPPORTED
+	// No thread-local cache available; hashing pthread_self() is cheap enough.
+	return _thread_id_hash(std::this_thread::get_id());
+#else
 	if (likely(caller_id_cached)) {
 		return caller_id;
 	} else {
@@ -137,6 +145,7 @@ Thread::ID Thread::get_caller_id() {
 		caller_id_cached = true;
 		return caller_id;
 	}
+#endif
 }
 #endif
 #endif // PLATFORM_THREAD_OVERRIDE

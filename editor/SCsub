@@ -80,9 +80,12 @@ if env["tools"]:
     # layouts to be displayed properly: ar,bn,fa,he,hi,ml,si,ta,te,ur.
 
     # Editor translations
+    # With editor_translations=no, empty tables are generated (English only).
     to_include = (
         "bg,ca,cs,de,el,eo,es_AR,es,fi,fr,gl,hu,id,it,ja,ko,lv,ms,nb,nl,pl,pt_BR,pt,ro,ru,sk,sv,th,tr,uk,vi,zh_CN,zh_TW"
     ).split(",")
+    if not env["editor_translations"]:
+        to_include = []
     tlist = [env.Dir("#editor/translations").abspath + "/" + f + ".po" for f in to_include]
     env.Depends("#editor/editor_translations.gen.h", tlist)
     env.CommandNoCache(
@@ -90,7 +93,7 @@ if env["tools"]:
     )
 
     # Documentation translations
-    to_include = "de,es,fr,ja,zh_CN".split(",")
+    to_include = "de,es,fr,ja,zh_CN".split(",") if env["editor_translations"] else []
     tlist = [env.Dir("#doc/translations").abspath + "/" + f + ".po" for f in to_include]
     env.Depends("#editor/doc_translations.gen.h", tlist)
     env.CommandNoCache(
@@ -102,6 +105,17 @@ if env["tools"]:
     flist.extend(glob.glob(env.Dir("#thirdparty").abspath + "/fonts/*.otf"))
     flist.extend(glob.glob(env.Dir("#thirdparty").abspath + "/fonts/*.woff"))
     flist.extend(glob.glob(env.Dir("#thirdparty").abspath + "/fonts/*.woff2"))
+    if not env["editor_font_fallbacks"]:
+        fallback_fonts = [
+            "DroidSansFallback",
+            "DroidSansJapanese",
+            "NotoNaskhArabicUI_Regular",
+            "NotoSansHebrew_Regular",
+            "NotoSansThaiUI_Regular",
+            "NotoSansDevanagariUI_Regular",
+        ]
+        flist = [f for f in flist if os.path.splitext(os.path.basename(f))[0] not in fallback_fonts]
+        env.Append(CPPDEFINES=["EDITOR_FONT_FALLBACKS_DISABLED"])
     flist.sort()
     env.Depends("#editor/builtin_fonts.gen.h", flist)
     env.CommandNoCache("#editor/builtin_fonts.gen.h", flist, run_in_subprocess(editor_builders.make_fonts_header))

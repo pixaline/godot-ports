@@ -31,6 +31,10 @@
 #ifndef JOYPAD_OSX_H
 #define JOYPAD_OSX_H
 
+#include "core/typedefs.h" // platform_config.h: OSX_JOYPAD_ENABLED
+
+#ifdef OSX_JOYPAD_ENABLED
+
 #ifdef MACOS_10_0_4
 #include <IOKit/hidsystem/IOHIDUsageTables.h>
 #else
@@ -120,5 +124,7 @@ public:
 	JoypadOSX();
 	~JoypadOSX();
 };
+
+#endif // OSX_JOYPAD_ENABLED
 
 #endif // JOYPAD_OSX_H

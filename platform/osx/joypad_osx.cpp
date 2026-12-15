@@ -30,6 +30,8 @@
 
 #include "joypad_osx.h"
 
+#ifdef OSX_JOYPAD_ENABLED
+
 #include <machine/endian.h>
 
 #define GODOT_JOY_LOOP_RUN_MODE CFSTR("GodotJoypad")
@@ -250,6 +252,9 @@ void JoypadOSX::_device_added(IOReturn p_res, IOHIDDeviceRef p_device) {
 	joypad new_joypad;
 	if (is_joypad(p_device)) {
 		configure_joypad(p_device, &new_joypad);
+		// IOHIDDeviceGetService() is 10.6+: not declared by older SDKs, and
+		// weak-linked (checked at runtime) for older deployment targets.
+#if MAC_OS_X_VERSION_MAX_ALLOWED >= 1060
 #if MAC_OS_X_VERSION_MIN_REQUIRED < 1060
 		if (IOHIDDeviceGetService) {
 #endif
@@ -259,6 +264,7 @@ void JoypadOSX::_device_added(IOReturn p_res, IOHIDDeviceRef p_device) {
 			}
 #if MAC_OS_X_VERSION_MIN_REQUIRED < 1060
 		}
+#endif
 #endif
 		device_list.push_back(new_joypad);
 	}
@@ -617,3 +623,5 @@ JoypadOSX::~JoypadOSX() {
 	CFRelease(hid_manager);
 	hid_manager = NULL;
 }
+
+#endif // OSX_JOYPAD_ENABLED

@@ -1,0 +1,69 @@
+diff --git a/cctools/ld64/src/ld/passes/branch_island.cpp b/cctools/ld64/src/ld/passes/branch_island.cpp
+index bc3e9e9..9b30d21 100644
+--- a/cctools/ld64/src/ld/passes/branch_island.cpp
++++ b/cctools/ld64/src/ld/passes/branch_island.cpp
+@@ -78,6 +78,10 @@ public:
+ 	virtual uint64_t	objectAddress() const	{ return 0; }
+ 	virtual void		copyRawContent(uint8_t buffer[]) const {
+ 		int64_t displacement = _target->finalAddress() - this->finalAddress();
++		// The last island in a chain branches to the real target, which may be
++		// target+offset (e.g. "bl saveGPR+0x40"); intermediate islands don't.
++		if ( _target->contentType() != ld::Atom::typeBranchIsland )
++			displacement += _finalTarget.offset;
+ 		const int64_t bl_sixteenMegLimit = 0x00FFFFFF;
+ 		if ( _target->contentType() == ld::Atom::typeBranchIsland ) {
+ 			// try optimizing away intermediate islands
+@@ -551,10 +555,12 @@ static void makeIslandsForSection(const Options& opts, ld::Internal& state, ld::
+ 		const ld::Atom* target = NULL;
+ 		uint64_t addend = 0;
+ 		ld::Fixup* fixupWithTarget = NULL;
++		ld::Fixup* fixupWithAddend = NULL;
+ 		for (ld::Fixup::iterator fit = atom->fixupsBegin(), end=atom->fixupsEnd(); fit != end; ++fit) {
+ 			if ( fit->firstInCluster() ) {
+ 				target = NULL;
+ 				fixupWithTarget = NULL;
++				fixupWithAddend = NULL;
+ 				addend = 0;
+ 			}
+ 			switch ( fit->binding ) {
+@@ -575,6 +581,7 @@ static void makeIslandsForSection(const Options& opts, ld::Internal& state, ld::
+ 			switch (fit->kind) {
+ 				case ld::Fixup::kindAddAddend:
+ 					addend = fit->u.addend;
++					fixupWithAddend = fit;
+ 					break;
+ 				case ld::Fixup::kindStorePPCBranch24:
+ 				case ld::Fixup::kindStoreTargetAddressPPCBranch24:
+@@ -623,6 +630,10 @@ static void makeIslandsForSection(const Options& opts, ld::Internal& state, ld::
+ 					if (_s_log) fprintf(stderr, "using island %p %s for branch to %s from %s\n", island, island->name(), target->name(), atom->name());
+ 					fixupWithTarget->u.target = island;
+ 					fixupWithTarget->binding = ld::Fixup::bindingDirectlyBound;
++					// The island already includes the addend (finalTargetAndOffset);
++					// keeping it here would branch to island+addend instead.
++					if ( fixupWithAddend != NULL )
++						fixupWithAddend->u.addend = 0;
+ 				}
+ 				else if ( displacement > kBranchLimit ) {
+ 					// create forward branch chain
+@@ -651,6 +662,10 @@ static void makeIslandsForSection(const Options& opts, ld::Internal& state, ld::
+ 					if (_s_log) fprintf(stderr, "using island %p %s for branch to %s from %s\n", nextTarget, nextTarget->name(), target->name(), atom->name());
+ 					fixupWithTarget->u.target = nextTarget;
+ 					fixupWithTarget->binding = ld::Fixup::bindingDirectlyBound;
++					// The island already includes the addend (finalTargetAndOffset);
++					// keeping it here would branch to island+addend instead.
++					if ( fixupWithAddend != NULL )
++						fixupWithAddend->u.addend = 0;
+ 				}
+ 				else if ( displacement < (-kBranchLimit) ) {
+ 					// create back branching chain
+@@ -678,6 +693,10 @@ static void makeIslandsForSection(const Options& opts, ld::Internal& state, ld::
+ 					if (_s_log) fprintf(stderr, "using back island %p %s for %s\n", prevTarget, prevTarget->name(), atom->name());
+ 					fixupWithTarget->u.target = prevTarget;
+ 					fixupWithTarget->binding = ld::Fixup::bindingDirectlyBound;
++					// The island already includes the addend (finalTargetAndOffset);
++					// keeping it here would branch to island+addend instead.
++					if ( fixupWithAddend != NULL )
++						fixupWithAddend->u.addend = 0;
+ 				}
+ 			}
+ 		}

@@ -39,7 +39,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#if defined(DEBUG_ENABLED)
+// backtrace() (execinfo.h) is 10.5+.
+#if defined(DEBUG_ENABLED) && defined(MAC_OS_X_10_5_FEATURES)
 #define CRASH_HANDLER_ENABLED 1
 #endif
 
@@ -54,7 +55,11 @@
 #include <mach-o/getsect.h>
 
 static uint64_t load_address() {
+#ifdef __LP64__
 	const struct segment_command_64 *cmd = getsegbyname("__TEXT");
+#else
+	const struct segment_command *cmd = getsegbyname("__TEXT");
+#endif
 	char full_path[1024];
 	uint32_t size = sizeof(full_path);
 

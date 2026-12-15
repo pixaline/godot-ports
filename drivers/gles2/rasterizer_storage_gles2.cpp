@@ -138,7 +138,7 @@ int32_t RasterizerStorageGLES2::safe_gl_get_integer(unsigned int p_gl_param_name
 	// There is no glGetInteger64v in the base GLES2 spec as far as I can see.
 	// So we will just have a capped 32 bit version for GLES2.
 	int32_t temp;
-	glGetIntegerv(p_gl_param_name, &temp);
+	glGetIntegerv(p_gl_param_name, (GLint *)&temp);
 	temp = MIN(temp, p_max_accepted);
 	return temp;
 }
@@ -6330,7 +6330,18 @@ void RasterizerStorageGLES2::initialize() {
 	config.max_texture_image_units = safe_gl_get_integer(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS, Config::max_desired_texture_image_units);
 	gl_wrapper.initialize(config.max_texture_image_units);
 
-#ifdef GLES_OVER_GL
+#if defined(GLES_OVER_GL) && !defined(GLAD_ENABLED)
+	// Legacy desktop GL through system headers (old macOS targets): this
+	// hardware predates GL 3, so query features instead of assuming them.
+	config.float_texture_supported = config.extensions.has("GL_ARB_texture_float");
+	config.s3tc_supported = config.extensions.has("GL_EXT_texture_compression_s3tc");
+	config.pvrtc_supported = false;
+	config.etc1_supported = false;
+	// NPOT is core in GL 2.0, but GL 2.0-era GPUs that don't advertise the
+	// extension fall back to software for NPOT repeat/mipmaps.
+	config.support_npot_repeat_mipmap = config.extensions.has("GL_ARB_texture_non_power_of_two");
+	config.depth_buffer_internalformat = GL_DEPTH_COMPONENT24;
+#elif defined(GLES_OVER_GL)
 	config.float_texture_supported = true;
 	config.s3tc_supported = true;
 	config.pvrtc_supported = false;
@@ -6388,6 +6399,14 @@ void RasterizerStorageGLES2::initialize() {
 
 	// Check for multisample support
 	config.multisample_supported = config.extensions.has("GL_EXT_framebuffer_multisample") || config.extensions.has("GL_EXT_multisampled_render_to_texture") || config.extensions.has("GL_APPLE_framebuffer_multisample");
+#if defined(GLES_OVER_GL) && !defined(GLAD_ENABLED)
+#ifdef GL_LEGACY_OSX_NO_MSAA
+	config.multisample_supported = false;
+#else
+	// The MSAA resolve uses glBlitFramebuffer, which isn't core in legacy GL.
+	config.multisample_supported = config.multisample_supported && config.extensions.has("GL_EXT_framebuffer_blit");
+#endif
+#endif
 
 #ifdef GLES_OVER_GL
 	//TODO: causes huge problems with desktop video drivers. Making false for now, needs to be true to render SCREEN_TEXTURE mipmaps
@@ -6398,7 +6417,12 @@ void RasterizerStorageGLES2::initialize() {
 #endif
 
 #ifdef GLES_OVER_GL
+#ifdef GLAD_ENABLED
 	config.use_rgba_2d_shadows = false;
+#else
+	// R32F needs float textures and ARB_texture_rg; otherwise pack into RGBA8.
+	config.use_rgba_2d_shadows = !(config.float_texture_supported && config.extensions.has("GL_ARB_texture_rg"));
+#endif
 	config.support_depth_texture = true;
 	config.use_rgba_3d_shadows = false;
 	config.support_depth_cubemaps = true;
@@ -6520,10 +6544,10 @@ void RasterizerStorageGLES2::initialize() {
 	frame.current_rt = nullptr;
 	frame.clear_request = false;
 
-	glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, &config.max_vertex_texture_image_units);
-	glGetIntegerv(GL_MAX_TEXTURE_SIZE, &config.max_texture_size);
-	glGetIntegerv(GL_MAX_CUBE_MAP_TEXTURE_SIZE, &config.max_cubemap_texture_size);
-	glGetIntegerv(GL_MAX_VIEWPORT_DIMS, config.max_viewport_dimensions);
+	glGetIntegerv(GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, (GLint *)&config.max_vertex_texture_image_units);
+	glGetIntegerv(GL_MAX_TEXTURE_SIZE, (GLint *)&config.max_texture_size);
+	glGetIntegerv(GL_MAX_CUBE_MAP_TEXTURE_SIZE, (GLint *)&config.max_cubemap_texture_size);
+	glGetIntegerv(GL_MAX_VIEWPORT_DIMS, (GLint *)config.max_viewport_dimensions);
 
 	// the use skeleton software path should be used if either float texture is not supported,
 	// OR max_vertex_texture_image_units is zero

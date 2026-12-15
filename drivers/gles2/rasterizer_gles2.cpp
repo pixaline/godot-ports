@@ -65,9 +65,10 @@
 #endif
 #endif
 
-#ifndef IPHONE_ENABLED
+#if !defined(IPHONE_ENABLED) && !(defined(GLES_OVER_GL) && !defined(GLAD_ENABLED))
 // We include EGL below to get debug callback on GLES2 platforms,
 // but EGL is not available on iOS.
+// Desktop GL without GLAD (legacy macOS) has no ARB_debug_output either.
 #define CAN_DEBUG
 #endif
 

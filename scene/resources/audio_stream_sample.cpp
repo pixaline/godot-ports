@@ -410,7 +410,29 @@ AudioStreamPlaybackSample::AudioStreamPlaybackSample() {
 
 /////////////////////
 
+#ifdef BIG_ENDIAN_ENABLED
+// Outside this class (resource files, the WAV importer, save_to_wav(),
+// get_data()/set_data()) "data" is little-endian, while the mixer reads
+// native int16_t. 16-bit sample data is therefore kept byte-swapped
+// internally and converted at every boundary, so loading, saving,
+// duplicate() and scripts setting "data"/"format" in any order all agree.
+static void _swap_16bit_samples(uint8_t *p_data, int p_bytes) {
+	uint16_t *samples = (uint16_t *)p_data;
+	const int count = p_bytes / 2;
+	for (int i = 0; i < count; i++) {
+		samples[i] = (uint16_t)((samples[i] >> 8) | (samples[i] << 8));
+	}
+}
+#endif
+
 void AudioStreamSample::set_format(Format p_format) {
+#ifdef BIG_ENDIAN_ENABLED
+	if (data && data_bytes > 0 && ((p_format == FORMAT_16_BITS) != (format == FORMAT_16_BITS))) {
+		AudioServer::get_singleton()->lock();
+		_swap_16bit_samples((uint8_t *)data + DATA_PAD, data_bytes);
+		AudioServer::get_singleton()->unlock();
+	}
+#endif
 	format = p_format;
 }
 
@@ -491,6 +513,11 @@ void AudioStreamSample::set_data(const PoolVector<uint8_t> &p_data) {
 		uint8_t *dataptr = (uint8_t *)data;
 		memcpy(dataptr + DATA_PAD, r.ptr(), datalen);
 		data_bytes = datalen;
+#ifdef BIG_ENDIAN_ENABLED
+		if (format == FORMAT_16_BITS) {
+			_swap_16bit_samples(dataptr + DATA_PAD, datalen);
+		}
+#endif
 	}
 
 	AudioServer::get_singleton()->unlock();
@@ -504,6 +531,11 @@ PoolVector<uint8_t> AudioStreamSample::get_data() const {
 			PoolVector<uint8_t>::Write w = pv.write();
 			uint8_t *dataptr = (uint8_t *)data;
 			memcpy(w.ptr(), dataptr + DATA_PAD, data_bytes);
+#ifdef BIG_ENDIAN_ENABLED
+			if (format == FORMAT_16_BITS) {
+				_swap_16bit_samples(w.ptr(), data_bytes);
+			}
+#endif
 		}
 	}
 

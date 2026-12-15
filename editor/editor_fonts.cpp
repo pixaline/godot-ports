@@ -38,6 +38,7 @@
 #include "scene/resources/default_theme/default_theme.h"
 #include "scene/resources/dynamic_font.h"
 
+#ifndef EDITOR_FONT_FALLBACKS_DISABLED
 #define MAKE_FALLBACKS(m_name)          \
 	m_name->add_fallback(FontArabic);   \
 	m_name->add_fallback(FontHebrew);   \
@@ -45,6 +46,10 @@
 	m_name->add_fallback(FontHindi);    \
 	m_name->add_fallback(FontJapanese); \
 	m_name->add_fallback(FontFallback);
+#else
+// Built with editor_font_fallbacks=no: the fallback fonts aren't embedded.
+#define MAKE_FALLBACKS(m_name)
+#endif
 
 // Enable filtering and mipmaps on the editor fonts to improve text appearance
 // in editors that are zoomed in/out without having dedicated fonts to generate.
@@ -190,6 +195,7 @@ void editor_register_fonts(Ref<Theme> p_theme) {
 	DefaultFontBold->set_font_ptr(_font_NotoSansUI_Bold, _font_NotoSansUI_Bold_size);
 	DefaultFontBold->set_force_autohinter(true); // just looks better..i think?
 
+#ifndef EDITOR_FONT_FALLBACKS_DISABLED
 	Ref<DynamicFontData> FontFallback;
 	FontFallback.instance();
 	FontFallback->set_antialiased(font_antialiased);
@@ -231,6 +237,7 @@ void editor_register_fonts(Ref<Theme> p_theme) {
 	FontHindi->set_hinting(font_hinting);
 	FontHindi->set_font_ptr(_font_NotoSansDevanagariUI_Regular, _font_NotoSansDevanagariUI_Regular_size);
 	FontHindi->set_force_autohinter(true); //just looks better..i think?
+#endif // EDITOR_FONT_FALLBACKS_DISABLED
 
 	/* Hack */
 
