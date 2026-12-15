@@ -56,6 +56,11 @@ public:
 		// always with TextureConfig::keep_original (the editor). Otherwise
 		// released after the upload; see texture_cpu_image().
 		Ref<Image> cached_image;
+		// Average colour of level 0 at upload (uncompressed formats only):
+		// stands in for per-texel lookups a single texture unit can't do
+		// (a metallic texture's effect on diffuse light).
+		Color average = Color(1, 1, 1, 1);
+		bool average_valid = false;
 		// True only for the Texture render_target_create() creates to back
 		// a RenderTarget. glCopyTexSubImage2D pulls straight from the
 		// screen framebuffer (GL's bottom-left-origin convention) into

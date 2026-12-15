@@ -648,12 +648,47 @@ Ref<Image> RasterizerStorageGLFF::_texture_fit_to_limit(const Texture *p_texture
 // Upload on first use (see Texture::upload_pending): keep the image, upload
 // at the first glff_bind_texture(). Render targets and layered/3D levels
 // are uploaded at once.
+// Mean colour of level 0 from at most 32x32 samples; false for compressed
+// formats (no CPU decode on the oldest targets).
+static bool _image_average(const Ref<Image> &p_image, Color &r_average) {
+	if (p_image.is_null() || p_image->empty() || p_image->is_compressed()) {
+		return false;
+	}
+	Ref<Image> img = p_image;
+	int w = img->get_width();
+	int h = img->get_height();
+	int sx = MAX(1, w / 32);
+	int sy = MAX(1, h / 32);
+	Color sum(0, 0, 0, 0);
+	int n = 0;
+	img->lock();
+	for (int y = sy / 2; y < h; y += sy) {
+		for (int x = sx / 2; x < w; x += sx) {
+			Color c = img->get_pixel(x, y);
+			sum.r += c.r;
+			sum.g += c.g;
+			sum.b += c.b;
+			sum.a += c.a;
+			n++;
+		}
+	}
+	img->unlock();
+	if (n == 0) {
+		return false;
+	}
+	r_average = Color(sum.r / n, sum.g / n, sum.b / n, sum.a / n);
+	return true;
+}
+
 void RasterizerStorageGLFF::texture_set_data(RID p_texture, const Ref<Image> &p_image, int p_level) {
 	Texture *texture = texture_owner.getornull(p_texture);
 	ERR_FAIL_COND(!texture);
 	ERR_FAIL_COND(p_image.is_null());
 
 	Ref<Image> img = p_level == 0 ? _texture_fit_to_limit(texture, p_image) : p_image;
+	if (p_level == 0) {
+		texture->average_valid = _image_average(img, texture->average);
+	}
 
 	if (texture_config.upload_on_first_use && p_level == 0 && !texture->is_render_target) {
 		// A duplicate shares the pixel data until written.

@@ -1104,23 +1104,60 @@ static bool _surface_is_translucent(const RasterizerStorageGLFF::Material *p_mat
 	return p_shader && p_shader->alpha_from_vertex_color && p_surface->has_colors;
 }
 
+// SpatialMaterial metallic as GLES2/3 apply it to the material: the
+// "metallic" parameter times its texture in the chosen channel. Without
+// per-texel lookups (one texture unit on the oldest targets) the texture's
+// average stands in; compressed textures have none and count as 1.
+static float _material_metallic(RasterizerStorageGLFF *p_storage, const RasterizerStorageGLFF::Material *p_mat) {
+	if (!p_mat || p_mat->ff_active) {
+		return 0.0f;
+	}
+	const Map<StringName, Variant>::Element *E = p_mat->params.find("metallic");
+	float metallic = E ? (float)E->get() : 0.0f;
+	if (metallic <= 0.0f) {
+		return 0.0f;
+	}
+	E = p_mat->params.find("texture_metallic");
+	if (E && E->get().get_type() != Variant::NIL) {
+		RasterizerStorageGLFF::Texture *t = p_storage->texture_owner.getornull(RID(E->get()));
+		t = t ? t->get_ptr() : nullptr;
+		if (t && t->average_valid) {
+			Plane channel(1, 0, 0, 0); // TEXTURE_CHANNEL_RED, SpatialMaterial's default
+			const Map<StringName, Variant>::Element *C = p_mat->params.find("metallic_texture_channel");
+			if (C && C->get().get_type() == Variant::PLANE) {
+				channel = C->get();
+			}
+			const Color &a = t->average;
+			metallic *= a.r * channel.normal.x + a.g * channel.normal.y + a.b * channel.normal.z + a.a * channel.d;
+		}
+	}
+	return CLAMP(metallic, 0.0f, 1.0f);
+}
+
+// GLES2/3 scale diffuse and ambient light by 1 - metallic (metals reflect,
+// they don't scatter): GL_DIFFUSE / GL_AMBIENT for a lit surface, alpha kept.
+static void _material_diffuse_ambient(RasterizerStorageGLFF *p_storage, const RasterizerStorageGLFF::Material *p_mat, const Color &p_albedo, GLfloat r_diffuse[4]) {
+	float k = 1.0f - _material_metallic(p_storage, p_mat);
+	r_diffuse[0] = p_albedo.r * k;
+	r_diffuse[1] = p_albedo.g * k;
+	r_diffuse[2] = p_albedo.b * k;
+	r_diffuse[3] = p_albedo.a;
+}
+
 // GLES2 reflects the environment background into every shaded surface:
 // without a sky, specular_light = bg_color * bg_energy, scaled by its
 // environment-BRDF curve (scene.glsl, "environment BRDF approximation").
 // This returns that scale for a material, evaluated at ndotv = 0.5 since
 // GLFF has no per-pixel view angle. Added via GL_EMISSION, so it isn't
 // multiplied by albedo again (GLES2's F already includes albedo for metals).
-static Color _env_specular_weight(const RasterizerStorageGLFF::Material *p_mat, const Color &p_albedo) {
+static Color _env_specular_weight(RasterizerStorageGLFF *p_storage, const RasterizerStorageGLFF::Material *p_mat, const Color &p_albedo) {
 	float roughness = 1.0f;
 	float specular = 0.5f;
 	float metallic = 0.0f;
 	if (p_mat) {
 		roughness = p_mat->roughness;
 		specular = p_mat->specular;
-		const Map<StringName, Variant>::Element *E = p_mat->params.find("metallic");
-		if (E) {
-			metallic = E->get();
-		}
+		metallic = _material_metallic(p_storage, p_mat);
 	}
 	const float ndotv = 0.5f;
 	const float fresnel = 0.03125f; // pow(1 - ndotv, 5)
@@ -3820,7 +3857,8 @@ static void _render_primary_shadow_and_relight(RasterizerStorageGLFF *p_storage,
 			}
 
 			Color albedo = mat ? mat->albedo : Color(1, 1, 1, 1);
-			GLfloat mat_diffuse[4] = { albedo.r, albedo.g, albedo.b, 1.0f };
+			GLfloat mat_diffuse[4];
+			_material_diffuse_ambient(p_storage, mat, Color(albedo.r, albedo.g, albedo.b, 1.0f), mat_diffuse);
 			glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, mat_diffuse);
 			glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, mat_diffuse);
 			// godot-ports#26 bugfix (original): GL_SPECULAR/GL_SHININESS
@@ -4136,7 +4174,8 @@ static void _render_multimesh_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 		bool use_colors = sp && sp->albedo_from_vertex_color && (mm->color_floats > 0 || surface->has_colors);
 		bool ambient_disabled = sp && sp->ambient_light_disabled;
 
-		GLfloat diffuse[4] = { albedo.r, albedo.g, albedo.b, albedo.a };
+		GLfloat diffuse[4];
+		_material_diffuse_ambient(p_storage, mat, albedo, diffuse);
 		GLfloat zero[4] = { 0, 0, 0, 1 };
 		glColor4f(albedo.r, albedo.g, albedo.b, albedo.a);
 		glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, diffuse);
@@ -4486,7 +4525,8 @@ static void _render_immediate_instance(RasterizerStorageGLFF *p_storage, _GLFFLi
 		glDisable(GL_LIGHTING);
 	}
 
-	GLfloat diffuse[4] = { albedo.r, albedo.g, albedo.b, albedo.a };
+	GLfloat diffuse[4];
+	_material_diffuse_ambient(p_storage, mat, albedo, diffuse);
 	GLfloat zero[4] = { 0, 0, 0, 1 };
 	glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, diffuse);
 	glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, (shader && shader->ambient_light_disabled) ? zero : diffuse);
@@ -6035,7 +6075,8 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				}
 
 				glColor4f(albedo.r, albedo.g, albedo.b, albedo.a);
-				GLfloat mat_diffuse[4] = { albedo.r, albedo.g, albedo.b, albedo.a };
+				GLfloat mat_diffuse[4];
+				_material_diffuse_ambient(storage, mat, albedo, mat_diffuse);
 				glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, mat_diffuse);
 				glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, mat_diffuse);
 
@@ -6069,7 +6110,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				}
 				// Background colour reflection (see _env_specular_weight()).
 				if (env_without_sky && !(mat && mat->ff_active) && !(shader && shader->specular_disabled)) {
-					Color w = _env_specular_weight(mat, albedo);
+					Color w = _env_specular_weight(storage, mat, albedo);
 					total_emission.r += env_specular_color.r * w.r;
 					total_emission.g += env_specular_color.g * w.g;
 					total_emission.b += env_specular_color.b * w.b;
@@ -6619,7 +6660,7 @@ void RasterizerSceneGLFF::render_scene(const Transform &p_cam_transform, const C
 				bool use_probe = instance_probe && instance_probe_data;
 				bool use_sky = (sky_reflection_cube || sky_reflection_sphere) && !paired_probe_data;
 				if ((use_probe || use_sky) && !surface_unshaded && surface->has_normals && mat && !mat->ff_active && shader && !shader->specular_disabled) {
-					Color weight = _env_specular_weight(mat, albedo) * (use_probe ? instance_probe_data->intensity : env->bg_energy);
+					Color weight = _env_specular_weight(storage, mat, albedo) * (use_probe ? instance_probe_data->intensity : env->bg_energy);
 					if (MAX(weight.r, MAX(weight.g, weight.b)) > 0.05f) {
 						if (has_multitexture) {
 							glActiveTexture(GL_TEXTURE0);
