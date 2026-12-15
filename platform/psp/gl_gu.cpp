@@ -223,6 +223,10 @@ struct ClientArray {
 	GLenum type = GL_FLOAT;
 	GLsizei stride = 0;
 	const unsigned char *ptr = nullptr;
+	// Set while a buffer was bound: an offset into it, resolved to ptr at
+	// each draw (resolve_arrays()).
+	GLuint buffer = 0;
+	uintptr_t offset = 0;
 };
 
 struct Light {
@@ -246,6 +250,10 @@ struct TexGen {
 
 struct State {
 	GLenum error = GL_NO_ERROR;
+
+	// Buffer object bindings
+	GLuint array_buffer = 0;
+	GLuint element_buffer = 0;
 
 	// Matrices
 	GLenum matrix_mode = GL_MODELVIEW;
@@ -363,7 +371,7 @@ const char *gl_version = "1.3 sceGu";
 // Deliberately short: GLFF enables each feature from this list.
 // NVX_gpu_memory_info reports the 2 MB of VRAM, which puts GLFF's automatic
 // texture budget at 512 px and 16-bit for everything.
-const char *gl_extensions = "GL_ARB_texture_compression GL_EXT_texture_compression_s3tc GL_EXT_texture_edge_clamp GL_SGIS_texture_edge_clamp GL_NVX_gpu_memory_info";
+const char *gl_extensions = "GL_ARB_texture_compression GL_ARB_vertex_buffer_object GL_EXT_texture_compression_s3tc GL_EXT_texture_edge_clamp GL_SGIS_texture_edge_clamp GL_NVX_gpu_memory_info";
 
 void set_error(GLenum p_error) {
 	if (st.error == GL_NO_ERROR) {
@@ -1212,6 +1220,101 @@ void apply_texturing(bool p_use_texture, Texture *p_tex) {
 	}
 }
 
+/* Buffer objects */
+
+// GL buffer objects (ARB_vertex_buffer_object): their contents in RAM,
+// written back from the data cache so the GE can read indices straight from
+// them, plus GE-format copies of vertex arrays drawn from them (GeCopy),
+// converted once instead of into the display list on every draw. A copy has
+// no colour component; the draw's constant colour goes in as the material
+// colour (apply_constant_color()).
+struct GeCopy {
+	unsigned char *data = nullptr;
+	int count = 0; // vertices converted
+	int stride = 0;
+	int vtype = 0;
+	unsigned int used_serial = 0; // display list serial it was last drawn in
+	// The arrays it was converted from.
+	bool tex = false;
+	bool normal = false;
+	uintptr_t v_offset = 0;
+	uintptr_t n_offset = 0;
+	uintptr_t t_offset = 0;
+	GLsizei v_stride = 0;
+	GLsizei n_stride = 0;
+	GLsizei t_stride = 0;
+	GLint v_size = 0;
+	GLint t_size = 0;
+};
+
+enum {
+	GE_COPIES = 2, // per buffer: e.g. lit and unlit layouts of one mesh
+};
+
+struct Buffer {
+	bool used = false;
+	unsigned char *data = nullptr;
+	int size = 0;
+	unsigned int used_serial = 0; // list serial the GE last read indices from it in
+	GeCopy copies[GE_COPIES];
+	int next_copy = 0;
+};
+
+Buffer *buffers = nullptr;
+int buffer_capacity = 0;
+unsigned int buffer_bytes = 0; // GL contents
+unsigned int copy_bytes = 0; // GE copies
+
+Buffer *buffer_get(GLuint p_name) {
+	if (p_name == 0 || (int)p_name >= buffer_capacity || !buffers[p_name].used) {
+		return nullptr;
+	}
+	return &buffers[p_name];
+}
+
+GLuint *buffer_binding(GLenum p_target) {
+	if (p_target == GL_ARRAY_BUFFER) {
+		return &st.array_buffer;
+	}
+	if (p_target == GL_ELEMENT_ARRAY_BUFFER) {
+		return &st.element_buffer;
+	}
+	return nullptr;
+}
+
+// Before the CPU frees or changes memory the GE may still read in this list.
+void buffer_wait_idle(unsigned int p_serial) {
+	if (p_serial == list_serial) {
+		list_restart();
+	}
+}
+
+void copy_free(GeCopy &p_copy) {
+	if (p_copy.data) {
+		buffer_wait_idle(p_copy.used_serial);
+		free(p_copy.data);
+		copy_bytes -= (unsigned int)(p_copy.count * p_copy.stride);
+	}
+	p_copy = GeCopy();
+}
+
+void buffer_free_contents(Buffer &p_buf) {
+	for (int i = 0; i < GE_COPIES; i++) {
+		copy_free(p_buf.copies[i]);
+	}
+	if (p_buf.data) {
+		buffer_wait_idle(p_buf.used_serial);
+		free(p_buf.data);
+		buffer_bytes -= (unsigned int)p_buf.size;
+		p_buf.data = nullptr;
+		p_buf.size = 0;
+	}
+}
+
+unsigned int cache_lines(unsigned int p_size) {
+	return (p_size + 63) & ~63u;
+}
+
 /* Vertex conversion */
 
 const unsigned char *array_element(const ClientArray &p_array, int p_index, int p_elem_size) {
@@ -1494,13 +1597,213 @@ int expanded_count(GLenum p_mode, int p_count) {
 	return p_count;
 }
 
+// Arrays set while a buffer was bound point into it; their addresses are
+// worked out at each draw, since glBufferData may have moved the contents.
+void resolve_array(ClientArray &p_array) {
+	if (!p_array.buffer) {
+		return;
+	}
+	Buffer *b = buffer_get(p_array.buffer);
+	p_array.ptr = (b && b->data && (int)p_array.offset < b->size) ? b->data + p_array.offset : nullptr;
+}
+
+void resolve_arrays() {
+	resolve_array(st.vertex_array);
+	resolve_array(st.normal_array);
+	resolve_array(st.color_array);
+	resolve_array(st.texcoord_array);
+}
+
+// Vertices array p_array can supply from its buffer.
+int array_capacity(const Buffer &p_buf, const ClientArray &p_array, int p_elem_size) {
+	int stride = p_array.stride ? p_array.stride : p_elem_size;
+	if ((p_array.offset & 3) || (stride & 3) || (int)p_array.offset + p_elem_size > p_buf.size) {
+		return 0;
+	}
+	return (p_buf.size - (int)p_array.offset - p_elem_size) / stride + 1;
+}
+
+// A GE-format copy of the bound buffer's arrays with at least p_needed
+// vertices for a draw with p_layout; nullptr when the draw doesn't qualify
+// (a colour array, arrays outside the buffer, non-float data).
+GeCopy *ge_copy_for(const Layout &p_layout, int p_needed) {
+	const ClientArray &va = st.vertex_array;
+	const ClientArray &na = st.normal_array;
+	const ClientArray &ta = st.texcoord_array;
+	if (!va.buffer || st.color_array.enabled || va.type != GL_FLOAT || va.size < 2 || va.size > 3) {
+		return nullptr;
+	}
+	if (p_layout.normal && !(na.enabled && na.buffer == va.buffer && na.type == GL_FLOAT)) {
+		return nullptr;
+	}
+	if (p_layout.tex && !(ta.enabled && ta.buffer == va.buffer && ta.type == GL_FLOAT && ta.size >= 1 && ta.size <= 4)) {
+		return nullptr;
+	}
+	// Colourless vertices take the colour material from the material ambient
+	// colour, so only ambient-and-diffuse can be matched (see below).
+	if (st.lighting && st.color_material && st.color_material_mode != GL_AMBIENT_AND_DIFFUSE) {
+		return nullptr;
+	}
+	Buffer *b = buffer_get(va.buffer);
+	if (!b || !b->data || p_needed <= 0 || p_needed > MAX_VERTS_PER_DRAW) {
+		return nullptr;
+	}
+	int capacity = array_capacity(*b, va, va.size * 4);
+	if (p_layout.normal) {
+		int n = array_capacity(*b, na, 12);
+		capacity = n < capacity ? n : capacity;
+	}
+	if (p_layout.tex) {
+		int n = array_capacity(*b, ta, ta.size * 4);
+		capacity = n < capacity ? n : capacity;
+	}
+	if (p_needed > capacity) {
+		return nullptr;
+	}
+
+	GeCopy *c = nullptr;
+	for (int i = 0; i < GE_COPIES && !c; i++) {
+		GeCopy &k = b->copies[i];
+		if (k.data && k.tex == p_layout.tex && k.normal == p_layout.normal && k.v_offset == va.offset && k.v_stride == va.stride && k.v_size == va.size &&
+				(!k.normal || (k.n_offset == na.offset && k.n_stride == na.stride)) &&
+				(!k.tex || (k.t_offset == ta.offset && k.t_stride == ta.stride && k.t_size == ta.size))) {
+			c = &k;
+		}
+	}
+	if (c && c->count >= p_needed) {
+		return c;
+	}
+	if (!c) {
+		c = &b->copies[b->next_copy];
+		b->next_copy = (b->next_copy + 1) % GE_COPIES;
+	}
+	copy_free(*c);
+
+	int stride = (p_layout.tex ? 8 : 0) + (p_layout.normal ? 12 : 0) + 12;
+	unsigned int bytes = cache_lines((unsigned int)(stride * p_needed));
+	unsigned char *data = (unsigned char *)memalign(64, bytes);
+	if (!data) {
+		return nullptr;
+	}
+	unsigned int c0 = sceKernelGetSystemTimeLow();
+	for (int i = 0; i < p_needed; i++) {
+		float *f = (float *)(data + (size_t)i * stride);
+		if (p_layout.tex) {
+			const float *s = (const float *)array_element(ta, i, ta.size * 4);
+			f[0] = s[0];
+			f[1] = ta.size > 1 ? s[1] : 0.0f;
+			f += 2;
+		}
+		if (p_layout.normal) {
+			const float *s = (const float *)array_element(na, i, 12);
+			f[0] = s[0];
+			f[1] = s[1];
+			f[2] = s[2];
+			f += 3;
+		}
+		const float *s = (const float *)array_element(va, i, va.size * 4);
+		f[0] = s[0];
+		f[1] = s[1];
+		f[2] = va.size > 2 ? s[2] : 0.0f;
+	}
+	sceKernelDcacheWritebackRange(data, bytes);
+	frame_stats.convert_us += sceKernelGetSystemTimeLow() - c0;
+	frame_stats.vertices += p_needed;
+
+	c->data = data;
+	c->count = p_needed;
+	c->stride = stride;
+	c->vtype = GU_VERTEX_32BITF | GU_TRANSFORM_3D | (p_layout.tex ? GU_TEXTURE_32BITF : 0) | (p_layout.normal ? GU_NORMAL_32BITF : 0);
+	c->tex = p_layout.tex;
+	c->normal = p_layout.normal;
+	c->v_offset = va.offset;
+	c->v_stride = va.stride;
+	c->v_size = va.size;
+	c->n_offset = na.offset;
+	c->n_stride = na.stride;
+	c->t_offset = ta.offset;
+	c->t_stride = ta.stride;
+	c->t_size = ta.size;
+	copy_bytes += (unsigned int)(stride * p_needed);
+	return c;
+}
+
+// A vertex without a colour gets the material ambient colour, unlit or as
+// the colour material's source when lit: set it to the draw's colour where
+// GL would use the current colour.
+void apply_constant_color(unsigned int p_color) {
+	if (!st.lighting || st.color_material) {
+		sceGuMaterial(GU_AMBIENT, p_color);
+	}
+}
+
+void draw_from_copy(GLenum p_mode, GeCopy *p_copy, unsigned int p_color, int p_index_type, int p_count, const void *p_indices, int p_first) {
+	unsigned int c0 = sceKernelGetSystemTimeLow();
+	if (!frame_first_draw_us) {
+		frame_first_draw_us = c0 | 1;
+	}
+	apply_constant_color(p_color);
+	p_copy->used_serial = list_serial;
+	sceGuDrawArray(gu_primitive(p_mode), p_copy->vtype | p_index_type, p_count, p_indices, p_copy->data + (size_t)p_first * p_copy->stride);
+	frame_stats.draws++;
+	frame_stats.cached_draws++;
+}
+
+bool draw_cached_arrays(GLenum p_mode, const Layout &p_layout, unsigned int p_color, int p_first, int p_count) {
+	if (p_mode == GL_QUADS || p_mode == GL_LINE_LOOP || p_count > MAX_VERTS_PER_DRAW) {
+		return false;
+	}
+	GeCopy *c = ge_copy_for(p_layout, p_first + p_count);
+	if (!c) {
+		return false;
+	}
+	draw_from_copy(p_mode, c, p_color, 0, p_count, nullptr, p_first);
+	return true;
+}
+
+// p_hi: the largest index. Indices in a buffer go to the GE as they are;
+// others are copied into the display list as 16-bit.
+bool draw_cached_elements(GLenum p_mode, const Layout &p_layout, unsigned int p_color, int p_count, GLenum p_type, const void *p_indices, unsigned int p_hi) {
+	if (p_mode == GL_QUADS || p_mode == GL_LINE_LOOP || p_count > MAX_VERTS_PER_DRAW || p_hi >= MAX_VERTS_PER_DRAW) {
+		return false;
+	}
+	GeCopy *c = ge_copy_for(p_layout, (int)p_hi + 1);
+	if (!c) {
+		return false;
+	}
+	Buffer *eb = buffer_get(st.element_buffer);
+	if (eb && p_type == GL_UNSIGNED_SHORT && !((uintptr_t)p_indices & 1)) {
+		eb->used_serial = list_serial;
+		draw_from_copy(p_mode, c, p_color, GU_INDEX_16BIT, p_count, p_indices, 0);
+		return true;
+	}
+	if (eb && p_type == GL_UNSIGNED_BYTE) {
+		eb->used_serial = list_serial;
+		draw_from_copy(p_mode, c, p_color, GU_INDEX_8BIT, p_count, p_indices, 0);
+		return true;
+	}
+	uint16_t *idx = (uint16_t *)list_alloc((p_count * 2 + 3) & ~3);
+	if (!idx) {
+		return false;
+	}
+	for (int i = 0; i < p_count; i++) {
+		idx[i] = (uint16_t)(p_type == GL_UNSIGNED_SHORT ? ((const uint16_t *)p_indices)[i] : (p_type == GL_UNSIGNED_INT ? ((const uint32_t *)p_indices)[i] : ((const uint8_t *)p_indices)[i]));
+	}
+	draw_from_copy(p_mode, c, p_color, GU_INDEX_16BIT, p_count, idx, 0);
+	return true;
+}
+
 void draw_arrays_internal(GLenum p_mode, int p_first, int p_count) {
 	if (p_count <= 0) {
 		return;
 	}
+	resolve_arrays();
 	Layout layout;
 	unsigned int color;
 	if (!prepare_draw(p_mode, layout, color)) {
+		return;
+	}
+	if (draw_cached_arrays(p_mode, layout, color, p_first, p_count)) {
 		return;
 	}
 
@@ -1540,9 +1843,19 @@ void draw_arrays_internal(GLenum p_mode, int p_first, int p_count) {
 }
 
 void draw_elements_internal(GLenum p_mode, int p_count, GLenum p_type, const void *p_indices) {
+	if (st.element_buffer) {
+		// An offset into the bound element buffer.
+		Buffer *eb = buffer_get(st.element_buffer);
+		if (!eb || !eb->data || (uintptr_t)p_indices >= (uintptr_t)eb->size) {
+			set_error(GL_INVALID_OPERATION);
+			return;
+		}
+		p_indices = eb->data + (uintptr_t)p_indices;
+	}
 	if (p_count <= 0 || !p_indices) {
 		return;
 	}
+	resolve_arrays();
 	if (p_type != GL_UNSIGNED_SHORT && p_type != GL_UNSIGNED_INT && p_type != GL_UNSIGNED_BYTE) {
 		set_error(GL_INVALID_ENUM);
 		return;
@@ -1561,6 +1874,10 @@ void draw_elements_internal(GLenum p_mode, int p_count, GLenum p_type, const voi
 		hi = v > hi ? v : hi;
 	}
 	unsigned int range = hi - lo + 1;
+
+	if (draw_cached_elements(p_mode, layout, color, p_count, p_type, p_indices, hi)) {
+		return;
+	}
 
 	if (range <= MAX_VERTS_PER_DRAW && p_count <= MAX_VERTS_PER_DRAW) {
 		int total = expanded_count(p_mode, p_count);
@@ -1836,6 +2153,12 @@ void gl_gu_shutdown(void) {
 	delete[] textures;
 	textures = nullptr;
 	texture_capacity = 0;
+	for (int i = 0; i < buffer_capacity; i++) {
+		buffer_free_contents(buffers[i]);
+	}
+	delete[] buffers;
+	buffers = nullptr;
+	buffer_capacity = 0;
 	free(display_list);
 	display_list = nullptr;
 	free(index_scratch);
@@ -2930,7 +3253,9 @@ static void set_array(ClientArray *a, GLint size, GLenum type, GLsizei stride, c
 	a->size = size;
 	a->type = type;
 	a->stride = stride;
-	a->ptr = (const unsigned char *)pointer;
+	a->buffer = st.array_buffer;
+	a->offset = st.array_buffer ? (uintptr_t)pointer : 0;
+	a->ptr = st.array_buffer ? nullptr : (const unsigned char *)pointer;
 }
 
 void glVertexPointer(GLint size, GLenum type, GLsizei stride, const void *pointer) {
@@ -2984,12 +3309,15 @@ void glEnd(void) {
 	}
 	// Draw through the array path with temporary arrays.
 	ClientArray saved[4] = { st.vertex_array, st.color_array, st.normal_array, st.texcoord_array };
+	GLuint saved_buffer = st.array_buffer;
+	st.array_buffer = 0; // the temporary arrays are client memory
 	set_array(&st.vertex_array, 3, GL_FLOAT, sizeof(ImmVertex), imm[0].pos);
 	set_array(&st.color_array, 4, GL_UNSIGNED_BYTE, sizeof(ImmVertex), imm[0].color);
 	set_array(&st.normal_array, 3, GL_FLOAT, sizeof(ImmVertex), imm[0].normal);
 	set_array(&st.texcoord_array, 2, GL_FLOAT, sizeof(ImmVertex), imm[0].uv);
 	st.vertex_array.enabled = st.color_array.enabled = st.normal_array.enabled = st.texcoord_array.enabled = true;
 	draw_arrays_internal(st.begin_mode, 0, imm_count);
+	st.array_buffer = saved_buffer;
 	st.vertex_array = saved[0];
 	st.color_array = saved[1];
 	st.normal_array = saved[2];
@@ -3014,33 +3342,112 @@ void glNormal3f(GLfloat nx, GLfloat ny, GLfloat nz) {
 	st.normal[2] = nz;
 }
 
-/* Not supported (not advertised) */
-
-void glGenBuffers(GLsizei n, GLuint *buffers) {
-	set_error(GL_INVALID_OPERATION);
+void glGenBuffers(GLsizei n, GLuint *r_buffers) {
 	for (int i = 0; i < n; i++) {
-		buffers[i] = 0;
+		int name = 1;
+		while (name < buffer_capacity && buffers[name].used) {
+			name++;
+		}
+		if (name >= buffer_capacity) {
+			int new_capacity = buffer_capacity ? buffer_capacity * 2 : 256;
+			Buffer *nb = new Buffer[new_capacity];
+			for (int j = 0; j < buffer_capacity; j++) {
+				nb[j] = buffers[j];
+			}
+			delete[] buffers;
+			buffers = nb;
+			buffer_capacity = new_capacity;
+		}
+		buffers[name] = Buffer();
+		buffers[name].used = true;
+		r_buffers[i] = (GLuint)name;
 	}
 }
-void glDeleteBuffers(GLsizei n, const GLuint *buffers) {}
-void glBindBuffer(GLenum target, GLuint buffer) {}
+void glDeleteBuffers(GLsizei n, const GLuint *p_buffers) {
+	for (int i = 0; i < n; i++) {
+		Buffer *b = buffer_get(p_buffers[i]);
+		if (!b) {
+			continue;
+		}
+		buffer_free_contents(*b);
+		*b = Buffer();
+		if (st.array_buffer == p_buffers[i]) {
+			st.array_buffer = 0;
+		}
+		if (st.element_buffer == p_buffers[i]) {
+			st.element_buffer = 0;
+		}
+	}
+}
+void glBindBuffer(GLenum target, GLuint buffer) {
+	GLuint *binding = buffer_binding(target);
+	if (!binding) {
+		set_error(GL_INVALID_ENUM);
+		return;
+	}
+	*binding = buffer;
+}
 void glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage) {
-	set_error(GL_INVALID_OPERATION);
+	GLuint *binding = buffer_binding(target);
+	Buffer *b = binding ? buffer_get(*binding) : nullptr;
+	if (!b || size < 0) {
+		set_error(GL_INVALID_OPERATION);
+		return;
+	}
+	buffer_free_contents(*b);
+	if (size == 0) {
+		return;
+	}
+	b->data = (unsigned char *)memalign(64, cache_lines((unsigned int)size));
+	if (!b->data) {
+		set_error(GL_OUT_OF_MEMORY);
+		return;
+	}
+	b->size = (int)size;
+	buffer_bytes += (unsigned int)size;
+	if (data) {
+		memcpy(b->data, data, (size_t)size);
+	}
+	sceKernelDcacheWritebackRange(b->data, cache_lines((unsigned int)size));
 }
 void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void *data) {
-	set_error(GL_INVALID_OPERATION);
+	GLuint *binding = buffer_binding(target);
+	Buffer *b = binding ? buffer_get(*binding) : nullptr;
+	if (!b || !b->data || offset < 0 || size < 0 || offset + size > b->size || !data) {
+		set_error(GL_INVALID_VALUE);
+		return;
+	}
+	for (int i = 0; i < GE_COPIES; i++) {
+		copy_free(b->copies[i]);
+	}
+	buffer_wait_idle(b->used_serial);
+	memcpy(b->data + offset, data, (size_t)size);
+	unsigned int from = (unsigned int)offset & ~63u;
+	sceKernelDcacheWritebackRange(b->data + from, cache_lines((unsigned int)(offset + size)) - from);
 }
 void glGenBuffersARB(GLsizei n, GLuint *buffers) {
 	glGenBuffers(n, buffers);
 }
-void glDeleteBuffersARB(GLsizei n, const GLuint *buffers) {}
-void glBindBufferARB(GLenum target, GLuint buffer) {}
+void glDeleteBuffersARB(GLsizei n, const GLuint *buffers) {
+	glDeleteBuffers(n, buffers);
+}
+void glBindBufferARB(GLenum target, GLuint buffer) {
+	glBindBuffer(target, buffer);
+}
 void glBufferDataARB(GLenum target, GLsizeiptr size, const void *data, GLenum usage) {
-	set_error(GL_INVALID_OPERATION);
+	glBufferData(target, size, data, usage);
 }
 void glBufferSubDataARB(GLenum target, GLintptr offset, GLsizeiptr size, const void *data) {
-	set_error(GL_INVALID_OPERATION);
+	glBufferSubData(target, offset, size, data);
 }
+void gl_gu_get_memory(unsigned int *r_buffer_bytes, unsigned int *r_ge_copy_bytes, unsigned int *r_display_list_bytes) {
+	*r_buffer_bytes = buffer_bytes;
+	*r_ge_copy_bytes = copy_bytes;
+	*r_display_list_bytes = display_list_size;
+}
+
+/* Not supported (not advertised) */
+
 void glGenFramebuffersEXT(GLsizei n, GLuint *framebuffers) {
 	set_error(GL_INVALID_OPERATION);
 	for (int i = 0; i < n; i++) {

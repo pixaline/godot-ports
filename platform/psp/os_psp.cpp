@@ -272,6 +272,12 @@ static void _psp_memory_report(const char *p_when) {
 				(double)anim_bytes / MB, (double)script_bytes / MB, (double)image_bytes / MB));
 		print_line(vformat("  trimesh collision: %d faces", concave_faces));
 	}
+	{
+		unsigned int buffer_bytes, copy_bytes, list_bytes;
+		gl_gu_get_memory(&buffer_bytes, &copy_bytes, &list_bytes);
+		print_line(vformat("  gl_gu: vertex buffers %.2f MB, their GE copies %.2f MB, display list %.2f MB",
+				(double)buffer_bytes / MB, (double)copy_bytes / MB, (double)list_bytes / MB));
+	}
 	RasterizerStorageGLFF *storage = RasterizerStorageGLFF::singleton;
 	if (storage) {
 		RasterizerStorageGLFF::MeshMemory m = storage->get_mesh_memory();
@@ -307,6 +313,7 @@ struct _PSPFrameTiming {
 	uint64_t physics_steps = 0;
 	uint64_t convert_us = 0;
 	uint64_t render_us = 0;
+	uint64_t cached_draws = 0;
 
 	void add(uint64_t p_frame_us, uint64_t p_physics_steps) {
 		GLGUFrameStats gs;
@@ -322,6 +329,7 @@ struct _PSPFrameTiming {
 		physics_steps += p_physics_steps;
 		convert_us += gs.convert_us;
 		render_us += gs.render_us;
+		cached_draws += gs.cached_draws;
 		if (++n < FRAMES) {
 			return;
 		}
@@ -333,8 +341,8 @@ struct _PSPFrameTiming {
 		print_line(vformat("  worst frame of last second: process %.2f ms, physics %.2f ms; physics steps/frame %.2f",
 				perf->get_monitor(Performance::TIME_PROCESS) * 1000.0, perf->get_monitor(Performance::TIME_PHYSICS_PROCESS) * 1000.0, (double)physics_steps / n));
 		print_line(vformat("  render (first draw to swap) %.2f ms, of which vertex conversion %.2f ms", (double)render_us / n / 1000.0, (double)convert_us / n / 1000.0));
-		print_line(vformat("  per frame: %d draws, %d vertices, %d KB display list, %.2f list restarts",
-				(int)(draws / n), (int)(vertices / n), (int)(list_bytes / n / 1024), (double)list_restarts / n));
+		print_line(vformat("  per frame: %d draws (%d from vertex buffers), %d vertices converted, %d KB display list, %.2f list restarts",
+				(int)(draws / n), (int)(cached_draws / n), (int)(vertices / n), (int)(list_bytes / n / 1024), (double)list_restarts / n));
 		*this = _PSPFrameTiming();
 	}
 };

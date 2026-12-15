@@ -451,8 +451,12 @@ typedef struct {
 	unsigned int vblank_wait_us; // waiting for vblank after that
 	unsigned int convert_us; // converting vertices into the display list
 	unsigned int render_us; // first draw of the frame to the swap
+	unsigned int cached_draws; // draws from GE copies of buffers (no conversion)
 } GLGUFrameStats;
 void gl_gu_get_frame_stats(GLGUFrameStats *r_stats);
+// Memory gl_gu holds: buffer object contents, their GE-format copies, and
+// the display list.
+void gl_gu_get_memory(unsigned int *r_buffer_bytes, unsigned int *r_ge_copy_bytes, unsigned int *r_display_list_bytes);
 
 #ifdef __cplusplus
 }

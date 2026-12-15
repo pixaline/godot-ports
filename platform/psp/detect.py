@@ -130,6 +130,9 @@ def configure(env):
     env.Append(
         CPPDEFINES=[
             "PSP_ENABLED",
+            # gl_gu exports the core names for the extensions it advertises
+            # (glGenBuffers for ARB_vertex_buffer_object): GLFF may use them.
+            "GLFF_DIRECT_EXTENSIONS",
             # FileAccessUnix / DirAccessUnix on top of newlib + libcglue.
             "LIBC_FILEIO_ENABLED",
             # The toolchain is built with --disable-tls (emulated TLS only).
