@@ -37,7 +37,9 @@
 #include "core/math/math_funcs.h"
 #include "core/print_string.h"
 
+#ifndef HQ2X_DISABLED
 #include "thirdparty/misc/hq2x.h"
+#endif
 
 #include <stdio.h>
 
@@ -1431,6 +1433,11 @@ void Image::expand_x2_hq2x() {
 	ERR_FAIL_COND(!_can_modify(format));
 	ERR_FAIL_COND_MSG(write_lock.ptr(), "Cannot modify image when it is locked.");
 
+#ifdef HQ2X_DISABLED
+	// Built with hq2x=no: plain 2x upscale.
+	resize(width * 2, height * 2, INTERPOLATE_NEAREST);
+#else
+
 	bool used_mipmaps = has_mipmaps();
 	if (used_mipmaps) {
 		clear_mipmaps();
@@ -1467,6 +1474,7 @@ void Image::expand_x2_hq2x() {
 	if (mipmaps) {
 		generate_mipmaps();
 	}
+#endif
 }
 
 void Image::shrink_x2() {

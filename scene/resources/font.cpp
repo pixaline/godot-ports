@@ -477,6 +477,27 @@ void BitmapFont::clear() {
 	textures.clear();
 	kerning_map.clear();
 	distance_field_hint = false;
+	outline.unref();
+	outline_color = Color(1, 1, 1);
+}
+
+void BitmapFont::set_outline(const Ref<BitmapFont> &p_outline) {
+	ERR_FAIL_COND(p_outline == this);
+	outline = p_outline;
+	emit_changed();
+}
+
+Ref<BitmapFont> BitmapFont::get_outline() const {
+	return outline;
+}
+
+void BitmapFont::set_outline_color(const Color &p_color) {
+	outline_color = p_color;
+	emit_changed();
+}
+
+Color BitmapFont::get_outline_color() const {
+	return outline_color;
 }
 
 Size2 Font::get_string_size(const String &p_string) const {
@@ -721,6 +742,9 @@ float BitmapFont::draw_char_ex(RID p_canvas_item, const Point2 &p_pos, CharType 
 	}
 
 	ERR_FAIL_COND_V(c->texture_idx < -1 || c->texture_idx >= textures.size(), 0);
+	if (p_outline && outline.is_valid()) {
+		outline->draw_char_ex(p_canvas_item, p_pos, p_char, p_next, p_modulate * outline_color, false, p_multirect);
+	}
 	if (!p_outline && c->texture_idx != -1) {
 		Point2 cpos = p_pos;
 		cpos.x += c->h_align;
@@ -805,6 +829,10 @@ void BitmapFont::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("set_fallback", "fallback"), &BitmapFont::set_fallback);
 	ClassDB::bind_method(D_METHOD("get_fallback"), &BitmapFont::get_fallback);
+	ClassDB::bind_method(D_METHOD("set_outline", "outline"), &BitmapFont::set_outline);
+	ClassDB::bind_method(D_METHOD("get_outline"), &BitmapFont::get_outline);
+	ClassDB::bind_method(D_METHOD("set_outline_color", "color"), &BitmapFont::set_outline_color);
+	ClassDB::bind_method(D_METHOD("get_outline_color"), &BitmapFont::get_outline_color);
 
 	ADD_PROPERTY(PropertyInfo(Variant::ARRAY, "textures", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NOEDITOR | PROPERTY_USAGE_INTERNAL), "_set_textures", "_get_textures");
 	ADD_PROPERTY(PropertyInfo(Variant::POOL_INT_ARRAY, "chars", PROPERTY_HINT_NONE, "", PROPERTY_USAGE_NOEDITOR | PROPERTY_USAGE_INTERNAL), "_set_chars", "_get_chars");
@@ -814,6 +842,8 @@ void BitmapFont::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::REAL, "ascent", PROPERTY_HINT_RANGE, "0,1024,1"), "set_ascent", "get_ascent");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "distance_field"), "set_distance_field_hint", "is_distance_field_hint");
 	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "fallback", PROPERTY_HINT_RESOURCE_TYPE, "BitmapFont"), "set_fallback", "get_fallback");
+	ADD_PROPERTY(PropertyInfo(Variant::OBJECT, "outline", PROPERTY_HINT_RESOURCE_TYPE, "BitmapFont"), "set_outline", "get_outline");
+	ADD_PROPERTY(PropertyInfo(Variant::COLOR, "outline_color"), "set_outline_color", "get_outline_color");
 }
 
 BitmapFont::BitmapFont() {

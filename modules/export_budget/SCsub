@@ -1,0 +1,11 @@
+#!/usr/bin/env python
+
+Import("env")
+Import("env_modules")
+
+env_export_budget = env_modules.Clone()
+# DynamicFont's header includes FreeType's; the freetype module adds the
+# path to the main env only after this module (alphabetical order).
+if env["module_freetype_enabled"] and env["builtin_freetype"]:
+    env_export_budget.Prepend(CPPPATH=["#thirdparty/freetype/include"])
+env_export_budget.add_source_files(env.modules_sources, "*.cpp")

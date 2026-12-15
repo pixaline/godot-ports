@@ -167,6 +167,7 @@ static bool debug_navigation = false;
 static bool debug_shader_fallbacks = false;
 #endif
 static int frame_delay = 0;
+static int max_physics_steps = 8; // physics/common/max_physics_steps_per_frame
 static bool disable_render_loop = false;
 static int fixed_fps = -1;
 static bool print_fps = false;
@@ -1348,6 +1349,12 @@ Error Main::setup(const char *execpath, int argc, char *argv[], bool p_second_ph
 	}
 
 	Engine::get_singleton()->set_iterations_per_second(GLOBAL_DEF("physics/common/physics_fps", 60));
+	// Physics steps run per frame to catch up, at most. A frame slower than
+	// this many steps runs the game slower instead: on slow machines a high
+	// limit feeds itself (each late frame spends longer on physics).
+	max_physics_steps = GLOBAL_DEF("physics/common/max_physics_steps_per_frame", 8);
+	ProjectSettings::get_singleton()->set_custom_property_info("physics/common/max_physics_steps_per_frame", PropertyInfo(Variant::INT, "physics/common/max_physics_steps_per_frame", PROPERTY_HINT_RANGE, "1,100,1"));
+	max_physics_steps = MAX(max_physics_steps, 1);
 	ProjectSettings::get_singleton()->set_custom_property_info("physics/common/physics_fps", PropertyInfo(Variant::INT, "physics/common/physics_fps", PROPERTY_HINT_RANGE, "1,1000,1"));
 	Engine::get_singleton()->set_physics_jitter_fix(GLOBAL_DEF("physics/common/physics_jitter_fix", 0.5));
 	Engine::get_singleton()->set_target_fps(GLOBAL_DEF("debug/settings/fps/force_fps", 0));
@@ -2393,7 +2400,6 @@ bool Main::iteration() {
 
 	last_ticks = ticks;
 
-	static const int max_physics_steps = 8;
 	if (fixed_fps == -1 && advance.physics_steps > max_physics_steps) {
 		step -= (advance.physics_steps - max_physics_steps) * frame_slice;
 		advance.physics_steps = max_physics_steps;
