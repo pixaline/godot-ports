@@ -208,6 +208,19 @@ def configure(env):
         env.Append(LINKFLAGS=["-specs=" + os.path.join(pspdev, "psp", "sdk", "lib", "prxspecs")])
         env.Append(LINKFLAGS=["-Wl,-q,-T" + os.path.join(pspdev, "psp", "sdk", "lib", "linkfile.prx")])
 
+    # Link-time optimization (lto=full; auto means full, thin is LLVM-only).
+    # The archives need GCC's wrappers so they keep the LTO objects.
+    if env["lto"] == "auto":
+        env["lto"] = "full"
+    if env["lto"] != "none":
+        if env["lto"] == "thin":
+            print("ThinLTO needs LLVM; using lto=full.")
+            env["lto"] = "full"
+        env.Append(CCFLAGS=["-flto"])
+        env.Append(LINKFLAGS=["-flto=" + str(env.GetOption("num_jobs"))])
+        env["AR"] = "psp-gcc-ar"
+        env["RANLIB"] = "psp-gcc-ranlib"
+
     # libc, libm, pthread, libcglue, utility, rtc, net and user stubs come
     # from psp-gcc's own LIB_SPEC.
     env.Append(LIBS=["pspgu", "pspdebug", "pspdisplay", "pspge", "pspctrl", "pspaudio", "psppower"])
