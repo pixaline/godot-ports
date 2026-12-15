@@ -447,9 +447,9 @@ static NSCursor *cursorFromSelector(SEL selector, SEL fallback = nil) {
 
 	if (OS_OSX::singleton->on_top)
 		[OS_OSX::singleton->window_object setLevel:NSFloatingWindowLevel];
-	
+
 	[NSApp setPresentationOptions:NSApplicationPresentationDefault];
-	
+
 	// Force window resize event.
 	[self windowDidResize:notification];
 }
@@ -1756,8 +1756,18 @@ int OS_OSX::get_current_video_driver() const {
 }
 
 Error OS_OSX::get_entropy(uint8_t *r_buffer, int p_bytes) {
+#if MAC_OS_X_10_7_FEATURES
 	int status = SecRandomCopyBytes(kSecRandomDefault, p_bytes, r_buffer);
 	return status == errSecSuccess ? OK : FAILED;
+#else
+	FILE *f = fopen("/dev/urandom", "rb");
+	if (!f) {
+		return FAILED;
+	}
+	size_t got = fread(r_buffer, 1, p_bytes, f);
+	fclose(f);
+	return got == (size_t)p_bytes ? OK : FAILED;
+#endif
 }
 
 bool OS_OSX::tts_is_speaking() const {
@@ -1859,7 +1869,7 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 
 	window_size.width = p_desired.width;
 	window_size.height = p_desired.height;
-	
+
 #ifdef MAC_OS_X_10_7_FEATURES
 	if (displayScale > 1.0) {
 		[window_view setWantsBestResolutionOpenGLSurface:YES];
@@ -1878,7 +1888,7 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 		[window_object setAcceptsMouseMovedEvents:YES];
 		[((NSWindow *)window_object) center];
 	}
-	
+
 #ifdef MAC_OS_X_10_7_FEATURES
 	[window_object setRestorable:NO];
 #endif
@@ -1973,7 +1983,7 @@ Error OS_OSX::initialize(const VideoMode &p_desired, int p_video_driver, int p_a
 	dim[1] = window_size.height;
 	CGLSetParameter((CGLContextObj)[context CGLContextObj], kCGLCPSurfaceBackingSize, &dim[0]);
 	CGLEnable((CGLContextObj)[context CGLContextObj], kCGLCESurfaceBackingSize);
-	
+
 	set_use_vsync(p_desired.use_vsync);
 
 	if (!is_no_window_mode_enabled()) {
@@ -3479,7 +3489,7 @@ static NSString *createStringForKeys(const CGKeyCode *keyCode, int length) {
 	TISInputSourceRef currentKeyboard = TISCopyCurrentKeyboardInputSource();
 	if (!currentKeyboard)
 		return nil;
-	
+
 	CFDataRef layoutData = (CFDataRef)TISGetInputSourceProperty(currentKeyboard, kTISPropertyUnicodeKeyLayoutData);
 	if (!layoutData)
 		return nil;
